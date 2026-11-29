@@ -1,6 +1,6 @@
 use super::{terms, Fragment};
-use crate::reports::personal::PersonalReport;
-use daily_parsers::contract::{SourceRange, SourceRangeUnit};
+use crate::reports::personal::{compact_ranges_label, range_label, PersonalReport};
+use daily_parsers::contract::SourceRange;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,39 +78,6 @@ fn visible_contexts(report: &PersonalReport, index: usize) -> Vec<&Value> {
         .collect()
 }
 
-// Decode the frozen v6 location contract: numbered rows/pages are inclusive on
-// paper; character and byte offsets retain their stored half-open interval.
-fn published_range(r: &SourceRange) -> String {
-    let positions = |a: u64, b: u64| {
-        if b - a == 1 {
-            a.to_string()
-        } else {
-            format!("{a}–{}", b - 1)
-        }
-    };
-    let unit = match r.unit {
-        SourceRangeUnit::PdfPage => "页",
-        SourceRangeUnit::SheetRow | SourceRangeUnit::TableRow => "行",
-        SourceRangeUnit::Slide => "张幻灯片",
-        SourceRangeUnit::Paragraph => "段",
-        SourceRangeUnit::CsvRecord => "条记录",
-        SourceRangeUnit::TextChar => "字符",
-        SourceRangeUnit::Byte => "字节",
-    };
-    let mut location = if matches!(r.unit, SourceRangeUnit::TextChar | SourceRangeUnit::Byte) {
-        format!("{unit} [{}, {})", r.start, r.end)
-    } else {
-        format!("第 {} {unit}", positions(r.start, r.end))
-    };
-    if let (Some(a), Some(b)) = (r.column_start, r.column_end) {
-        location.push_str(&format!("，第 {} 列", positions(a, b)));
-    }
-    if let Some(label) = &r.label {
-        location = format!("{} · {location}", label.replace(['\r', '\n'], " "));
-    }
-    location
-}
-
 fn context_literal<'a>(
     context: &Value,
     displayed: &'a str,
@@ -124,10 +91,10 @@ fn context_literal<'a>(
     };
     let label = ranges
         .iter()
-        .map(published_range)
+        .map(|range| range_label(range).replace(['\r', '\n'], " "))
         .collect::<Vec<_>>()
         .join("、");
-    let compact = crate::reports::personal::detailed::compact_ranges_label(&ranges);
+    let compact = compact_ranges_label(&ranges);
     let actual_range = range.unwrap_or_default();
     if actual_range != label && actual_range != compact {
         return None;

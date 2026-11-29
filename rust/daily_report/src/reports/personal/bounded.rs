@@ -1,5 +1,5 @@
 use super::{
-    detailed::{fragment, range_label},
+    material::{MaterialRenderer, MaterialView},
     *,
 };
 
@@ -56,32 +56,9 @@ impl PersonalReport {
         // UTF-8 uses up to four bytes per Unicode scalar in the final body.
         check_attachment_budget(markdown.len(), 0)?;
         let labels = material_labels(&self.sources);
-        let dedup_shared = template.contains("part.previous");
-        let mut seen = HashMap::new();
-        let mut headings = HashMap::new();
-        if dedup_shared {
-            for source in &self.sources {
-                let path = source.relative_path.as_deref().unwrap_or("");
-                for entry in source.coverage_limits["personal"]["context"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(text) = entry["text"].as_str() {
-                        headings.insert((path, text.trim()), None);
-                    }
-                }
-            }
-        }
+        let mut materials = MaterialRenderer::new(self, MaterialView::Bounded(template));
         for source in &self.sources {
-            let block = self.detailed_material(
-                &render,
-                source,
-                &labels[&source.source_id],
-                &mut seen,
-                &mut headings,
-                super::detailed::MaterialMode::Bounded { dedup_shared },
-            )?;
+            let block = materials.render(&render, source, &labels[&source.source_id])?;
             check_attachment_budget(markdown.len() + 1 + block.len(), 0).map_err(|_| {
                 ReportError::new(
                     "PERSONAL_REPORT_TOO_LARGE",
@@ -169,55 +146,6 @@ fn check_attachment_budget(attachment: usize, wrappers: usize) -> Result<(), Rep
     Ok(())
 }
 
-pub(super) fn omitted_ranges(source: &ReportSource) -> Result<Vec<String>, ReportError> {
-    let raw = &source.coverage_limits["evidence_audit"]["omitted_ranges"];
-    let mut parsed = Vec::new();
-    for value in raw.as_array().into_iter().flatten() {
-        let range = SourceRange::deserialize(value).map_err(|_| invalid("未覆盖范围格式无效"))?;
-        range
-            .validate()
-            .map_err(|_| invalid("未覆盖范围位置无效"))?;
-        parsed.push(range);
-    }
-    let mut groups: Vec<(Option<String>, SourceRangeUnit, Vec<SourceRange>)> = Vec::new();
-    for range in parsed {
-        if let Some((_, _, list)) = groups
-            .iter_mut()
-            .find(|(label, unit, _)| *label == range.label && *unit == range.unit)
-        {
-            list.push(range);
-        } else {
-            groups.push((range.label.clone(), range.unit, vec![range]));
-        }
-    }
-    let mut gaps = Vec::new();
-    for (_, _, mut list) in groups {
-        list.sort_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<SourceRange> = Vec::new();
-        for range in list {
-            if let Some(prev) = merged.last_mut().filter(|prev| range.start <= prev.end) {
-                prev.end = prev.end.max(range.end);
-                if let (Some(cs), Some(ce)) = (range.column_start, range.column_end) {
-                    prev.column_start = Some(prev.column_start.map_or(cs, |old| old.min(cs)));
-                    prev.column_end = Some(prev.column_end.map_or(ce, |old| old.max(ce)));
-                }
-            } else {
-                merged.push(range);
-            }
-        }
-        for range in merged {
-            gaps.push(format!(
-                "解析或摘录上限导致未覆盖 · {}",
-                range_label(&range)
-            ));
-        }
-    }
-    if (source.parse_truncated || source.excerpt_truncated) && gaps.is_empty() {
-        gaps.push("解析或摘录达到上限，未覆盖的确切位置未能确认。".into());
-    }
-    Ok(gaps)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +168,9 @@ mod tests {
     fn test_report(block_count: usize, omitted_rows: u64) -> (PersonalReport, String) {
         let context = RunContext::new(
             new_run_id(),
-            Utc::now(),
+            "2026-11-26T01:00:00Z"
+                .parse::<chrono::DateTime<Utc>>()
+                .unwrap(),
             parse_date("2026-11-25").unwrap(),
             "isolated".into(),
         )
@@ -308,6 +238,25 @@ mod tests {
             PersonalReport::from_selection(&context, "work", &selection),
             header,
         )
+    }
+
+    #[test]
+    fn shared_material_keeps_both_attachment_formats_byte_stable() {
+        let (mut report, _) = test_report(3, 2);
+        report.schema_version = 6;
+        let bounded = report.prepare_bounded_attachment(SCAN_TEMPLATE_V7).unwrap();
+        report
+            .render_detailed_output(DETAILED_SCAN_TEMPLATE)
+            .unwrap();
+        let detailed = report.evidence_attachment.unwrap();
+        assert_eq!(
+            detailed.sha256,
+            "e40f5c7d36015f270e6f1142ec53330b3c509103fcfc87ed54400adef1ef4dd9"
+        );
+        assert_eq!(
+            bounded.sha256,
+            "df0fad3fae54d1a5ee7453d7f82042c4418d76aa4e283bbeab73133ffc456f6d"
+        );
     }
 
     #[test]

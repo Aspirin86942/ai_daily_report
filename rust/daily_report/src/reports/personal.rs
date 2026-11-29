@@ -6,11 +6,10 @@ use crate::{
     ReportError,
 };
 use chrono::{DateTime, Utc};
-use daily_parsers::contract::{SourceRange, SourceRangeUnit};
 use minijinja::{context, Environment, Template, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::types::{MAX_FILE_CHARS, MAX_USER_CHARS};
 pub const MAX_INPUT_CHARS: usize = MAX_FILE_CHARS + MAX_USER_CHARS;
@@ -614,6 +613,16 @@ pub(crate) fn compile_template<'env, 'source>(
         .map_err(|_| invalid("个人日报模板无效"))
 }
 
+fn fragment(template: &Template<'_, '_>, view: Value) -> Result<String, ReportError> {
+    let text = template
+        .render(view)
+        .map_err(|_| invalid("个人日报排版失败"))?;
+    Ok(format!(
+        "{}\n",
+        text.replace("\r\n", "\n").replace('\r', "\n").trim_end()
+    ))
+}
+
 fn validate_attachment_link(markdown: &str, link: &str) -> Result<(), ReportError> {
     if !markdown.contains(&format!("]({link})")) {
         return Err(invalid("正文缺少完整依据附件链接"));
@@ -643,6 +652,8 @@ fn too_large() -> ReportError {
 }
 
 mod bounded;
-pub(crate) mod detailed;
+mod detailed;
+mod material;
 pub(crate) use bounded::bounded_body;
-use detailed::block_context;
+use material::block_context;
+pub(crate) use material::{compact_ranges_label, range_label};
