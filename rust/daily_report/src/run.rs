@@ -31,6 +31,18 @@ pub struct App {
     scanner: OnceLock<Scanner>,
 }
 
+impl<'a> From<&'a App> for crate::maintenance::retention::RetentionInputs<'a> {
+    fn from(app: &'a App) -> Self {
+        Self {
+            policy: &app.config.retention,
+            scope_id: &app.config.report.scope_id,
+            store: &app.store,
+            snapshots: &app.snapshots,
+            processing: app.processing.as_ref(),
+        }
+    }
+}
+
 impl App {
     pub fn open(config: AppConfig, now: DateTime<Utc>) -> Result<Self, ReportError> {
         Self::open_started(config, now, Instant::now())

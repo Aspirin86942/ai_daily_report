@@ -1,17 +1,18 @@
 use crate::{
+    config::Retention,
     infra::{
         fs::{read_bounded_bytes, reject_redirects},
         json::{digest, valid_hash, valid_run_id},
         locking::ReportLock,
     },
-    run::App,
-    snapshots::SnapshotRef,
+    processing_cache::ProcessingSession,
+    snapshots::{SnapshotRef, SnapshotStore},
     store::{
         queries::{
             all_metadata, all_run_records, clear_run_snapshot_and_calls,
             current_referenced_run_ids, is_personal_run_meta, open_job_call_run_ids,
         },
-        RunStatus,
+        RunStatus, Store,
     },
     types::RunPhase,
     ReportError,
@@ -34,6 +35,15 @@ pub struct RetentionResult {
     pub planned_files: usize,
     pub dry_run: bool,
 }
+
+pub struct RetentionInputs<'a> {
+    pub(crate) policy: &'a Retention,
+    pub(crate) scope_id: &'a str,
+    pub(crate) store: &'a Store,
+    pub(crate) snapshots: &'a SnapshotStore,
+    pub(crate) processing: Option<&'a ProcessingSession>,
+}
+
 struct Candidate {
     run_id: String,
     files: Vec<(PathBuf, u64, String)>,
@@ -60,7 +70,7 @@ fn ids(value: &Value, key: &str, into: &mut BTreeSet<String>) {
     }
 }
 fn collect_protected_runs(
-    app: &App,
+    snapshots: &SnapshotStore,
     conn: &rusqlite::Connection,
     runs: &[crate::store::RunRecord],
     metadata: &BTreeMap<String, String>,
@@ -117,7 +127,7 @@ fn collect_protected_runs(
                 path: path.clone(),
                 sha256: sha.clone(),
             };
-            match app.snapshots.read(&reference) {
+            match snapshots.read(&reference) {
                 Ok(value) => {
                     for field in ["recovery_inputs", "reused_calls", "prior_calls"] {
                         if let Some(value) = value.get(field) {
@@ -145,7 +155,7 @@ fn collect_protected_runs(
 }
 
 fn collect_candidates(
-    app: &App,
+    inputs: &RetentionInputs<'_>,
     runs: Vec<crate::store::RunRecord>,
     current: &BTreeSet<String>,
     protected: &BTreeSet<String>,
@@ -154,9 +164,9 @@ fn collect_candidates(
     result: &mut RetentionResult,
 ) -> Result<Vec<Candidate>, ReportError> {
     let file_cutoff =
-        now - chrono::Duration::days(app.config.retention.input_snapshot_days.min(365000) as i64);
+        now - chrono::Duration::days(inputs.policy.input_snapshot_days.min(365000) as i64);
     let run_cutoff =
-        now - chrono::Duration::days(app.config.retention.terminal_run_days.min(365000) as i64);
+        now - chrono::Duration::days(inputs.policy.terminal_run_days.min(365000) as i64);
     let mut candidates = Vec::new();
     for run in runs {
         if is_personal_run_meta(metadata, &run.run_id) {
@@ -180,7 +190,7 @@ fn collect_candidates(
                 "运行目录身份无效",
             ));
         }
-        let directory = app.snapshots.root.join(&run.run_id);
+        let directory = inputs.snapshots.root.join(&run.run_id);
         reject_redirects(&directory, "RETENTION_PATH_REDIRECTED")?;
         let mut files = Vec::new();
         let mut preserve = false;
@@ -240,14 +250,15 @@ fn collect_candidates(
 }
 
 fn execute_candidates(
-    app: &App,
+    inputs: &RetentionInputs<'_>,
     candidates: Vec<Candidate>,
     now: DateTime<Utc>,
     result: &mut RetentionResult,
 ) -> Result<(), ReportError> {
-    if let Some(session) = &app.processing {
+    if let Some(session) = inputs.processing {
         session.prune_snapshots()?;
-        app.store
+        inputs
+            .store
             .compact_personal(now, &session.quota.root.join("snapshots"))?;
     }
     for candidate in candidates {
@@ -263,11 +274,11 @@ fn execute_candidates(
             result.deleted_files += 1;
             result.reclaimed_bytes += size;
         }
-        let directory = app.snapshots.root.join(&candidate.run_id);
+        let directory = inputs.snapshots.root.join(&candidate.run_id);
         if directory.exists() && fs::read_dir(&directory)?.next().is_none() {
             fs::remove_dir(&directory)?;
         }
-        let mut conn = app.store.connection()?;
+        let mut conn = inputs.store.connection()?;
         if clear_run_snapshot_and_calls(&mut conn, &candidate.run_id, candidate.delete_run)? {
             result.deleted_runs += 1;
         }
@@ -276,31 +287,38 @@ fn execute_candidates(
 }
 
 /// Operates only on known, expired snapshot files. All path/hash checks precede deletion.
-pub fn cleanup(
-    app: &App,
+pub fn cleanup<T>(
+    source: &T,
     now: DateTime<Utc>,
     execute: bool,
-) -> Result<RetentionResult, ReportError> {
-    let _lock = ReportLock::acquire(
-        &app.store.path,
-        &app.config.report.scope_id,
-        Duration::from_secs(5),
-    )?;
-    reject_redirects(&app.snapshots.root, "RETENTION_PATH_REDIRECTED")?;
-    let conn = app.store.connection()?;
+) -> Result<RetentionResult, ReportError>
+where
+    for<'a> RetentionInputs<'a>: From<&'a T>,
+{
+    let inputs = RetentionInputs::from(source);
+    let _lock = ReportLock::acquire(&inputs.store.path, inputs.scope_id, Duration::from_secs(5))?;
+    reject_redirects(&inputs.snapshots.root, "RETENTION_PATH_REDIRECTED")?;
+    let conn = inputs.store.connection()?;
     let runs = all_run_records(&conn)?;
     let current = current_referenced_run_ids(&conn, &runs)?;
     let metadata = all_metadata(&conn)?;
-    let protected = collect_protected_runs(app, &conn, &runs, &metadata)?;
+    let protected = collect_protected_runs(inputs.snapshots, &conn, &runs, &metadata)?;
     drop(conn);
     let mut result = RetentionResult {
         dry_run: !execute,
         ..Default::default()
     };
-    let candidates =
-        collect_candidates(app, runs, &current, &protected, &metadata, now, &mut result)?;
+    let candidates = collect_candidates(
+        &inputs,
+        runs,
+        &current,
+        &protected,
+        &metadata,
+        now,
+        &mut result,
+    )?;
     if execute {
-        execute_candidates(app, candidates, now, &mut result)?;
+        execute_candidates(&inputs, candidates, now, &mut result)?;
     }
     Ok(result)
 }

@@ -66,7 +66,9 @@ fn cleanup_keeps_unknown_modified_unfinished_and_cross_generation_inputs() {
         None,
         json!({"recovery_inputs":{"prior_calls":[{"run_id":parent}]}}),
     );
-    let dry = retention::cleanup(&app, now(), false).unwrap();
+    // The public entry point can still be passed as a function taking a borrowed App.
+    let cleanup: fn(&App, DateTime<Utc>, bool) -> Result<_, _> = retention::cleanup;
+    let dry = cleanup(&app, now(), false).unwrap();
     assert_eq!(dry.planned_files, 1);
     assert!(path.exists());
     let done = retention::cleanup(&app, now(), true).unwrap();
