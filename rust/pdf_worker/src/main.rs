@@ -7,13 +7,14 @@ use daily_parsers::{
 };
 use std::{env, io, process};
 
+mod error;
 mod excerpt;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod reader;
 mod source;
 
-use reader::{check_deadline, is_valid_text_char, PdfError, PdfReader};
+use reader::PdfReader;
 
 fn main() -> process::ExitCode {
     match run() {

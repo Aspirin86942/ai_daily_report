@@ -1,4 +1,4 @@
-use crate::{check_deadline, PdfError};
+use crate::error::PdfError;
 use daily_parsers::{
     discovery::build_source_version,
     pdf_wire::{file_identity_sha256, reader_sha256, InspectAndExtract, PdfSourceGuard},
@@ -11,6 +11,14 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Instant, UNIX_EPOCH},
 };
+
+pub(super) fn check_deadline(deadline: Instant) -> Result<(), PdfError> {
+    if Instant::now() >= deadline {
+        Err(PdfError::Timeout)
+    } else {
+        Ok(())
+    }
+}
 
 pub(super) struct OpenSource {
     pub(super) file: File,

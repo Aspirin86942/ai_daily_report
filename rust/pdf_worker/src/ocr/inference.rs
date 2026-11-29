@@ -1,4 +1,4 @@
-use crate::PdfError;
+use crate::error::PdfError;
 use daily_parsers::pdf_wire::reader_sha256;
 use rusto_core::{
     config::InitializeConfig,

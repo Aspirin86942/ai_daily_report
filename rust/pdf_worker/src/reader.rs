@@ -1,5 +1,6 @@
 use crate::{
-    excerpt,
+    error::PdfError,
+    excerpt::{self, is_valid_text_char},
     source::{OpenSource, ReadState},
 };
 use daily_parsers::{
@@ -16,85 +17,6 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum PdfError {
-    #[error("PDFIUM_UNAVAILABLE: {0}")]
-    Library(#[from] std::io::Error),
-    #[error("PDF_PARSE_FAILED: {0}")]
-    Native(#[from] PdfiumError),
-    #[error("FPDF_ERR_FORMAT")]
-    InvalidPdf,
-    #[error("FPDF_ERR_PASSWORD")]
-    Protected,
-    #[error("PDF source could not be read")]
-    SourceIo,
-    #[error("PDF source identity changed")]
-    SourceChanged,
-    #[error("PDF page window is invalid")]
-    Pages,
-    #[error("PDF document has no pages")]
-    NoPages,
-    #[error("PDF source exceeds the size limit")]
-    TooLarge,
-    #[error("PDF request is invalid")]
-    Request,
-    #[error("PDF request exceeded its deadline")]
-    Timeout,
-    #[error("PDF_OCR_UNAVAILABLE")]
-    OcrUnavailable,
-    #[cfg(feature = "ocr")]
-    #[error("PDF_OCR_PAGE_LIMIT")]
-    OcrLimits,
-    #[error("PDF_OCR_PAGE_NOT_IMAGE_ONLY")]
-    OcrIneligible,
-    #[cfg(feature = "ocr")]
-    #[error("PDF_OCR_MODEL_MISSING")]
-    OcrModelMissing,
-    #[cfg(feature = "ocr")]
-    #[error("PDF_OCR_MODEL_MISMATCH")]
-    OcrModelMismatch,
-    #[cfg(feature = "ocr")]
-    #[error("PDF_OCR_FAILED")]
-    OcrFailed,
-}
-
-impl PdfError {
-    fn from_native_open(error: PdfiumError) -> Self {
-        match error {
-            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FormatError) => {
-                Self::InvalidPdf
-            }
-            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
-                Self::Protected
-            }
-            error => Self::Native(error),
-        }
-    }
-
-    fn diagnostic(&self, request: &InspectAndExtract) -> WorkerDiagnostic {
-        let (code, retryable) = match self {
-            Self::Protected => ("PDF_PROTECTED", false),
-            Self::SourceIo => ("PARSER_START_FAILED", true),
-            Self::SourceChanged => ("SOURCE_VERSION_CHANGED", true),
-            Self::TooLarge => ("FILE_TOO_LARGE", false),
-            Self::Request | Self::Pages => ("PARSER_INVALID_PAYLOAD", false),
-            Self::Timeout => ("PARSER_TIMEOUT", true),
-            Self::OcrIneligible => ("PARSER_INVALID_PAYLOAD", false),
-            #[cfg(feature = "ocr")]
-            Self::OcrLimits => ("PARSER_INVALID_PAYLOAD", false),
-            _ => ("PARSER_FAILED", false),
-        };
-        WorkerDiagnostic {
-            error_code: code.into(),
-            message: self.to_string(),
-            retryable,
-            stage: if retryable { "process" } else { "parse" }.into(),
-            file_path: Some(request.parse.file_path.clone()),
-            backend: Some(request.parse.backend.as_str().into()),
-        }
-    }
-}
 
 pub(super) struct PdfReader {
     pdfium: Pdfium,
@@ -380,25 +302,4 @@ fn page_images(page: &PdfPage<'_>) -> Option<bool> {
         }
     }
     found
-}
-
-pub(super) fn check_deadline(deadline: Instant) -> Result<(), PdfError> {
-    if Instant::now() >= deadline {
-        Err(PdfError::Timeout)
-    } else {
-        Ok(())
-    }
-}
-
-/// The frozen classifier ignores whitespace, controls, format and private-use characters.
-pub(super) fn is_valid_text_char(c: char) -> bool {
-    !c.is_whitespace()
-        && !c.is_control()
-        && c != '\u{fffd}'
-        && !matches!(c as u32,
-        0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
-        0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f |
-        0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f |
-        0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f |
-        0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
 }

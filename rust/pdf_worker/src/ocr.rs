@@ -1,4 +1,4 @@
-use crate::{check_deadline, is_valid_text_char, PdfError};
+use crate::{error::PdfError, excerpt::is_valid_text_char, source::check_deadline};
 use daily_parsers::contract::{
     AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, OCR_CHARS_PER_FILE,
     OCR_PAGES_PER_FILE, OCR_RANGE_LABEL,

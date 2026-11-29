@@ -1,5 +1,5 @@
-use super::lines;
-use crate::{is_valid_text_char, PdfError};
+use super::{is_valid_text_char, lines};
+use crate::error::PdfError;
 use pdfium_render::prelude::*;
 
 struct TextRun {
