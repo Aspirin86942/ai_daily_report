@@ -1,5 +1,6 @@
 use super::{
     cache::{CacheKey, CacheQuery, PdfNegative, PdfObservation, PdfWindow},
+    config::MAX_PARSED_FILE_CHARS,
     pdf::{PdfClient, PdfClientError},
     sha256_hex,
     source_guard::{observe, source_changed, source_sha256, SourceGuard},
@@ -22,8 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_FILE_CHARS: u64 = 60_000;
-pub(super) const MAX_TOTAL_CHARS: u64 = 180_000;
 const PARSE_POLICY: &str = "scan_v4";
 pub(super) const PDF: ParserBackend = ParserBackend::RustPdfiumV3;
 
@@ -258,8 +257,8 @@ pub(super) fn inspection_query(query: &CacheQuery) -> CacheQuery {
 
 fn text_profile(profile: &NormalizedScannerSettings) -> daily_parsers::settings::TextParseProfile {
     let mut text = profile.parse.text.clone();
-    text.max_chars = text.max_chars.min(MAX_FILE_CHARS);
-    text.excerpt_max_chars = text.excerpt_max_chars.min(MAX_FILE_CHARS);
+    text.max_chars = text.max_chars.min(MAX_PARSED_FILE_CHARS);
+    text.excerpt_max_chars = text.excerpt_max_chars.min(MAX_PARSED_FILE_CHARS);
     text
 }
 
@@ -289,7 +288,11 @@ fn pdf_limits(profile: &NormalizedScannerSettings, window: &PdfWindow) -> Parser
     } else {
         ParserLimits::Pdf {
             max_pages: window.extract_max_pages,
-            excerpt_max_chars: profile.parse.pdf.excerpt_max_chars.min(MAX_FILE_CHARS),
+            excerpt_max_chars: profile
+                .parse
+                .pdf
+                .excerpt_max_chars
+                .min(MAX_PARSED_FILE_CHARS),
             selected_pages: None,
         }
     }
@@ -297,7 +300,8 @@ fn pdf_limits(profile: &NormalizedScannerSettings, window: &PdfWindow) -> Parser
 
 fn office_profile(profile: &NormalizedScannerSettings) -> OfficeParseProfile {
     let mut office = profile.parse.office.clone();
-    office.document_excerpt_max_chars = office.document_excerpt_max_chars.min(MAX_FILE_CHARS);
+    office.document_excerpt_max_chars =
+        office.document_excerpt_max_chars.min(MAX_PARSED_FILE_CHARS);
     office
 }
 
@@ -568,7 +572,7 @@ fn parsed_outcome(
         || result.file_type != file.file.extension
         || result.file_path != file.file.path
         || result.observed_source_version != file.file.source_version
-        || result.content.chars().count() > MAX_FILE_CHARS as usize
+        || result.content.chars().count() > MAX_PARSED_FILE_CHARS as usize
         || result
             .evidence_audit
             .as_ref()

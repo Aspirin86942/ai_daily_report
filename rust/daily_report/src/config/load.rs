@@ -1,8 +1,5 @@
 use super::{invalid, Paths, ReportProfile, ReportSettings};
-use crate::{
-    types::{MAX_FILE_CHARS, SCAN_CACHE_FILENAME},
-    ReportError,
-};
+use crate::{scan::config::apply_personal_limits, types::SCAN_CACHE_FILENAME, ReportError};
 use daily_parsers::settings::ScannerSettings;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
@@ -380,17 +377,7 @@ impl super::AppConfig {
             config.recovery.run_budget_seconds = 300;
             config.recovery.lock_wait_seconds = config.recovery.lock_wait_seconds.min(5.0);
             config.recovery.model_workers = 1;
-            // Leave room for user notes and model execution within the daily budget.
-            config.scanner.max_workers.get_or_insert_with(|| {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as u64
-            });
-            for (setting, limit) in [
-                (&mut config.scanner.total_max_chars, MAX_FILE_CHARS as u64),
-                (&mut config.scanner.total_deadline_ms, 120_000),
-            ] {
-                let value = setting.get_or_insert(limit);
-                *value = (*value).min(limit);
-            }
+            apply_personal_limits(&mut config.scanner);
         }
         config.validate()?;
         // Explicitly disabling the optional parser preserves frozen configuration identities.

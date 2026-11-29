@@ -12,6 +12,32 @@ const DEFAULT_ALLOWED_EXTENSIONS: &[&str] = &[
 const DEFAULT_IGNORED_PATTERNS: &[&str] = &["~$*", "*.tmp"];
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
+const MAX_SCAN_DEADLINE_MS: u64 = 120_000;
+pub(super) const MAX_PARSED_FILE_CHARS: u64 = 60_000;
+
+fn default_worker_count() -> u64 {
+    std::thread::available_parallelism().map_or(1, |count| count.get().min(4)) as u64
+}
+
+fn scan_deadline_ms(setting: Option<u64>) -> u64 {
+    setting
+        .unwrap_or(MAX_SCAN_DEADLINE_MS)
+        .min(MAX_SCAN_DEADLINE_MS)
+}
+
+/// Freeze effective personal scan limits into the configuration before fingerprinting it.
+pub(crate) fn apply_personal_limits(raw: &mut ScannerSettings) {
+    raw.max_workers.get_or_insert_with(default_worker_count);
+    let file_budget = crate::types::MAX_FILE_CHARS as u64;
+    raw.total_max_chars = Some(raw.total_max_chars.unwrap_or(file_budget).min(file_budget));
+    raw.total_deadline_ms = Some(scan_deadline_ms(raw.total_deadline_ms));
+}
+
+pub(super) fn char_budget(profile: &NormalizedScannerSettings) -> u64 {
+    (crate::types::MAX_FILE_CHARS as u64)
+        .min(profile.parse.aggregate_max_chars)
+        .min(profile.context.global_max_chars)
+}
 
 /// Merge caller-controlled leaves with the current compiled scanner policy.
 /// Routing and backend identities are deliberately not part of
@@ -53,9 +79,7 @@ pub fn normalize_scanner_settings(
                 .unwrap_or_else(|| "local_only".to_string()),
         },
         execution: ExecutionProfile {
-            max_workers: raw.max_workers.unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, |count| count.get().min(4)) as u64
-            }),
+            max_workers: raw.max_workers.unwrap_or_else(default_worker_count),
             max_file_size_bytes,
             discovery_timeout_ms: raw.discovery_timeout_seconds.unwrap_or(30) * 1_000,
             file_timeout_ms: raw.file_timeout_seconds.unwrap_or(30) * 1_000,
@@ -118,7 +142,7 @@ pub fn normalize_scanner_settings(
         max_pdf_text_extractions: raw.max_pdf_text_extractions.unwrap_or(8),
         max_total_pdf_classification_pages: raw.max_total_pdf_classification_pages.unwrap_or(80),
         pdf_classification_timeout_ms: raw.pdf_classification_timeout_ms.unwrap_or(2_000),
-        total_deadline_ms: raw.total_deadline_ms.unwrap_or(120_000).min(120_000),
+        total_deadline_ms: scan_deadline_ms(raw.total_deadline_ms),
         worker_max_requests: raw.worker_max_requests.unwrap_or(128),
         worker_idle_ttl_ms: raw.worker_idle_ttl_ms.unwrap_or(30_000),
         worker_rss_limit_bytes: worker_memory,

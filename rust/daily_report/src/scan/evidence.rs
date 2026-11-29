@@ -1,9 +1,10 @@
 use super::{
     allocation::{allocate_excerpts, ExcerptInput},
+    config::char_budget,
     parse::{self, Candidate},
     scheduler::Scheduler,
     sha256_hex,
-    sources::{ScanBenchFile, ScannedFile, SourceProfile},
+    sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile},
 };
 use chrono::{DateTime, Utc};
 use daily_parsers::{
@@ -46,18 +47,6 @@ pub struct ScanStats {
     pub cache_commit_ms: u64,
 }
 
-#[derive(Debug, Clone)]
-pub struct PdfRuntime {
-    pub status: ClassifyStatus,
-    pub examined_pages: Option<u64>,
-    pub page_count: Option<u64>,
-    pub reused: bool,
-    pub attempted: bool,
-    pub requests: u64,
-    pub native_document_opens: u64,
-    pub native_page_reads: u64,
-}
-
 pub(super) struct Scan<'a> {
     pub files: &'a [Candidate],
     pub observed_at: DateTime<Utc>,
@@ -69,12 +58,6 @@ pub(super) struct Scan<'a> {
     pub discovery_ms: u64,
     pub parse_ms: u64,
     pub snapshot_ms: u64,
-}
-
-pub(super) fn char_budget(profile: &NormalizedScannerSettings) -> u64 {
-    parse::MAX_TOTAL_CHARS
-        .min(profile.parse.aggregate_max_chars)
-        .min(profile.context.global_max_chars)
 }
 
 pub(super) fn assemble<const BENCHMARK: bool>(

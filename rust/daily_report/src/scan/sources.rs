@@ -1,15 +1,17 @@
 pub(crate) use super::allocation::{range_spans, ranges_for, AllocatedExcerpt, ExcerptBlock};
 use super::{
     allocation::range_gaps,
+    config::{char_budget, MAX_PARSED_FILE_CHARS},
     parse::{self, Candidate, Completed, Outcome},
     sha256_hex,
     source_guard::file_source_id,
-    PdfRuntime, PARSER_CONTENT_IDENTITY,
+    PARSER_CONTENT_IDENTITY,
 };
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{
-        ContentUnit, ParsedContentAudit, SourceGuardKind, SourceRange, SourceRangeUnit, WorkerLane,
+        ClassifyStatus, ContentUnit, ParsedContentAudit, SourceGuardKind, SourceRange,
+        SourceRangeUnit, WorkerLane,
     },
     pdf_wire::PdfNegativeKind,
     settings::{
@@ -50,8 +52,8 @@ impl SourceProfile {
         let mut limits = serde_json::to_value(&profile.parse).expect("serializable parse profile");
         limits["scan_admission"] = json!({
             "candidate_limit": profile.max_candidate_files,
-            "file_char_limit": parse::MAX_FILE_CHARS,
-            "total_char_limit": super::evidence::char_budget(profile),
+            "file_char_limit": MAX_PARSED_FILE_CHARS,
+            "total_char_limit": char_budget(profile),
             "pdf_inspection_page_limit": profile.max_total_pdf_classification_pages,
             "pdf_extraction_limit": profile.max_pdf_text_extractions,
         });
@@ -107,6 +109,18 @@ pub struct ScanExcerpt<'a> {
     pub read_ranges: Option<&'a [SourceRange]>,
     pub omitted_ranges: &'a [SourceRange],
     pub ranges: Option<&'a [SourceRange]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfRuntime {
+    pub status: ClassifyStatus,
+    pub examined_pages: Option<u64>,
+    pub page_count: Option<u64>,
+    pub reused: bool,
+    pub attempted: bool,
+    pub requests: u64,
+    pub native_document_opens: u64,
+    pub native_page_reads: u64,
 }
 
 #[derive(Debug, Clone)]

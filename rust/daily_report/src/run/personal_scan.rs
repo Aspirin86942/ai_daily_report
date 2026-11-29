@@ -194,7 +194,11 @@ fn materials(
 
 pub fn prepare(app: &App, request: &ReportRequest) -> Result<Selection, ReportError> {
     let mut selection = Selection::default();
-    let notes = input::personal_notes(&app.config, &request.context, &request.input)?;
+    let notes = input::personal_notes(
+        &app.config.report.notes_dir,
+        request.context.target_date,
+        &request.input,
+    )?;
     if !notes.is_empty() {
         selection.summary.selected_chars = notes.chars().count();
         selection.materials.push(Material {

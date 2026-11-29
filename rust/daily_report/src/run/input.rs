@@ -5,12 +5,13 @@ use crate::{
         sources::{ScannedFile, SourceProfile},
         ScanResult,
     },
-    types::RunContext,
+    types::MAX_USER_CHARS,
     ReportError,
 };
+use chrono::NaiveDate;
 use daily_parsers::settings::{EngineStatus, ErrorCode, ParseStatus};
 use serde_json::Value;
-use std::{collections::BTreeSet, fs::File, io::Read};
+use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
 pub(super) fn scan_gaps(scan: &ScanResult, gaps: &mut Vec<CoverageGap>) -> Result<(), ReportError> {
     for warning in scan
@@ -175,24 +176,24 @@ pub(super) fn report_source(
 }
 
 pub(crate) fn personal_notes(
-    config: &crate::config::AppConfig,
-    context: &RunContext,
+    notes_dir: &Path,
+    target_date: NaiveDate,
     input: &str,
 ) -> Result<String, ReportError> {
-    let path = config
-        .report
-        .notes_dir
-        .join(format!("{}.md", context.target_date));
+    const BOM: char = '\u{feff}';
+    const MAX_NOTES_BYTES: usize = MAX_USER_CHARS * char::MAX.len_utf8() + BOM.len_utf8();
+    let path = notes_dir.join(format!("{target_date}.md"));
     reject_redirects(&path, "NOTES_PATH_REDIRECTED")?;
     let mut bytes = Vec::new();
     match File::open(&path) {
         Ok(file) => {
-            file.take(8_004).read_to_end(&mut bytes)?;
+            file.take(MAX_NOTES_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    if bytes.len() > 8_003 || input.chars().count() > 2_000 {
+    if bytes.len() > MAX_NOTES_BYTES || input.chars().count() > MAX_USER_CHARS {
         return Err(ReportError::new(
             "USER_INPUT_TOO_LARGE",
             "单日补充最多 2,000 字，请缩短原文",
@@ -202,7 +203,7 @@ pub(crate) fn personal_notes(
         .map_err(|_| ReportError::new("NOTES_ENCODING_INVALID", "补充须为 UTF-8"))?;
     let mut seen = BTreeSet::new();
     let mut paragraphs = Vec::new();
-    for text in [input, file_text.trim_start_matches('\u{feff}')] {
+    for text in [input, file_text.trim_start_matches(BOM)] {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         for paragraph in normalized
             .split("\n\n")
@@ -215,11 +216,38 @@ pub(crate) fn personal_notes(
         }
     }
     let text = paragraphs.join("\n\n");
-    if text.chars().count() > 2_000 {
+    if text.chars().count() > MAX_USER_CHARS {
         return Err(ReportError::new(
             "USER_INPUT_TOO_LARGE",
             "合并后的单日补充超过 2,000 字，请缩短原文",
         ));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_allow_a_bom_and_deduplication_at_the_unicode_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        let path = dir.path().join("2026-11-28.md");
+        let notes = "🦀".repeat(2_000);
+        let mut bytes = format!("\u{feff}{notes}").into_bytes();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(personal_notes(dir.path(), date, &notes).unwrap(), notes);
+        assert_eq!(
+            personal_notes(dir.path(), date, "a").unwrap_err().code,
+            "USER_INPUT_TOO_LARGE"
+        );
+
+        bytes.push(0xff);
+        std::fs::write(path, bytes).unwrap();
+        assert_eq!(
+            personal_notes(dir.path(), date, "").unwrap_err().code,
+            "USER_INPUT_TOO_LARGE"
+        );
+    }
 }

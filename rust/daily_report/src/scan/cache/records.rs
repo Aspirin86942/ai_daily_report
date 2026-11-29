@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::config::MAX_PARSED_FILE_CHARS;
 use daily_parsers::{
     contract::{ContentUnitKind, ParserBackend, SourceRangeUnit, OCR_RANGE_LABEL},
     hex,
@@ -8,8 +9,7 @@ use rusqlite::Row;
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FILE_CHARS: usize = 60_000;
-pub(super) const MAX_CONTENT_BYTES: usize = MAX_FILE_CHARS * 4;
+pub(super) const MAX_CONTENT_BYTES: usize = MAX_PARSED_FILE_CHARS as usize * char::MAX.len_utf8();
 
 impl CacheKey {
     fn valid(&self) -> bool {
@@ -118,7 +118,11 @@ impl ParsePayload {
             || result.file_path.contains('\0')
             || !result.parser_backend.supports(&result.file_type)
             || result.worker_lane != result.parser_backend.lane()
-            || result.content.chars().take(MAX_FILE_CHARS + 1).count() > MAX_FILE_CHARS
+            || result
+                .content
+                .chars()
+                .nth(MAX_PARSED_FILE_CHARS as usize)
+                .is_some()
         {
             return false;
         }

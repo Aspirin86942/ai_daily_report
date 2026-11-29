@@ -1,6 +1,6 @@
 use super::{
     cache::{CacheHits, CacheQuery, CacheValue, PdfNegative, PdfObservation, PdfWindow, ScanCache},
-    evidence::char_budget,
+    config::char_budget,
     parse::{self, Candidate, Completed, Outcome, PdfScan, PDF},
     pdf::{PdfActivity, PdfClient},
     sha256_hex, snapshot_limits, snapshot_reference, SnapshotManifest, SnapshotRow,

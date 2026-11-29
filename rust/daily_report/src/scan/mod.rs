@@ -39,8 +39,8 @@ use std::{
 
 pub use crate::infra::json::digest as sha256_hex;
 pub use daily_parsers::PARSER_CONTENT_IDENTITY;
-pub use evidence::{PdfRuntime, ScanResult, ScanStats};
-pub use sources::{ScanBenchFile, ScannedFile, SourceProfile};
+pub use evidence::{ScanResult, ScanStats};
+pub use sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile};
 
 const SNAPSHOT_POLICY: &str = "scan_snapshot_v4";
 
@@ -621,7 +621,7 @@ fn snapshot_limits(profile: &NormalizedScannerSettings) -> [u64; 4] {
         profile.max_candidate_files,
         profile.max_pdf_text_extractions,
         profile.max_total_pdf_classification_pages,
-        evidence::char_budget(profile),
+        config::char_budget(profile),
     ]
 }
 
