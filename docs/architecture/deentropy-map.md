@@ -1,4 +1,43 @@
-# 架构基线地图、依赖图与规范偏离清单（Baseline: `b69a04a4`）
+# 架构地图、依赖与状态所有权
+
+## 当前产品与代码入口
+
+用户通过 Windows 命令行或计划任务生成个人日报，在 Markdown 正文中查看事项、在独立附件中查看原文与范围。交互契约是 CLI 参数、退出码、JSON 与模板。本仓库的运行入口见 [main.rs](../../rust/daily_report/src/main.rs)，历史部署以[运行状态记录](../current-state.md)为准。
+
+```mermaid
+flowchart LR
+    CLI["命令行 / Windows 任务"] --> Run["run · 每日编排"]
+    Run --> Scan["scan · 当次观察与缓存"]
+    Scan --> Parsers["daily_parsers · 发现、文本、Office 与 PDF 协议"]
+    Scan -->|PDF 帧 v1| Worker["pdf_worker · PDFium"]
+    Worker --> Parsers
+    Run --> Freeze["snapshots · 冻结输入与响应"]
+    Run --> Model["model · 计划、外部请求、审计"]
+    Run --> Reports["reports · 正文、附件、来源"]
+    Run --> Publish["publish · 写入与修复"]
+    Run --> Store["store · 报告数据库"]
+    Model --> Store
+    Publish --> Store
+    CLI --> Read["search / health / maintenance"]
+    Read --> Store
+```
+
+箭头表示主要调用或协议依赖。上图省略了同一进程内的工具函数。三个 Cargo 包之间只有两个产品包依赖共享解析库。扫描器启动配套 PDF 子进程，两者通过有版本号的消息通信。[Cargo 工作区](../../rust/Cargo.toml) · [PDF 协议](../../rust/daily_parsers/src/pdf_wire.rs)
+
+| 范围 | 规则与状态所有者 | 可核对的边界 |
+| --- | --- | --- |
+| 输入、配置与身份 | `cli` 解析参数，`config` 合并默认值、指定配置和环境变量，`scan::config` 生成解析配置 | 配置指纹保护恢复；模板、引擎、解析器各有对应的构建身份 |
+| 扫描与解析 | `scan` 调度、分配摘录、记录遗漏与写缓存，`daily_parsers` 实现格式解析并定义证据，`pdf_worker` 管理 PDFium | 单文件解析字符、全部文件字符、输入字节、处理时限分别计量 |
+| 权限与外部服务 | `evidence` 判定材料可用范围，`run` 在发送与发布前复核，`model::transport` 执行网络请求 | 检查失败、预览、已发请求和响应未知均有独立测试 |
+| 运行与恢复 | `run::personal` 编排，`store` 持久化运行阶段、调用与发布记录，`snapshots` 保存冻结字节 | 已冻结材料选材后提交最终输入；修复从保存的输入或报告恢复 |
+| 表现与检索 | `reports` 验证报告内容并渲染模板，`publish` 协调附件和正文，`search` 建立可重建索引 | 历史模板及提示词按版本回放；搜索消费发布的文本与范围 |
+| 数据与并发 | `store` 拥有报告库，`scan::cache` 拥有扫描索引，`processing_cache` 管理暂存配额和预留，`infra` 提供锁、哈希和有界文件操作 | SQLite 事务、文件锁、独立的健康输出锁及不可变文件各有不同生命周期 |
+| 错误、日志与运维 | `ReportError` 保留对外错误码，`model` 管理调用重试，`health` 汇总诊断，`operations` 生成计划与日志 | PowerShell 读取既有任务和健康文件，调度替身用于验证；模型凭据只由配置与传输路径消费 |
+| 测试、构建与历史工具 | Cargo 管理两个程序和共享库，PowerShell 打包和校验，Python 工具以合成数据验证身份、维护和恢复 | 固定的 PDFium、协议配对、本地 HTTP 替身、历史字节夹具和数据库状态测试 |
+
+本轮已核实的重复、治理结果与保留理由见[任务池](deentropy-progress.md)和[决策记录](deentropy-adr.md)。旧包、历史格式及仅用于开发验收的工具保留各自用途。
+
+## 历史基线 `b69a04a4`
 
 本文档记录项目在架构重构工作树（分支 `refactor/arch-deentropy-20261129`，基线提交 `b69a04a4`）下的完整架构测绘。
 
