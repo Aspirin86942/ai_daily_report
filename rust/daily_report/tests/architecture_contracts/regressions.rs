@@ -1,0 +1,430 @@
+use super::{build_crate_graph, forbidden_dependencies, CrateGraph, Tarjan};
+use std::fs;
+
+fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for (relative, source) in files {
+        let file = root.path().join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source.trim_start_matches('\n')).unwrap();
+    }
+    root
+}
+
+fn dependencies<'a>(graph: &'a CrateGraph, module: &str) -> Vec<&'a str> {
+    graph.edges[module].keys().map(String::as_str).collect()
+}
+
+#[test]
+fn dependencies_include_grouped_imports_root_aliases_and_relative_paths() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            r#"
+mod first;
+mod second;
+mod base { pub struct Token; }
+mod reports {
+    mod detail {
+        fn payload(_: Option<crate::base::Token>) {
+            super::super::second::serve();
+        }
+    }
+}
+use second::{Api as Renamed};
+use self::Renamed as RootAlias;
+"#,
+        ),
+        (
+            "first.rs",
+            r#"
+use {
+    crate /* permitted Rust trivia */ :: {
+        {base::{self as domain, Token as Payload}},
+        RootAlias,
+    },
+    std::fmt,
+};
+pub fn apply() {}
+"#,
+        ),
+        (
+            "second/mod.rs",
+            "mod nested;\npub struct Api;\npub fn serve() {}\n",
+        ),
+        (
+            "second/nested.rs",
+            r#"
+pub(crate) use super::super::{first::apply};
+"#,
+        ),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(dependencies(&graph, "first"), ["base", "second"]);
+    assert_eq!(dependencies(&graph, "second"), ["first"]);
+    assert_eq!(dependencies(&graph, "reports"), ["base", "second"]);
+    assert_eq!(Tarjan::find_cycles(&graph), [vec!["first", "second"]]);
+    assert_eq!(
+        forbidden_dependencies(&graph, "first", &["base"]),
+        ["first -> second (first.rs:1)"]
+    );
+    assert!(forbidden_dependencies(&graph, "reports", &["base", "second"]).is_empty());
+}
+
+#[test]
+fn test_cfgs_only_remove_their_own_items_and_statements() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            "mod infra;\nmod live;\nmod windows_code;\nmod forbidden;\nmod only_test_file;\n",
+        ),
+        (
+            "infra.rs",
+            r#"
+#[cfg(test)]
+use crate::forbidden::Value;
+
+#[cfg(all(test, windows))]
+#[path = "must_not_read.rs"]
+mod test_support;
+
+#[cfg_attr(not(test), cfg(test))]
+fn excluded_in_production() -> crate::forbidden::Value { todo!() }
+
+#[test]
+fn plain_test() { crate::forbidden::call(); }
+
+#[cfg(any(test, windows))]
+fn allowed_on_windows() -> crate::windows_code::Value { todo!() }
+
+#[cfg(not(test))]
+fn production_after_tests() {
+    #[cfg(test)]
+    crate::forbidden::call();
+    #[cfg(test)]
+    let _ = crate::forbidden::Value;
+    match 0 {
+        #[cfg(test)]
+        1 => crate::forbidden::call(),
+        _ => crate::live::call(),
+    }
+}
+
+struct Local;
+impl Local {
+    #[cfg(test)]
+    fn test_helper() { crate::forbidden::call(); }
+    fn production_method() -> crate::live::Value { todo!() }
+}
+"#,
+        ),
+        ("live.rs", "pub struct Value;\npub fn call() {}\n"),
+        ("windows_code.rs", "pub struct Value;\n"),
+        ("forbidden.rs", "pub struct Value;\npub fn call() {}\n"),
+        (
+            "only_test_file.rs",
+            "#![cfg(test)]\nmod test_only_support;\n",
+        ),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(dependencies(&graph, "infra"), ["live", "windows_code"]);
+    assert!(!graph.edges.contains_key("only_test_file"));
+    assert!(!graph.non_test_files.contains_key("only_test_file.rs"));
+
+    let source = &graph.non_test_files["infra.rs"];
+    assert!(!source.contains("forbidden"));
+    assert!(!source.contains("must_not_read"));
+    assert!(source.contains("crate::live::call()"));
+    assert!(source.contains("fn production_method()"));
+    assert_eq!(source.lines().count(), 18);
+}
+
+#[test]
+fn crate_roots_and_module_declarations_define_the_graph() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            r#"
+#[path = "other/layout.rs"]
+mod infra;
+mod forbidden {}
+mod std {}
+mod macro_input { pub const VALUE: u8 = 1; }
+mod macro_group { pub const VALUE: u8 = 2; }
+mod tests;
+pub struct ReportError;
+"#,
+        ),
+        (
+            "other/layout.rs",
+            r##"
+mod nested;
+use crate::ReportError;
+use ::std::fmt;
+mod forbidden {}
+use self::forbidden as local;
+fn macro_arguments() {
+    assert!(matches!(crate::macro_input::VALUE, 1));
+    assert!({
+        use crate::{macro_group::VALUE};
+        VALUE == 2
+    });
+    assert_eq!("crate::forbidden", "crate::forbidden");
+}
+const TEXT: &str = r#"crate::forbidden and use crate::{forbidden};"#;
+const BYTE: u8 = b'"';
+// use crate::forbidden;
+/* nested /* comment */ crate::forbidden */
+"##,
+        ),
+        (
+            "other/nested.rs",
+            r#"
+fn sibling() -> crate::tests::Value { todo!() }
+"#,
+        ),
+        ("tests.rs", "pub struct Value;\n"),
+        ("orphan.rs", "mod file_does_not_exist;\n"),
+        (
+            "main.rs",
+            r#"
+mod runtime;
+use ai_daily_report::{config::AppConfig, run::App};
+use runtime::run;
+fn main() { run(); }
+"#,
+        ),
+        ("runtime.rs", "pub fn run() {}\n"),
+    ]);
+    let library = build_crate_graph(&root.path().join("lib.rs"));
+    let binary = build_crate_graph(&root.path().join("main.rs"));
+    assert_eq!(
+        dependencies(&library, "infra"),
+        ["crate::ReportError", "macro_group", "macro_input", "tests"]
+    );
+    assert!(!library.edges.contains_key("orphan"));
+    assert!(!library.edges.contains_key("runtime"));
+    assert!(!library.non_test_files.contains_key("runtime.rs"));
+    assert!(!binary.edges.contains_key("infra"));
+    assert!(!binary.non_test_files.contains_key("lib.rs"));
+    assert_eq!(
+        binary.workspace_edges[super::ROOT]
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["ai_daily_report::config", "ai_daily_report::run"]
+    );
+    assert!(Tarjan::find_cycles(&library).is_empty());
+    assert!(Tarjan::find_cycles(&binary).is_empty());
+}
+
+#[test]
+fn documented_layers_require_ownership_and_reject_upward_dependencies() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            "mod leaf;\nmod other_leaf;\nmod service;\nmod unassigned;\n",
+        ),
+        (
+            "leaf.rs",
+            "use crate::{other_leaf::Other, service::Service};",
+        ),
+        ("other_leaf.rs", "pub struct Other;"),
+        (
+            "service.rs",
+            "use crate::other_leaf::Other;\npub struct Service;",
+        ),
+        ("unassigned.rs", ""),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(
+        super::layer_violations(
+            &graph,
+            &[&["leaf", "other_leaf"], &["service", super::ROOT]]
+        ),
+        [
+            "leaf (L0) -> service (L1) (leaf.rs:1)",
+            "module unassigned has no layer assignment",
+        ]
+    );
+}
+
+#[test]
+fn root_definitions_and_glob_exports_preserve_real_cycles() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+pub struct Foundation;
+pub struct Wrapper;
+impl Wrapper {
+    pub fn visit() { leaf(); }
+}
+fn hex() -> &'static str {
+    let upper = "hex";
+    upper
+}
+pub fn hash() -> &'static str { hex() }
+
+mod upper {
+    pub struct Exported;
+    pub fn leaf() {}
+    pub fn local() -> crate::Foundation { crate::Foundation }
+    pub fn depends_on_impl() { super::Wrapper::visit(); }
+}
+pub use upper::*;
+use crate as root_alias;
+
+mod from_glob {
+    pub fn parse() -> crate::Exported { crate::Exported }
+}
+mod from_module_alias {
+    use crate as root;
+    pub fn parse() -> root::upper::Exported { root::upper::Exported }
+}
+mod from_root_alias {
+    pub fn parse() -> crate::root_alias::upper::Exported { crate::root_alias::upper::Exported }
+}
+mod from_block_alias {
+    pub fn parse() { use crate as root; root::upper::leaf(); }
+}
+mod from_root_definition {
+    pub fn hash() -> &'static str { crate::hash() }
+}
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(dependencies(&graph, super::ROOT), ["upper"]);
+    assert_eq!(dependencies(&graph, "crate::hash"), ["crate::hex"]);
+    assert!(dependencies(&graph, "crate::hex").is_empty());
+    assert_eq!(
+        dependencies(&graph, "from_root_definition"),
+        ["crate::hash"]
+    );
+    for owner in [
+        "from_glob",
+        "from_module_alias",
+        "from_root_alias",
+        "from_block_alias",
+    ] {
+        assert_eq!(dependencies(&graph, owner), ["upper"]);
+    }
+    assert_eq!(
+        dependencies(&graph, "upper"),
+        ["crate::Foundation", "crate::Wrapper"]
+    );
+    assert_eq!(
+        Tarjan::find_cycles(&graph),
+        [vec!["crate::Wrapper", "upper"]]
+    );
+}
+
+#[test]
+fn binary_root_helpers_belong_to_the_entry_layer_without_fabricating_cycles() {
+    let root = fixture(&[(
+        "main.rs",
+        r#"
+mod reader {
+    pub(super) fn start() { super::helper(); }
+}
+fn helper() {}
+fn main() { reader::start(); }
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("main.rs"));
+    assert_eq!(dependencies(&graph, super::ROOT), ["reader"]);
+    assert_eq!(dependencies(&graph, "reader"), ["crate::helper"]);
+    assert!(Tarjan::find_cycles(&graph).is_empty());
+    assert_eq!(
+        super::layer_violations(&graph, &[&["reader"], &[super::ROOT]]),
+        ["reader (L0) -> crate::helper (L1) (main.rs:2)"]
+    );
+}
+
+#[test]
+fn workspace_package_policy_rejects_reverse_imports_and_accepts_entry_dependencies() {
+    let root = fixture(&[
+        ("main.rs", "extern crate ai_daily_report as report;\nuse daily_parsers::read;\nfn main() { report::run(); read(); }\n"),
+        ("lib.rs", "pub fn wrong() { pdf_worker::run(); }\n"),
+    ]);
+    let entry = build_crate_graph(&root.path().join("main.rs"));
+    let parser = build_crate_graph(&root.path().join("lib.rs"));
+    assert!(super::workspace_dependency_violations("daily_report/src/main.rs", &entry).is_empty());
+    assert_eq!(
+        super::workspace_dependency_violations("pdf_worker/src/main.rs", &entry),
+        ["pdf_worker/src/main.rs: <crate root> -> ai_daily_report (disallowed workspace dependency, main.rs:1)"]
+    );
+    assert_eq!(
+        super::workspace_dependency_violations("daily_parsers/src/lib.rs", &parser),
+        ["daily_parsers/src/lib.rs: crate::wrong -> pdf_worker::run (disallowed workspace dependency, lib.rs:1)"]
+    );
+}
+
+#[test]
+fn clap_arguments_record_dependencies_of_active_fields() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+mod types {
+    pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
+}
+mod forbidden {
+    pub const VALUE: &str = "test";
+    pub fn reverse(args: crate::infra::Args) { let _ = args; }
+}
+mod infra {
+    #[derive(clap::Args)]
+    pub struct Args {
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([crate::types::DEFAULT_TIMEZONE]))]
+        pub timezone: String,
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([crate::forbidden::VALUE]))]
+        #[cfg(test)]
+        pub test_field: String,
+    }
+}
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(dependencies(&graph, "infra"), ["types"]);
+    assert_eq!(
+        forbidden_dependencies(&graph, "infra", &[]),
+        ["infra -> types (lib.rs:11)"]
+    );
+    assert!(Tarjan::find_cycles(&graph).is_empty());
+}
+
+#[test]
+fn macro_arguments_visit_production_expressions_and_patterns() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+mod upper {
+    pub fn test_only() -> bool { crate::lower::check(); true }
+}
+mod format_args {
+    pub const LIMIT: usize = 3;
+}
+mod json_data {
+    pub const VALUE: u8 = 1;
+}
+mod lower {
+    pub fn check() {
+        let text = stringify!(crate::upper::Unknown);
+        assert!({
+            #[cfg(test)]
+            let _ = crate::upper::test_only();
+            matches!(3, crate::format_args::LIMIT)
+        });
+        let _ = serde_json::json!({
+            "value": [crate::json_data::VALUE],
+            "literal": stringify!(crate::upper::Unknown),
+            "text": text
+        });
+    }
+}
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert_eq!(dependencies(&graph, "lower"), ["format_args", "json_data"]);
+    assert!(!graph.non_test_files["lib.rs"].contains("crate::upper::test_only"));
+    assert!(Tarjan::find_cycles(&graph).is_empty());
+}
