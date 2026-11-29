@@ -46,3 +46,12 @@ jobs:
           tests/test_parser_content_identity.py
           tests/test_historical_artifact_compression.py
           tests/test_historical_artifact_deduplication.py
+
+      - name: Install synthetic document test dependencies
+        run: python -m pip install -r scripts/requirements-validation.txt
+
+      - name: Verify facts and source locations through the daily CLI
+        run: >-
+          python -B scripts/verify_rich_facts.py
+          --corpus .artifacts/ci-rich-facts/corpus --bundle rust/target/debug
+          --output .artifacts/ci-rich-facts/result --require

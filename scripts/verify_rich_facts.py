@@ -160,6 +160,18 @@ def located(key: str, ranges: list[dict]) -> bool:
     return False
 
 
+def parsed_texts(index: Path) -> dict[str, str]:
+    with sqlite3.connect(index.as_uri() + "?mode=ro", uri=True) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(parse_cache)")}
+        if {"content_text", "payload"} <= columns:
+            return {Path(json.loads(payload)["result"]["file_path"]).name.lower(): text
+                    for payload, text in db.execute("SELECT payload, content_text FROM parse_cache")}
+        if {"file_identity", "content"} <= columns:
+            return {Path(path).name.lower(): json.loads(content)["text"]
+                    for path, content in db.execute("SELECT file_identity, content FROM parse_cache")}
+        raise ValueError(f"Unrecognized parse_cache columns in {index.name}: {sorted(columns)}")
+
+
 def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_python: Path | None) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     calls = []
@@ -173,7 +185,8 @@ def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_p
             request = json.loads(raw_request)
             sources = json.loads(request["messages"][1]["content"])["sources"]
             calls.append(sources)
-            detailed = "事项详述" in request["messages"][0]["content"] or "详述" in request["messages"][0]["content"]
+            # Detailed and bounded plans both send structured context, including empty lists.
+            detailed = any("context" in source for source in sources)
             items = []
             for key, (filename, terms) in FACTS.items():
                 if key == "supplement":
@@ -230,9 +243,7 @@ def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_p
         snapshot = db.execute("SELECT snapshot_path FROM report_runs WHERE run_id=?", (outcome["run_id"],)).fetchone()[0]
     frozen = json.loads((output / "data/daily_cache/snapshots" / snapshot).read_bytes())["selection"]["materials"]
     index = next(path for path in (output / "db").glob("*.sqlite3") if "scan" in path.name)
-    with sqlite3.connect(f"file:{index.as_posix()}?mode=ro", uri=True) as db:
-        parsed = {Path(key).name.lower(): json.loads(content)["text"] for key, content in db.execute(
-            "SELECT file_identity,content FROM parse_cache")}
+    parsed = parsed_texts(index)
     results = {}
     locations = {}
     cited = {source for item in report["items"] for source in item["source_ids"]}

@@ -80,19 +80,19 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 
 ## 保留边界
 
-二期工作树的 11 个 Python 文件均用于开发机离线操作。Windows 发布包和 Daily、Health 任务直接运行 Rust 程序或随包 PowerShell 脚本。
+当前 Python 工具用于开发机验收和历史存储维护。Windows 发布包和 Daily、Health 任务直接运行 Rust 程序或随包 PowerShell 脚本。
 
 | 路径与文件 | 离线用途 |
 | --- | --- |
 | `scripts/compress_historical_artifacts.py`、`scripts/deduplicate_historical_artifacts.py` | 对明确选定的历史归档执行存储维护和回退 |
 | `tests/test_historical_artifact_compression.py`、`tests/test_historical_artifact_deduplication.py` | 在临时目录验证两项维护操作 |
-| `rust/pdf_extract_bench/oxide_compare/` 下的 `corpus.py`、`compare.py`、`score.py` | 比较候选 PDF 解析器，生成质量评分 |
-| `scripts/verify_rich_facts.py`、`rust/scanner_core/tests/semantic_daily_entry.py` | 用合成文档核对事实和原文范围，生成报告时使用本机替身 |
+| `scripts/verify_rich_facts.py` | 用合成文档核对事实和原文范围，生成报告时使用本机替身 |
 | `tests/test_parser_content_identity.py` | 改动临时源码树，验证解析身份按预期失效或复用 |
+| `tests/windows_kernel_v2_recovery.py` | 使用新旧程序包和冻结的合成材料验证历史恢复 |
 | `tests/windows_pdf_ocr_acceptance.py` | 已有的独立识别测试工具，需单独选择启用识别的验收场景 |
 
 历史看板生成脚本保存在[可恢复的单文件归档](../.artifacts/kernel-phase2-20261121/offline-python/audit-board-script.zip)，原路径和 SHA-256 见[归档记录](../.artifacts/kernel-phase2-20261121/offline-python/archived.json)。历史 `scripts/pdf_benchmark/`（6 个脚本及 3 份结果 JSON）已于 2026-11-29 归档至[PDF 基准脚本归档](../.artifacts/pdf-benchmark-retirement-20261129/pdf-benchmark-scripts.zip)，文件清单与 SHA-256 见[归档清单](../.artifacts/pdf-benchmark-retirement-20261129/archived.json)。
 
-当前 Rust 验收使用 [verify_rich_facts.py](verify_rich_facts.py) 和[验证依赖清单](requirements-validation.txt)。旧 Python 生成、发布与补录脚本随匹配的源码和解析器归档。恢复原路径、文件哈希和隔离演练见[内核优化验收](../docs/plans/2026-11-21-kernel-optimization.md)。`rust/pdf_extract_bench` 保留开发对照工具。
+合成事实验收使用 [verify_rich_facts.py](verify_rich_facts.py) 和[验证依赖清单](requirements-validation.txt)。历史 PDF 基准使用的 `pdfplumber` 和 `reportlab` 固定版本可从归档前提交 `b042360e^` 的同一清单恢复。旧 Python 生成、发布与补录脚本随匹配的源码和解析器归档。恢复原路径、文件哈希和隔离演练见[内核优化验收](../docs/plans/2026-11-21-kernel-optimization.md)。
 
 一次性探查脚本与生成 dump 的移除清单、引用核对及恢复方法见[工程清理自检记录](../docs/plans/2026-10-18-engineering-cleanup-plan.md)。`.tmp/` 的历史日志、`outputs/` 中被归档文档引用的原始工作簿和业务证据继续保留。

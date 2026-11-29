@@ -4,10 +4,6 @@ pypdf==6.15.0
 python-docx==1.2.0
 python-pptx==1.0.2
 
-# Additional dependencies used by the retained PDF benchmark scripts.
-pdfplumber==0.11.10
-reportlab==4.5.1
-
 # Windows PDF acceptance uses win32api, win32con and win32job.
 pywin32; sys_platform == "win32"
 
