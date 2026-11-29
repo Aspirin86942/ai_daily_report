@@ -1,4 +1,4 @@
-"""Exercise the compiled v2 build scripts on private, disposable inputs."""
+"""Exercise build identities and Cargo invalidation on private, disposable inputs."""
 import json
 import os
 from pathlib import Path
@@ -17,29 +17,98 @@ def run(command, **kwargs):
                           errors="replace", creationflags=CREATE_FLAGS, **kwargs)
 
 
+def copy_parser_inputs(rust):
+    inputs = json.loads((RUST / "parser-inputs.json").read_bytes())["sources"]
+    for name in inputs:
+        src, dst = RUST / name, rust / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copyfile(src, dst)
+
+
 class ParserContentIdentityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo.exe")
-        cls.rustc = str(Path(cargo).with_name("rustc.exe" if os.name == "nt" else "rustc"))
-        metadata = run([cargo, "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=RUST, check=True)
-        packages = {p["id"]: p["name"] for p in json.loads(metadata.stdout)["packages"]}
-        build = run([cargo, "build", "--locked", "--offline", "-p", "ai-daily-report",
-                     "--lib", "--message-format", "json"], cwd=RUST)
-        if build.returncode:
-            messages = [json.loads(line) for line in build.stdout.splitlines() if line.startswith("{")]
-            errors = [m["message"]["rendered"] for m in messages
-                      if m.get("reason") == "compiler-message" and m["message"]["level"] == "error"]
-            raise AssertionError("\n".join(errors) or build.stderr)
-        cls.programs = {}
-        for line in build.stdout.splitlines():
-            event = json.loads(line)
-            if event.get("reason") == "compiler-artifact" and "custom-build" in event["target"]["kind"]:
-                name = packages.get(event["package_id"])
-                if name in ("daily_parsers", "ai-daily-report"):
-                    cls.programs[name] = Path(event["filenames"][0])
-        if set(cls.programs) != {"daily_parsers", "ai-daily-report"}:
+        cargo_name = "cargo.exe" if os.name == "nt" else "cargo"
+        cls.cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin" / cargo_name)
+        cls.rustc = str(Path(cls.cargo).with_name("rustc.exe" if os.name == "nt" else "rustc"))
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        root = Path(temp.name)
+        cls.cargo_root = root / "rust"
+        copy_parser_inputs(cls.cargo_root)
+
+        # Keep the real input list and build scripts, with tiny Rust targets that expose the digests.
+        manifest = (RUST / "Cargo.toml").read_text(encoding="utf-8")
+        deps = manifest.split("[workspace.dependencies]", 1)[1].split("\n[", 1)[0]
+        files = {
+            "rust/Cargo.toml": '''[workspace]
+members = ["daily_parsers", "daily_report"]
+resolver = "2"
+
+[workspace.dependencies]''' + deps,
+            "rust/daily_parsers/Cargo.toml": '''[package]
+name = "daily_parsers"
+version = "0.1.0"
+edition = "2021"
+links = "daily_parsers"
+
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+''',
+            "rust/daily_parsers/src/lib.rs":
+                'pub const IDENTITY: &str = env!("DAILY_PARSER_IDENTITY");\n',
+            "rust/daily_report/Cargo.toml": '''[package]
+name = "ai-daily-report"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+daily_parsers = { path = "../daily_parsers" }
+
+[build-dependencies]
+sha2.workspace = true
+''',
+            "rust/daily_report/src/main.rs": '''fn main() {
+    println!("{} {}", env!("AI_DAILY_REPORT_BUILD"), daily_parsers::IDENTITY);
+}
+''',
+            "templates/daily_prompt.md": "baseline\n",
+        }
+        for name, content in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        shutil.copyfile(RUST / "daily_report/build.rs", cls.cargo_root / "daily_report/build.rs")
+
+        lock = run([cls.cargo, "generate-lockfile", "--offline"], cwd=cls.cargo_root)
+        if lock.returncode:
+            raise AssertionError(lock.stderr)
+        cls.programs = {
+            Path(event["manifest_path"]).parent.name: event["filenames"][0]
+            for event in cls.cargo_artifacts() if "custom-build" in event["target"]["kind"]
+        }
+        if not {"daily_parsers", "daily_report"} <= cls.programs.keys():
             raise AssertionError(f"Missing current build scripts: {list(cls.programs)}")
+
+    @classmethod
+    def cargo_artifacts(cls):
+        build = run(
+            [cls.cargo, "build", "--locked", "--offline", "-p", "ai-daily-report",
+             "--target-dir", str(cls.cargo_root.parent / "target"),
+             "--message-format", "json-render-diagnostics"],
+            cwd=cls.cargo_root,
+        )
+        if build.returncode:
+            raise AssertionError(build.stderr)
+        return [
+            event for event in map(json.loads, build.stdout.splitlines())
+            if event["reason"] == "compiler-artifact"
+        ]
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -50,18 +119,11 @@ class ParserContentIdentityTests(unittest.TestCase):
                     "PROFILE": "release", "CARGO_CFG_TARGET_FEATURE": "crt-static",
                     "CARGO_ENCODED_RUSTFLAGS": ""}
         self.env.pop("CARGO_FEATURE_OCR", None)
-        self.inputs = json.loads((RUST / "parser-inputs.json").read_bytes())["sources"]
-        for name in self.inputs:
-            src, dst = RUST / name, self.rust / name
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                shutil.copytree(src, dst)
-            else:
-                shutil.copyfile(src, dst)
+        copy_parser_inputs(self.rust)
 
     def script(self, name, **overrides):
         folder = "daily_report" if name == "ai-daily-report" else name
-        return run([str(self.programs[name])], cwd=self.rust,
+        return run([self.programs[folder]], cwd=self.rust,
                    env={**self.env, "CARGO_MANIFEST_DIR": str(self.rust / folder), **overrides})
 
     def identity(self, **overrides):
@@ -75,10 +137,25 @@ class ParserContentIdentityTests(unittest.TestCase):
 
     def test_parser_request_budget_and_pins_invalidate(self):
         baseline = self.identity()
-        for name in ("daily_parsers/src/text/mod.rs", "daily_parsers/src/office/xlsx.rs",
-                     "daily_parsers/src/pdf_wire.rs", "pdf_worker/src/reader.rs",
-                     "daily_report/src/scan/parse.rs", "daily_report/src/config.defaults.json",
-                     "Cargo.lock", "build-inputs.json", "daily_report/Cargo.toml"):
+        for name in (
+            "daily_parsers/src/text/mod.rs",
+            "daily_parsers/src/office/xlsx.rs",
+            "daily_parsers/src/pdf_wire.rs",
+            "pdf_worker/src/reader.rs",
+            "daily_report/src/scan/parse.rs",
+            "daily_report/src/scan/config.rs",
+            "daily_report/src/scan/cache/schema.sql",
+            "daily_report/src/infra/fs.rs",
+            "daily_report/src/infra/json.rs",
+            "daily_report/src/infra/locking.rs",
+            "daily_report/src/types.rs",
+            "daily_report/src/config/load.rs",
+            "daily_report/src/config/validate.rs",
+            "daily_report/src/config.defaults.json",
+            "Cargo.lock",
+            "build-inputs.json",
+            "daily_report/Cargo.toml",
+        ):
             with self.subTest(name=name):
                 path = self.rust / name
                 saved = path.read_bytes()
@@ -116,12 +193,57 @@ class ParserContentIdentityTests(unittest.TestCase):
         def engine(parser):
             result = self.script("ai-daily-report", DEP_DAILY_PARSERS_IDENTITY=parser)
             self.assertEqual(result.returncode, 0, result.stderr)
-            return next(l for l in result.stdout.splitlines() if l.startswith("cargo:rustc-env=AI_DAILY_REPORT_BUILD="))
+            return next(line for line in result.stdout.splitlines()
+                        if line.startswith("cargo:rustc-env=AI_DAILY_REPORT_BUILD="))
         parser = self.identity()
         baseline = engine(parser)
         self.assertNotEqual(engine("0" * 64), baseline)
         template.write_text("two", encoding="utf-8")
         self.assertNotEqual(engine(parser), baseline)
+
+    def test_cargo_incremental_input_changes(self):
+        def identities():
+            executable = next(
+                event["executable"] for event in self.cargo_artifacts()
+                if event["target"]["name"] == "ai-daily-report" and event["executable"]
+            )
+            result = run([executable], cwd=self.cargo_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            engine, parser = result.stdout.split()
+            self.assertRegex(engine, "^[0-9a-f]{64}$")
+            self.assertRegex(parser, "^[0-9a-f]{64}$")
+            return engine, parser
+
+        extra_inputs = (
+            self.cargo_root / "daily_report/src/fixture/unused.rs",
+            self.cargo_root.parent / "templates/fixture/unused.md",
+        )
+        for path in extra_inputs:
+            path.parent.mkdir(exist_ok=True)
+        baseline = identities()
+        baseline_engine, baseline_parser = baseline
+
+        for path in extra_inputs:
+            with self.subTest(path=path.name):
+                path.write_text("// unreferenced fixture\n", encoding="utf-8")
+                try:
+                    engine, parser = identities()
+                    self.assertNotEqual(engine, baseline_engine)
+                    self.assertEqual(parser, baseline_parser)
+                finally:
+                    path.unlink()
+                self.assertEqual(identities(), baseline)
+
+        scan = self.cargo_root / "daily_report/src/scan/config.rs"
+        original = scan.read_bytes()
+        scan.write_bytes(original + b"\n")
+        try:
+            engine, parser = identities()
+            self.assertNotEqual(engine, baseline_engine)
+            self.assertNotEqual(parser, baseline_parser)
+        finally:
+            scan.write_bytes(original)
+        self.assertEqual(identities(), baseline)
 
 
 if __name__ == "__main__":

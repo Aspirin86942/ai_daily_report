@@ -31,8 +31,11 @@ fn main() {
         root.join("build.rs"),
         root.join("../Cargo.lock"),
     ];
-    collect(&root.join("src"), &mut files);
-    collect(&root.join("../../templates"), &mut files);
+    for name in ["src", "../../templates"] {
+        let directory = root.join(name);
+        println!("cargo:rerun-if-changed={}", directory.display());
+        collect(&directory, &mut files);
+    }
     files.sort();
     let mut hash = Sha256::new();
     let parser = std::env::var("DEP_DAILY_PARSERS_IDENTITY").expect("paired parser build identity");
