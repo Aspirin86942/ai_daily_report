@@ -10,7 +10,7 @@ use clap::{CommandFactory, Parser};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, process, time::Instant};
+use std::{collections::BTreeMap, fs, process, sync::Arc, time::Instant};
 
 fn configuration() -> (tempfile::TempDir, AppConfig) {
     let directory = tempfile::tempdir().unwrap();
@@ -984,13 +984,24 @@ fn execute_accepts_cli_function_pointer_and_search_options() {
         reindex: false,
     };
 
-    let from_cli = execute(&fixture.config, &arguments(&query)).unwrap();
-    let from_options = search::execute(&fixture.config, &options).unwrap();
+    let args = arguments(&query);
+    let from_cli = execute(&fixture.config, &args).unwrap();
     assert_eq!(from_cli["query"], "采购审批");
     assert_eq!(from_cli["total"], 1);
-    assert_eq!(from_options["query"], from_cli["query"]);
-    assert_eq!(from_options["total"], from_cli["total"]);
-    assert_eq!(from_options["results"], from_cli["results"]);
+
+    let request: &dyn search::SearchRequest = &options;
+    for result in [
+        search::execute(&fixture.config, &Box::new(arguments(&query))),
+        search::execute(&fixture.config, &Arc::new(arguments(&query))),
+        search::execute(&fixture.config, &&args),
+        search::execute(&fixture.config, &options),
+        search::execute(&fixture.config, request),
+    ] {
+        let result = result.unwrap();
+        assert_eq!(result["query"], from_cli["query"]);
+        assert_eq!(result["total"], from_cli["total"]);
+        assert_eq!(result["results"], from_cli["results"]);
+    }
 }
 
 #[test]

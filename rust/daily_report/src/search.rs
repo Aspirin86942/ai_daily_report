@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Deref,
     path::Path,
     time::Duration,
 };
@@ -60,6 +61,12 @@ pub trait SearchRequest {
 impl SearchRequest for SearchOptions<'_> {
     fn options(&self) -> SearchOptions<'_> {
         *self
+    }
+}
+
+impl<T: Deref<Target: SearchRequest> + ?Sized> SearchRequest for T {
+    fn options(&self) -> SearchOptions<'_> {
+        self.deref().options()
     }
 }
 
@@ -111,7 +118,10 @@ fn cached_revision(index: &Connection) -> rusqlite::Result<Option<String>> {
     revision
 }
 
-pub fn execute(config: &AppConfig, request: &impl SearchRequest) -> Result<Value, ReportError> {
+pub fn execute(
+    config: &AppConfig,
+    request: &(impl SearchRequest + ?Sized),
+) -> Result<Value, ReportError> {
     let args = request.options();
     let input = args.query.unwrap_or("");
     let query = if args.phrase { input } else { input.trim() };
