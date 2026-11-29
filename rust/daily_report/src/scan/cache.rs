@@ -3,7 +3,10 @@ use crate::{
     types::SCAN_CACHE_FILENAME,
     ReportError,
 };
-use daily_parsers::contract::{ParseResult, PdfPageAudit, WorkerDiagnostic};
+use daily_parsers::{
+    contract::{ParseResult, PdfPageAudit, WorkerDiagnostic},
+    pdf_wire::PdfNegativeKind,
+};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +70,16 @@ pub enum PdfNegative {
     NoText(PdfObservation),
     Damaged(WorkerDiagnostic),
     PasswordProtected(WorkerDiagnostic),
+}
+
+impl PdfNegative {
+    pub(super) fn kind(&self) -> PdfNegativeKind {
+        match self {
+            Self::NoText(_) => PdfNegativeKind::NoText,
+            Self::Damaged(_) => PdfNegativeKind::InvalidPdf,
+            Self::PasswordProtected(_) => PdfNegativeKind::Protected,
+        }
+    }
 }
 
 pub struct CachedParse {

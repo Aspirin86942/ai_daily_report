@@ -86,20 +86,14 @@ impl PdfNegative {
     fn valid_for(&self, window: &PdfWindow) -> bool {
         match self {
             Self::NoText(observation) => observation.valid_for(window, true),
-            Self::Damaged(error) => valid_native_error(error, "PARSER_FAILED", "FPDF_ERR_FORMAT"),
-            Self::PasswordProtected(error) => {
-                valid_native_error(error, "PDF_PROTECTED", "FPDF_ERR_PASSWORD")
+            Self::Damaged(error) | Self::PasswordProtected(error) => {
+                !error.retryable
+                    && error.stage == "parse"
+                    && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
+                    && PdfNegativeKind::from_diagnostic(error) == Some(self.kind())
             }
         }
     }
-}
-
-fn valid_native_error(error: &WorkerDiagnostic, code: &str, cause: &str) -> bool {
-    error.error_code == code
-        && error.message == cause
-        && !error.retryable
-        && error.stage == "parse"
-        && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
 }
 
 #[derive(Serialize, Deserialize)]

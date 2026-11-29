@@ -487,6 +487,69 @@ fn identities_windows_and_corrupt_rows_are_misses() {
 }
 
 #[test]
+fn pdf_negative_cache_requires_the_matching_native_parse_diagnostic() {
+    let damaged = native_error("PARSER_FAILED", "FPDF_ERR_FORMAT", false);
+    let protected = native_error("PDF_PROTECTED", "FPDF_ERR_PASSWORD", false);
+    for (variant, valid, other) in [
+        (PdfNegative::Damaged as fn(_) -> _, &damaged, &protected),
+        (PdfNegative::PasswordProtected, &protected, &damaged),
+    ] {
+        let encode =
+            |error| records::EncodedEntry::negative(negative(key("legacy-pdf"), variant(error)));
+        assert!(encode(valid.clone()).is_ok());
+        assert!(encode(WorkerDiagnostic {
+            file_path: Some("old.pdf".into()),
+            ..valid.clone()
+        })
+        .is_ok());
+        for (field, error) in [
+            ("variant", other.clone()),
+            ("timeout", native_error("PARSER_TIMEOUT", "timed out", true)),
+            (
+                "retryable",
+                WorkerDiagnostic {
+                    retryable: true,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "stage",
+                WorkerDiagnostic {
+                    stage: "classify".into(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "backend",
+                WorkerDiagnostic {
+                    backend: Some("light_text_v2".into()),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "missing backend",
+                WorkerDiagnostic {
+                    backend: None,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "message",
+                WorkerDiagnostic {
+                    message: format!("{} ", valid.message),
+                    ..valid.clone()
+                },
+            ),
+        ] {
+            match encode(error) {
+                Err(error) => assert_eq!(error.code, "SCAN_CACHE_INVALID", "{field}"),
+                Ok(_) => panic!("accepted invalid PDF negative cache field: {field}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn rejects_incomplete_observations_bad_ranges_and_unverified_references_atomically() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

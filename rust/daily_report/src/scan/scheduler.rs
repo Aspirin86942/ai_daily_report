@@ -861,29 +861,19 @@ fn read_cached(
         }
         CacheValue::Negative(negative) => {
             let pages = window.expect("negative has a PDF window").max_pages;
-            let (kind, pdf) = match negative {
-                PdfNegative::NoText(observation) => (
-                    PdfNegativeKind::NoText,
-                    cached_pdf(
-                        pages,
-                        ClassifyStatus::NoTextInParseWindow,
-                        Some(observation),
-                        None,
-                        false,
-                    ),
+            let kind = negative.kind();
+            let pdf = match negative {
+                PdfNegative::NoText(observation) => cached_pdf(
+                    pages,
+                    ClassifyStatus::NoTextInParseWindow,
+                    Some(observation),
+                    None,
+                    false,
                 ),
                 PdfNegative::Damaged(mut diagnostic)
                 | PdfNegative::PasswordProtected(mut diagnostic) => {
-                    let kind = if diagnostic.error_code == "PDF_PROTECTED" {
-                        PdfNegativeKind::Protected
-                    } else {
-                        PdfNegativeKind::InvalidPdf
-                    };
                     diagnostic.file_path = Some(file.file.path.clone());
-                    (
-                        kind,
-                        cached_pdf(pages, ClassifyStatus::Error, None, Some(diagnostic), false),
-                    )
+                    cached_pdf(pages, ClassifyStatus::Error, None, Some(diagnostic), false)
                 }
             };
             (Outcome::Negative(kind), Some(pdf))

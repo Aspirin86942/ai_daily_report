@@ -635,6 +635,90 @@ fn reloaded_configuration_uses_the_adjacent_pdf_worker_for_daily_evidence() {
 }
 
 #[test]
+fn pdf_negative_results_match_fresh_scan_cache_and_snapshot_replay() {
+    use ai_daily_report::scan::{cache::CACHE_FILENAME, ScanRequest, Scanner, ScannerConfig};
+    use daily_parsers::settings::{ErrorCode, ParseStatus};
+
+    let temp = tempfile::tempdir().unwrap();
+    let work_dir = temp.path().join("work");
+    fs::create_dir(&work_dir).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let stamp = UNIX_EPOCH + Duration::from_secs(utc_window(day).unwrap().0.timestamp() as u64);
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/pdf_classifier");
+    let cases = [
+        (
+            "error_corrupt_01.pdf",
+            ParseStatus::Error,
+            "pdf_damaged",
+            Some(ErrorCode::ParserFailed),
+        ),
+        (
+            "error_encrypted_01.pdf",
+            ParseStatus::Error,
+            "pdf_protected",
+            Some(ErrorCode::PdfProtected),
+        ),
+        (
+            "no_text_blank_01.pdf",
+            ParseStatus::Success,
+            "pdf_window_no_text",
+            None,
+        ),
+    ];
+    for (name, ..) in cases {
+        let path = work_dir.join(name);
+        fs::copy(corpus.join(name), &path).unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(stamp))
+            .unwrap();
+    }
+    let scan_db_path = temp.path().join(CACHE_FILENAME);
+    let scanner = Scanner::open(ScannerConfig {
+        work_dir,
+        scan_db_path: scan_db_path.clone(),
+        scanner_settings: serde_json::from_value(json!({"max_workers": 1})).unwrap(),
+        pdf_worker_path: worker_path::pdf_worker(),
+    })
+    .unwrap();
+    let request = ScanRequest {
+        start_date: day,
+        end_date: day,
+        utc_window: None,
+    };
+    let check = |snapshot_hit, attempts| {
+        let scan = scanner.build_context(&request).unwrap();
+        assert_eq!(scan.stats.snapshot_hit, snapshot_hit);
+        assert_eq!(scan.stats.classify_attempt_count, attempts);
+        assert_eq!(scan.files.len(), cases.len());
+        for (name, status, reason, error_code) in cases {
+            let file = scan
+                .files
+                .iter()
+                .find(|file| file.relative_path == name)
+                .unwrap();
+            assert_eq!(file.parse_status, status, "{name}");
+            assert_eq!(file.reason, Some(reason), "{name}");
+            assert_eq!(file.pdf_error_code, error_code, "{name}");
+        }
+        scan.warnings
+    };
+    let cold = check(false, 3);
+    assert_eq!(cold.len(), 2);
+    assert_eq!(check(true, 0), cold);
+    assert_eq!(
+        rusqlite::Connection::open(&scan_db_path)
+            .unwrap()
+            .execute("DELETE FROM scan_snapshots", [])
+            .unwrap(),
+        1
+    );
+    assert_eq!(check(false, 0), cold);
+}
+
+#[test]
 fn staged_first_publication_rechecks_permissions_but_published_byte_repair_is_historical() {
     use ai_daily_report::{publish::Publisher, snapshots::SnapshotRef, store::StagedReport};
     let f = Fixture::new();

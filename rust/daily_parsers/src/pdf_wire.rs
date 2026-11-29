@@ -141,6 +141,17 @@ pub enum PdfNegativeKind {
     Protected,
 }
 
+impl PdfNegativeKind {
+    /// Match the PDFium error code and message. Callers validate the diagnostic fields.
+    pub fn from_diagnostic(error: &WorkerDiagnostic) -> Option<Self> {
+        match (error.error_code.as_str(), error.message.as_str()) {
+            ("PARSER_FAILED", "FPDF_ERR_FORMAT") => Some(Self::InvalidPdf),
+            ("PDF_PROTECTED", "FPDF_ERR_PASSWORD") => Some(Self::Protected),
+            _ => None,
+        }
+    }
+}
+
 impl PdfResponse {
     /// Requires a response validated against its request.
     pub fn negative_kind(&self) -> Option<PdfNegativeKind> {
@@ -150,12 +161,7 @@ impl PdfResponse {
         match self.classification.status {
             ClassifyStatus::NoTextInParseWindow => Some(PdfNegativeKind::NoText),
             ClassifyStatus::Error if self.classification.page_count.is_none() => {
-                let failure = self.classification.diagnostic.as_ref()?;
-                match (failure.error_code.as_str(), failure.message.as_str()) {
-                    ("PARSER_FAILED", "FPDF_ERR_FORMAT") => Some(PdfNegativeKind::InvalidPdf),
-                    ("PDF_PROTECTED", "FPDF_ERR_PASSWORD") => Some(PdfNegativeKind::Protected),
-                    _ => None,
-                }
+                PdfNegativeKind::from_diagnostic(self.classification.diagnostic.as_ref()?)
             }
             _ => None,
         }
@@ -650,6 +656,139 @@ mod tests {
         let maximum = business_request(10_000_000, true).response_frame_limit();
         assert!(maximum >= 60_000_000 + MAX_CONTENT_AUDIT_BYTES);
         assert!(maximum <= MAX_RESPONSE_FRAME);
+    }
+
+    #[test]
+    fn pdf_negative_diagnostics_preserve_wire_acceptance() {
+        use ClassifyStatus::{Error, Unknown};
+
+        let PdfCommand::InspectAndExtract(request) = business_request(200, true) else {
+            unreachable!()
+        };
+        let backend = ParserBackend::RustPdfiumV3.as_str();
+        for (code, message, kind) in [
+            (
+                "PARSER_FAILED",
+                "FPDF_ERR_FORMAT",
+                Some(PdfNegativeKind::InvalidPdf),
+            ),
+            (
+                "PDF_PROTECTED",
+                "FPDF_ERR_PASSWORD",
+                Some(PdfNegativeKind::Protected),
+            ),
+            ("PARSER_FAILED", "FPDF_ERR_FORMAT ", None),
+            ("PDF_PROTECTED", "FPDF_ERR_FORMAT", None),
+            ("PARSER_TIMEOUT", "timed out", None),
+            ("PARSER_TIMEOUT", "FPDF_ERR_FORMAT", None),
+        ] {
+            for (status, retryable, stage, reported_backend, accepted) in [
+                (Error, false, "parse", Some(backend), true),
+                (Error, false, "classify", Some(backend), true),
+                (Error, false, "", Some(backend), true),
+                (Error, true, "parse", Some(backend), false),
+                (Unknown, true, "classify", Some(backend), true),
+                (Unknown, false, "classify", Some(backend), false),
+                (Error, false, "parse", Some("light_text_v2"), false),
+                (Error, false, "parse", None, false),
+            ] {
+                let mut response = PdfResponse {
+                    classification: ClassifyResult {
+                        status,
+                        page_count: None,
+                        result_examined_pages: None,
+                        page_audit: None,
+                        diagnostic: Some(WorkerDiagnostic {
+                            error_code: code.into(),
+                            message: message.into(),
+                            retryable,
+                            stage: stage.into(),
+                            file_path: Some(request.parse.file_path.clone()),
+                            backend: reported_backend.map(str::to_owned),
+                        }),
+                    },
+                    extraction: None,
+                    native_document_opens: 1,
+                    native_page_reads: 0,
+                };
+                assert_eq!(
+                    response.validate_for(&request).is_ok(),
+                    accepted,
+                    "{response:?}"
+                );
+                if accepted {
+                    let expected = if status == Error { kind } else { None };
+                    assert_eq!(response.negative_kind(), expected, "{response:?}");
+
+                    response.native_document_opens = 0;
+                    response.validate_for(&request).unwrap();
+                    assert_eq!(response.negative_kind(), None);
+
+                    response.native_document_opens = 1;
+                    response.classification.page_count = Some(1);
+                    response.validate_for(&request).unwrap();
+                    assert_eq!(response.negative_kind(), None);
+
+                    response
+                        .classification
+                        .diagnostic
+                        .as_mut()
+                        .unwrap()
+                        .file_path = None;
+                    assert!(response.validate_for(&request).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_negative_no_text_requires_a_complete_window_without_extraction() {
+        use crate::contract::{PdfPageAudit, PdfPageObservation};
+
+        let PdfCommand::InspectAndExtract(mut request) = business_request(200, true) else {
+            unreachable!()
+        };
+        let mut response = PdfResponse {
+            classification: ClassifyResult {
+                status: ClassifyStatus::NoTextInParseWindow,
+                page_count: Some(1),
+                result_examined_pages: Some(1),
+                page_audit: Some(PdfPageAudit {
+                    policy_version: request.policy_version.clone(),
+                    checked_pages: vec![1],
+                    observations: Some(vec![PdfPageObservation {
+                        page: 1,
+                        has_text: false,
+                        has_image: Some(true),
+                    }]),
+                }),
+                diagnostic: None,
+            },
+            extraction: None,
+            native_document_opens: 1,
+            native_page_reads: 1,
+        };
+        response.validate_for(&request).unwrap();
+        assert_eq!(response.negative_kind(), Some(PdfNegativeKind::NoText));
+        response.classification.page_count = Some(2);
+        assert!(response.validate_for(&request).is_err());
+        response.classification.page_count = Some(1);
+
+        request.parse.parser_limits = ParserLimits::PdfImageOcr {
+            max_pages: 1,
+            excerpt_max_chars: 200,
+            selected_pages: vec![1],
+        };
+        response.extraction = Some(Err(WorkerDiagnostic {
+            error_code: "PARSER_TIMEOUT".into(),
+            message: "timed out".into(),
+            retryable: true,
+            stage: "parse".into(),
+            file_path: Some(request.parse.file_path.clone()),
+            backend: Some(ParserBackend::RustPdfiumV3.as_str().into()),
+        }));
+        response.validate_for(&request).unwrap();
+        assert_eq!(response.negative_kind(), None);
     }
 
     fn business_request(chars: u64, extract: bool) -> PdfCommand {
