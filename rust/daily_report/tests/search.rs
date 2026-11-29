@@ -4,6 +4,7 @@ use ai_daily_report::{
     config::AppConfig,
     search,
     store::Store,
+    ReportError,
 };
 use clap::{CommandFactory, Parser};
 use rusqlite::{params, Connection};
@@ -965,6 +966,31 @@ fn failed_rebuild_rolls_back_fragments_and_metadata() {
     let result = fixture.execute(&arguments("新增检索"));
     assert_eq!(result["index_rebuilt"], true);
     assert_eq!(result["total"], 1);
+}
+
+#[test]
+fn execute_accepts_cli_function_pointer_and_search_options() {
+    let execute: fn(&AppConfig, &SearchArgs) -> Result<Value, ReportError> = search::execute;
+    let fixture = Fixture::sample();
+    let query = String::from(" 采购审批 ");
+    let options = search::SearchOptions {
+        query: Some(query.as_str()),
+        phrase: false,
+        from: None,
+        to: None,
+        kind: SearchKind::All,
+        source: None,
+        limit: 20,
+        reindex: false,
+    };
+
+    let from_cli = execute(&fixture.config, &arguments(&query)).unwrap();
+    let from_options = search::execute(&fixture.config, &options).unwrap();
+    assert_eq!(from_cli["query"], "采购审批");
+    assert_eq!(from_cli["total"], 1);
+    assert_eq!(from_options["query"], from_cli["query"]);
+    assert_eq!(from_options["total"], from_cli["total"]);
+    assert_eq!(from_options["results"], from_cli["results"]);
 }
 
 #[test]

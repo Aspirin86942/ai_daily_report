@@ -6,12 +6,13 @@ mod storage;
 mod terms;
 
 use crate::{
-    cli::{Format, SearchArgs, SearchKind},
     config::AppConfig,
     infra::{json::digest, sqlite::open_read_only_nolock},
     store::{ReportTable, REPORT_TABLES},
+    types::{Format, SearchKind},
     ReportError,
 };
+use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
@@ -37,6 +38,30 @@ const MONTH_FIELDS: &[(&str, &str)] = &[
     ("work_summary", "工作总结"),
     ("next_plan", "下步计划"),
 ];
+
+/// Parameters for report search and index rebuilding.
+#[derive(Clone, Copy)]
+pub struct SearchOptions<'a> {
+    pub query: Option<&'a str>,
+    pub phrase: bool,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub kind: SearchKind,
+    pub source: Option<&'a str>,
+    pub limit: u32,
+    pub reindex: bool,
+}
+
+/// Provides the search options borrowed from a request.
+pub trait SearchRequest {
+    fn options(&self) -> SearchOptions<'_>;
+}
+
+impl SearchRequest for SearchOptions<'_> {
+    fn options(&self) -> SearchOptions<'_> {
+        *self
+    }
+}
 
 struct SourceState {
     tables: Vec<&'static ReportTable>,
@@ -86,8 +111,9 @@ fn cached_revision(index: &Connection) -> rusqlite::Result<Option<String>> {
     revision
 }
 
-pub fn execute(config: &AppConfig, args: &SearchArgs) -> Result<Value, ReportError> {
-    let input = args.query.as_deref().unwrap_or("");
+pub fn execute(config: &AppConfig, request: &impl SearchRequest) -> Result<Value, ReportError> {
+    let args = request.options();
+    let input = args.query.unwrap_or("");
     let query = if args.phrase { input } else { input.trim() };
     if !args.reindex && query.trim().is_empty() {
         return Err(ReportError::new(
@@ -116,7 +142,7 @@ pub fn execute(config: &AppConfig, args: &SearchArgs) -> Result<Value, ReportErr
             let snapshot = reports.transaction().map_err(source_error)?;
             if revision::matches(&snapshot, &cached) {
                 drop(snapshot);
-                return query::search(&reader, args, query, false, 0);
+                return query::search(&reader, &args, query, false, 0);
             }
         }
     }
@@ -183,7 +209,7 @@ pub fn execute(config: &AppConfig, args: &SearchArgs) -> Result<Value, ReportErr
     } else {
         query::search(
             &transaction,
-            args,
+            &args,
             query,
             summary["index_rebuilt"] == true,
             summary["source_rows_read"].as_u64().unwrap_or_default(),

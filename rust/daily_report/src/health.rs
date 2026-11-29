@@ -593,12 +593,10 @@ pub fn exit_code(report: &HealthReport) -> i32 {
     }
 }
 
-pub fn render(report: &HealthReport, format: crate::cli::Format) -> String {
+pub fn render(report: &HealthReport, format: types::Format) -> String {
     match format {
-        crate::cli::Format::Json => {
-            serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into())
-        }
-        crate::cli::Format::Text => {
+        types::Format::Json => serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into()),
+        types::Format::Text => {
             let mut lines = vec![format!("{} {}", report.status, report.target_date)];
             for check in &report.checks {
                 lines.push(format!(

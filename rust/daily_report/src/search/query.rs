@@ -1,4 +1,4 @@
-use super::{index_error, terms, ReportError, SearchArgs, SearchKind};
+use super::{index_error, terms, ReportError, SearchKind, SearchOptions};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, collections::BinaryHeap};
@@ -103,7 +103,7 @@ impl Query<'_> {
 
 pub(super) fn search(
     index: &Connection,
-    args: &SearchArgs,
+    args: &SearchOptions<'_>,
     text: &str,
     index_rebuilt: bool,
     source_rows_read: u64,
@@ -138,7 +138,7 @@ pub(super) fn search(
     if let Some(to) = args.to {
         add_filter("f.report_key <=", to.to_string());
     }
-    if let Some(source) = &args.source {
+    if let Some(source) = args.source {
         let escaped = source
             .trim()
             .to_ascii_uppercase()

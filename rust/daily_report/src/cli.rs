@@ -1,17 +1,13 @@
+pub use crate::types::{Format, SearchKind};
 use crate::{
     config::AppConfig,
+    search::{SearchOptions, SearchRequest},
     types::{self, Period, ReportMode, ReportRequest, ReportSource, RunContext},
     ReportError,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum Format {
-    Text,
-    Json,
-}
 
 #[derive(Debug, Parser)]
 #[command(version, about = "AI Daily Report — 个人日报与历史证据")]
@@ -111,14 +107,6 @@ pub struct RetiredArgs {
     pub arguments: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum SearchKind {
-    All,
-    Daily,
-    Weekly,
-    Monthly,
-}
-
 #[derive(Debug, Args)]
 pub struct SearchArgs {
     #[arg(
@@ -154,6 +142,21 @@ pub struct SearchArgs {
     pub format: Format,
     #[arg(long, help = "强制重建独立索引并输出摘要，不执行检索")]
     pub reindex: bool,
+}
+
+impl SearchRequest for SearchArgs {
+    fn options(&self) -> SearchOptions<'_> {
+        SearchOptions {
+            query: self.query.as_deref(),
+            phrase: self.phrase,
+            from: self.from,
+            to: self.to,
+            kind: self.kind,
+            source: self.source.as_deref(),
+            limit: self.limit,
+            reindex: self.reindex,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
