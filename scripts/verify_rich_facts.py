@@ -172,6 +172,31 @@ def parsed_texts(index: Path) -> dict[str, str]:
         raise ValueError(f"Unrecognized parse_cache columns in {index.name}: {sorted(columns)}")
 
 
+def frozen_run_input(output: Path) -> tuple[str, dict]:
+    # Each exercise owns a fresh output directory and runs exactly one daily command.
+    with sqlite3.connect((output / "db/reports.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+        (run_id, snapshot), = db.execute(
+            "SELECT run_id, snapshot_path FROM report_runs WHERE target_date=?", (DAY,))
+    saved = json.loads((output / "data/daily_cache/snapshots" / snapshot).read_bytes())
+    if saved["context"]["run_id"] != run_id or saved["version"] not in (5, 6, 7):
+        raise ValueError("Unexpected frozen input for the synthetic daily run")
+    return run_id, saved
+
+
+def fixture_items(sources: list[dict], input_version: int) -> list[dict]:
+    items = []
+    for key, (filename, terms) in FACTS.items():
+        if key == "supplement":
+            continue
+        matching = next((s for s in sources if s["path"] == filename
+                         and includes(s["text"] + json.dumps(s.get("context", []), ensure_ascii=False), terms)), None)
+        if matching:
+            title, text, kind = DETAILS[key]
+            items.append({"title": title, "text": text, "kind": kind,
+                          "statement_kind": "observed", "source_ids": [matching["source_id"]]})
+    return items[:5] if input_version == 5 else items
+
+
 def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_python: Path | None) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     calls = []
@@ -185,19 +210,8 @@ def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_p
             request = json.loads(raw_request)
             sources = json.loads(request["messages"][1]["content"])["sources"]
             calls.append(sources)
-            # Detailed and bounded plans both send structured context, including empty lists.
-            detailed = any("context" in source for source in sources)
-            items = []
-            for key, (filename, terms) in FACTS.items():
-                if key == "supplement":
-                    continue
-                matching = next((s for s in sources if s["path"] == filename
-                                 and includes(s["text"] + json.dumps(s.get("context", []), ensure_ascii=False), terms)), None)
-                if matching:
-                    title, text, kind = DETAILS[key]
-                    items.append({"title": title, "text": text, "kind": kind,
-                                  "statement_kind": "observed", "source_ids": [matching["source_id"]]})
-            content = json.dumps({"schema_version": 5, "items": items if detailed else items[:5]}, ensure_ascii=False)
+            _, saved = frozen_run_input(output)
+            content = json.dumps({"schema_version": 5, "items": fixture_items(sources, saved["version"])}, ensure_ascii=False)
             response_content_bytes.append(len(content.encode("utf-8")))
             body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode()
             self.send_response(200)
@@ -240,8 +254,10 @@ def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_p
     outcome = json.loads(run.stdout)
     with sqlite3.connect(f"file:{(output / 'db/reports.sqlite3').as_posix()}?mode=ro", uri=True) as db:
         report = json.loads(db.execute("SELECT raw_json FROM daily_reports WHERE date=?", (DAY,)).fetchone()[0])
-        snapshot = db.execute("SELECT snapshot_path FROM report_runs WHERE run_id=?", (outcome["run_id"],)).fetchone()[0]
-    frozen = json.loads((output / "data/daily_cache/snapshots" / snapshot).read_bytes())["selection"]["materials"]
+    run_id, saved = frozen_run_input(output)
+    if run_id != outcome["run_id"]:
+        raise ValueError("Published run does not match the frozen input")
+    frozen = saved["selection"]["materials"]
     index = next(path for path in (output / "db").glob("*.sqlite3") if "scan" in path.name)
     parsed = parsed_texts(index)
     results = {}

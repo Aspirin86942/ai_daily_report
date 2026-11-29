@@ -44,6 +44,7 @@ jobs:
         run: >-
           python -B -S -m unittest -v
           tests/test_parser_content_identity.py
+          tests/test_rich_facts.py
           tests/test_historical_artifact_compression.py
           tests/test_historical_artifact_deduplication.py
 

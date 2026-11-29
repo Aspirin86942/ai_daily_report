@@ -86,7 +86,7 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 | --- | --- |
 | `scripts/compress_historical_artifacts.py`、`scripts/deduplicate_historical_artifacts.py` | 对明确选定的历史归档执行存储维护和回退 |
 | `tests/test_historical_artifact_compression.py`、`tests/test_historical_artifact_deduplication.py` | 在临时目录验证两项维护操作 |
-| `scripts/verify_rich_facts.py` | 用合成文档核对事实和原文范围，生成报告时使用本机替身 |
+| `scripts/verify_rich_facts.py`、`tests/test_rich_facts.py` | 用合成文档核对事实和原文范围，按冻结输入版本生成本机替身响应。比较基线可不传 `--require`，严格模式要求全部指定事实达到既定阶段 |
 | `tests/test_parser_content_identity.py` | 改动临时源码树，验证解析身份按预期失效或复用 |
 | `tests/windows_kernel_v2_recovery.py` | 使用新旧程序包和冻结的合成材料验证历史恢复 |
 | `tests/windows_pdf_ocr_acceptance.py` | 已有的独立识别测试工具，需单独选择启用识别的验收场景 |
