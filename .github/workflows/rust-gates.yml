@@ -8,6 +8,11 @@ on:
 jobs:
   rust-gates:
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,11 +25,24 @@ jobs:
       - name: Run clippy with warnings denied
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
-      # Note: full PDF worker integration tests require the pinned pdfium.dll beside target binaries.
-      - name: Build PDF worker binary for library process tests
-        run: cargo build --manifest-path rust/Cargo.toml -p pdf_worker --locked --bin ai-daily-pdf-worker
+      - name: Build workspace binaries and examples
+        run: cargo build --manifest-path rust/Cargo.toml --workspace --locked --bins --examples
 
-      - name: Run library tests and architecture contracts
+      - name: Verify and stage pinned PDFium
         run: |
-          cargo test --manifest-path rust/Cargo.toml --workspace --locked --lib
-          cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_baseline --test architecture_contracts
+          $pdfiumBin = ./scripts/prepare_rust_dependencies.ps1
+          Copy-Item -LiteralPath (Join-Path $pdfiumBin 'pdfium.dll') -Destination (Join-Path $env:CARGO_TARGET_DIR 'debug/pdfium.dll')
+
+      - name: Run locked workspace tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked --no-fail-fast
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.13'
+
+      - name: Run Python standard-library regressions
+        run: >-
+          python -B -S -m unittest -v
+          tests/test_parser_content_identity.py
+          tests/test_historical_artifact_compression.py
+          tests/test_historical_artifact_deduplication.py
