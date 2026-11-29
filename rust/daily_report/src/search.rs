@@ -9,9 +9,10 @@ use crate::{
     cli::{Format, SearchArgs, SearchKind},
     config::AppConfig,
     infra::{json::digest, sqlite::open_read_only_nolock},
+    store::{ReportTable, REPORT_TABLES},
     ReportError,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,30 +36,6 @@ const MONTH_FIELDS: &[(&str, &str)] = &[
     ("completed_work", "完成工作"),
     ("work_summary", "工作总结"),
     ("next_plan", "下步计划"),
-];
-
-struct ReportTable {
-    name: &'static str,
-    key: &'static str,
-    kind: &'static str,
-}
-
-const TABLES: &[ReportTable] = &[
-    ReportTable {
-        name: "daily_reports",
-        key: "date",
-        kind: "daily",
-    },
-    ReportTable {
-        name: "weekly_reports",
-        key: "week_label",
-        kind: "weekly",
-    },
-    ReportTable {
-        name: "monthly_reports",
-        key: "year_month",
-        kind: "monthly",
-    },
 ];
 
 struct SourceState {
@@ -216,34 +193,15 @@ pub fn execute(config: &AppConfig, args: &SearchArgs) -> Result<Value, ReportErr
     Ok(result)
 }
 
-fn source_state(reports: &Connection) -> Result<SourceState, ReportError> {
+fn source_state(reports: &Transaction<'_>) -> Result<SourceState, ReportError> {
     let mut tables = Vec::new();
     let mut signature = Vec::new();
     let mut count = 0;
     let mut latest: Option<String> = None;
-    for table in TABLES {
-        let columns: BTreeSet<String> = reports
-            .prepare(&format!("PRAGMA table_info({})", table.name))
-            .map_err(source_error)?
-            .query_map([], |row| row.get(1))
-            .map_err(source_error)?
-            .collect::<Result<_, _>>()
-            .map_err(source_error)?;
-        if !columns.contains(table.key) || !columns.contains("raw_json") {
+    for table in REPORT_TABLES {
+        let Some((rows, updated_at)) = table.search_stats(reports).map_err(source_error)? else {
             continue;
-        }
-        let max_expression = if columns.contains("updated_at") {
-            "CAST(MAX(updated_at) AS TEXT)"
-        } else {
-            "NULL"
         };
-        let (rows, updated_at): (i64, Option<String>) = reports
-            .query_row(
-                &format!("SELECT COUNT(*), {max_expression} FROM {}", table.name),
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(source_error)?;
         count += rows;
         latest = latest.max(updated_at.clone());
         signature.push((table.name, rows, updated_at));
@@ -262,7 +220,7 @@ fn source_state(reports: &Connection) -> Result<SourceState, ReportError> {
 }
 
 fn refresh(
-    reports: &Connection,
+    reports: &Transaction<'_>,
     index: &Connection,
     state: &SourceState,
     force: bool,
@@ -287,12 +245,7 @@ fn refresh(
         })
         .map_err(index_error)?;
     for table in &state.tables {
-        let mut select = reports
-            .prepare(&format!(
-                "SELECT {}, raw_json FROM {} ORDER BY {}",
-                table.key, table.name, table.key
-            ))
-            .map_err(source_error)?;
+        let mut select = table.select_report_json(reports).map_err(source_error)?;
         let mut rows = select.query([]).map_err(source_error)?;
         while let Some(row) = rows.next().map_err(source_error)? {
             let key: String = row.get(0).map_err(source_error)?;

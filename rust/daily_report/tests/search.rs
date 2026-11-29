@@ -693,8 +693,10 @@ fn missing_tables_and_legacy_columns_are_supported() {
         .unwrap();
     let result = fixture.execute(&arguments("审批"));
     assert_eq!(result["total"], 1);
-    assert_eq!(fixture.meta()["source_count"], "1");
-    assert_eq!(fixture.meta()["source_max_updated_at"], "");
+    let metadata = fixture.meta();
+    assert_eq!(metadata["source_count"], "1");
+    assert_eq!(metadata["source_max_updated_at"], "");
+    assert_eq!(metadata["source_tables"], r#"[["daily_reports",1,null]]"#);
     assert_eq!(fixture.execute(&arguments("审批"))["index_rebuilt"], false);
     fixture
         .database()
@@ -1094,6 +1096,27 @@ fn independent_cli_processes_reuse_a_read_only_snapshot() {
 }
 
 #[test]
+fn managed_search_triggers_match_the_stored_v1_definitions() {
+    let fixture = Fixture::managed();
+    let definitions: String = fixture
+        .database()
+        .query_row(
+            "SELECT group_concat(sql, char(10)) FROM (
+            SELECT sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'search_revision_*'
+            ORDER BY name
+        )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Older managed databases retain these exact SQLite definitions.
+    assert_eq!(
+        ai_daily_report::infra::json::digest(definitions.as_bytes()),
+        "40898dcc58b3259f7eef1e771f2c42937aaa08707a8ff817fd28e6c580acd030",
+    );
+}
+
+#[test]
 fn wal_revisions_follow_commits_rollbacks_all_tables_and_trigger_loss() {
     let fixture = Fixture::managed();
     let mut db = fixture.database();
@@ -1139,6 +1162,48 @@ fn wal_revisions_follow_commits_rollbacks_all_tables_and_trigger_loss() {
     let legacy = fixture.cli_query("人工改写");
     assert_eq!(legacy["source_rows_read"], 1);
     assert_eq!(fixture.cli_query("人工改写")["source_rows_read"], 1);
+}
+
+#[test]
+fn wal_search_revision_requires_valid_metadata_and_recovers_after_store_reopen() {
+    let fixture = Fixture::managed();
+    let db = fixture.database();
+    db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    Fixture::managed_daily(&db, "2026-10-10", "original baseline");
+    let query = arguments("baseline");
+    assert_eq!(fixture.execute(&query)["source_rows_read"], 1);
+    assert_eq!(fixture.execute(&query)["source_rows_read"], 0);
+    let original_revision = fixture.meta()["source_revision"].clone();
+
+    db.execute(
+        "UPDATE report_metadata SET value=? WHERE key='search_revision_v1'",
+        ["A".repeat(32)],
+    )
+    .unwrap();
+    assert_eq!(fixture.execute(&query)["source_rows_read"], 1);
+    assert!(!fixture.meta().contains_key("source_revision"));
+
+    db.execute_batch("DELETE FROM report_metadata WHERE key='search_revision_v1'")
+        .unwrap();
+    Fixture::managed_daily(&db, "2026-10-10", "revised baseline");
+    assert_eq!(fixture.execute(&query)["source_rows_read"], 1);
+    assert!(!fixture.meta().contains_key("source_revision"));
+
+    Store::open(&fixture.config.reports_db_path(), chrono::Utc::now()).unwrap();
+    let result = fixture.execute(&query);
+    assert_eq!(result["source_rows_read"], 1);
+    assert_eq!(result["total"], 1);
+    assert!(result["results"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("revised"));
+    assert_eq!(fixture.execute(&query)["source_rows_read"], 0);
+    let repaired = fixture.meta()["source_revision"].clone();
+    assert_ne!(repaired, original_revision);
+    assert_eq!(
+        repaired.split(':').next(),
+        original_revision.split(':').next()
+    );
 }
 
 #[test]

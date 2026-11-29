@@ -34,17 +34,44 @@ use std::{
 
 pub const SCHEMA: &str = include_str!("schema-v1.sql");
 
+const SEARCH_DATABASE_ID_KEY: &str = "search_database_id_v1";
+const SEARCH_REVISION_KEY: &str = "search_revision_v1";
+const SEARCH_REVISION_KEYS: [&str; 2] = [SEARCH_DATABASE_ID_KEY, SEARCH_REVISION_KEY];
+
+pub(crate) struct ReportTable {
+    pub(crate) name: &'static str,
+    pub(crate) kind: &'static str,
+    key: &'static str,
+}
+
+pub(crate) const REPORT_TABLES: &[ReportTable] = &[
+    ReportTable {
+        name: "daily_reports",
+        kind: "daily",
+        key: "date",
+    },
+    ReportTable {
+        name: "weekly_reports",
+        kind: "weekly",
+        key: "week_label",
+    },
+    ReportTable {
+        name: "monthly_reports",
+        kind: "monthly",
+        key: "year_month",
+    },
+];
+
 // A random revision also distinguishes divergent writes to two copies of the same backup.
-pub(crate) fn search_revision_triggers() -> impl Iterator<Item = (String, String)> {
-    ["daily_reports", "weekly_reports", "monthly_reports"]
-        .into_iter()
-        .flat_map(|table| {
-            ["INSERT", "UPDATE", "DELETE"].into_iter().map(move |event| {
-                let name = format!("search_revision_{table}_{}", event.to_ascii_lowercase());
-                let sql = format!("CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN UPDATE report_metadata SET value=lower(hex(randomblob(16))) WHERE key='search_revision_v1'; END");
-                (name, sql)
-            })
+fn search_revision_triggers() -> impl Iterator<Item = (String, String)> {
+    REPORT_TABLES.iter().flat_map(|report| {
+        let table = report.name;
+        ["INSERT", "UPDATE", "DELETE"].into_iter().map(move |event| {
+            let name = format!("search_revision_{table}_{}", event.to_ascii_lowercase());
+            let sql = format!("CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN UPDATE report_metadata SET value=lower(hex(randomblob(16))) WHERE key='{SEARCH_REVISION_KEY}'; END");
+            (name, sql)
         })
+    })
 }
 
 impl From<rusqlite::Error> for ReportError {
@@ -239,27 +266,33 @@ impl Store {
         }
         // Retained releases require the exact old schema. Opening an unmarked historical
         // database must not install triggers that would prevent those releases reopening it.
-        if tracks_search || transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key IN ('search_database_id_v1','search_revision_v1'))",
-            [], |r| r.get::<_, bool>(0),
-        )? {
+        if tracks_search
+            || transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key IN (?1,?2))",
+                SEARCH_REVISION_KEYS,
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             if !missing_triggers.is_empty() {
                 for sql in missing_triggers {
                     transaction.execute_batch(&sql)?;
                 }
                 // Rows may have changed while one or more triggers were absent.
-                transaction.execute("DELETE FROM report_metadata WHERE key='search_revision_v1'", [])?;
+                transaction.execute(
+                    "DELETE FROM report_metadata WHERE key=?",
+                    [SEARCH_REVISION_KEY],
+                )?;
             }
             let existing_keys: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM report_metadata WHERE key IN ('search_database_id_v1','search_revision_v1')",
-                [],
+                "SELECT COUNT(*) FROM report_metadata WHERE key IN (?1,?2)",
+                SEARCH_REVISION_KEYS,
                 |r| r.get(0),
             )?;
             if existing_keys < 2 {
-                transaction.execute_batch(
+                transaction.execute(
                     "INSERT OR IGNORE INTO report_metadata(key,value) VALUES
-                     ('search_database_id_v1',lower(hex(randomblob(16)))),
-                     ('search_revision_v1',lower(hex(randomblob(16))));",
+                     (?1,lower(hex(randomblob(16)))), (?2,lower(hex(randomblob(16))))",
+                    SEARCH_REVISION_KEYS,
                 )?;
             }
         }

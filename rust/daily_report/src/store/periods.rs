@@ -1,7 +1,7 @@
 use super::{
     metadata,
     reports::{daily_pointer, read_run},
-    timestamp, RunRecord, Store, CURRENT_PERIOD_PREFIX,
+    timestamp, RunRecord, Store, CURRENT_PERIOD_PREFIX, REPORT_TABLES,
 };
 use crate::{infra::json::read_frozen_report_json, reports::period, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
@@ -9,11 +9,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 fn table(kind: &str) -> Result<(&'static str, &'static str), ReportError> {
-    match kind {
-        "weekly" => Ok(("weekly_reports", "week_label")),
-        "monthly" => Ok(("monthly_reports", "year_month")),
-        _ => Err(ReportError::new("RUN_KIND_INVALID", "周月报类型无效")),
-    }
+    REPORT_TABLES
+        .iter()
+        .find(|report| report.kind != "daily" && report.kind == kind)
+        .map(|report| (report.name, report.key))
+        .ok_or_else(|| ReportError::new("RUN_KIND_INVALID", "周月报类型无效"))
 }
 fn key(kind: &str, label: &str) -> String {
     format!("{CURRENT_PERIOD_PREFIX}{kind}:{label}")

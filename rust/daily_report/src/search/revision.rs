@@ -1,8 +1,8 @@
-use rusqlite::{Connection, OptionalExtension, Transaction};
-use std::collections::BTreeMap;
+use crate::store::queries::managed_search_revision;
+use rusqlite::Transaction;
 
 pub(super) fn read(snapshot: &Transaction<'_>) -> Option<String> {
-    if let Ok(Some(revision)) = managed(snapshot) {
+    if let Ok(Some(revision)) = managed_search_revision(snapshot) {
         return Some(revision);
     }
     #[cfg(windows)]
@@ -27,31 +27,7 @@ pub(super) fn matches(snapshot: &Transaction<'_>, cached: &str) -> bool {
             .is_ok()
             && rollback(snapshot).as_deref() == Some(cached);
     }
-    managed(snapshot).ok().flatten().as_deref() == Some(cached)
-}
-
-fn managed(reports: &Connection) -> rusqlite::Result<Option<String>> {
-    let installed = reports
-        .prepare("SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND name GLOB 'search_revision_*'")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<BTreeMap<String, String>, _>>()?;
-    if !crate::store::search_revision_triggers()
-        .all(|(name, sql)| installed.get(&name) == Some(&sql))
-    {
-        return Ok(None);
-    }
-    // A drop/recreate of the same trigger definitions also changes the schema cookie.
-    reports
-        .query_row(
-            "SELECT d.value || ':' || r.value || ':' || s.schema_version
-         FROM report_metadata d, report_metadata r, pragma_schema_version s
-         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'
-           AND length(d.value)=32 AND d.value NOT GLOB '*[^0-9a-f]*'
-           AND length(r.value)=32 AND r.value NOT GLOB '*[^0-9a-f]*'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
+    managed_search_revision(snapshot).ok().flatten().as_deref() == Some(cached)
 }
 
 // Unmarked Windows databases can still prove a rollback-journal snapshot. Use the

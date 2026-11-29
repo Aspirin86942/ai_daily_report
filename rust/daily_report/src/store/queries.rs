@@ -1,10 +1,12 @@
 use super::{
-    query, RunRecord, CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX, PERSONAL_RUN_PREFIX,
-    PERSONAL_SUMMARY_PREFIX,
+    query, search_revision_triggers, ReportTable, RunRecord, CURRENT_PERIOD_PREFIX,
+    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS,
 };
 use crate::ReportError;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OptionalExtension, Statement, Transaction, TransactionBehavior,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const VALID_PUBLISHED_SUMMARY_PREDICATE: &str =
@@ -381,4 +383,65 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
+}
+
+pub(crate) fn managed_search_revision(
+    snapshot: &Transaction<'_>,
+) -> rusqlite::Result<Option<String>> {
+    let installed = snapshot
+        .prepare("SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND name GLOB 'search_revision_*'")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<BTreeMap<String, String>, _>>()?;
+    if !search_revision_triggers().all(|(name, sql)| installed.get(&name) == Some(&sql)) {
+        return Ok(None);
+    }
+    // A drop/recreate of the same trigger definitions also changes the schema cookie.
+    snapshot
+        .query_row(
+            "SELECT d.value || ':' || r.value || ':' || s.schema_version
+         FROM report_metadata d, report_metadata r, pragma_schema_version s
+         WHERE d.key=?1 AND r.key=?2
+           AND length(d.value)=32 AND d.value NOT GLOB '*[^0-9a-f]*'
+           AND length(r.value)=32 AND r.value NOT GLOB '*[^0-9a-f]*'",
+            SEARCH_REVISION_KEYS,
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+impl ReportTable {
+    pub(crate) fn search_stats(
+        &self,
+        snapshot: &Transaction<'_>,
+    ) -> rusqlite::Result<Option<(i64, Option<String>)>> {
+        let columns: BTreeSet<String> = snapshot
+            .prepare(&format!("PRAGMA table_info({})", self.name))?
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<_, _>>()?;
+        if !columns.contains(self.key) || !columns.contains("raw_json") {
+            return Ok(None);
+        }
+        let max_expression = if columns.contains("updated_at") {
+            "CAST(MAX(updated_at) AS TEXT)"
+        } else {
+            "NULL"
+        };
+        snapshot
+            .query_row(
+                &format!("SELECT COUNT(*), {max_expression} FROM {}", self.name),
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map(Some)
+    }
+
+    pub(crate) fn select_report_json<'conn>(
+        &self,
+        snapshot: &'conn Transaction<'_>,
+    ) -> rusqlite::Result<Statement<'conn>> {
+        snapshot.prepare(&format!(
+            "SELECT {}, raw_json FROM {} ORDER BY {}",
+            self.key, self.name, self.key
+        ))
+    }
 }
