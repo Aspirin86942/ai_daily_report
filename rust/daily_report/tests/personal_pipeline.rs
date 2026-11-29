@@ -437,6 +437,51 @@ impl ModelTransport for ResponseVersionModel {
 }
 
 #[test]
+fn new_run_reads_the_database_snapshot_when_its_reference_changes() {
+    for (update, expected) in [
+        (
+            "snapshot_path = NEW.run_id || '/missing-' || NEW.snapshot_sha256 || '.json'",
+            "PERSONAL_INPUT_EXPIRED",
+        ),
+        (
+            "snapshot_sha256 = printf('%064d', 0)",
+            "SNAPSHOT_HASH_MISMATCH",
+        ),
+    ] {
+        let (_dir, config) = setup();
+        let mut app = App::open(config, Utc::now()).unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        app.transport = Box::new(Model {
+            sent: sent.clone(),
+            invalid: false,
+        });
+        let day = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        let initial = request(day, true);
+        let id = initial.context.run_id.clone();
+        // The snapshot read error must precede the stored input fingerprint mismatch.
+        app.store
+            .connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER change_prepared_reference AFTER UPDATE OF phase ON report_runs
+                 WHEN OLD.phase='scanning' AND NEW.phase='prepared' BEGIN
+                   UPDATE report_runs SET {update}, input_fingerprint=printf('%064d', 0)
+                   WHERE run_id=NEW.run_id;
+                 END;"
+            ))
+            .unwrap();
+
+        assert_eq!(run_daily(initial, &app).unwrap_err().code, expected);
+        assert_eq!(
+            app.store.get(&id).unwrap().error_code.as_deref(),
+            Some(expected)
+        );
+        assert!(app.store.calls(&id).unwrap().is_empty());
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
 fn personal_response_version_omission_preserves_content_validation_and_call_audit() {
     for (version, invalid_source, extra_field, valid) in [
         (None, false, false, true),

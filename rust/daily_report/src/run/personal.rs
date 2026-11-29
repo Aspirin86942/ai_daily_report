@@ -24,7 +24,7 @@ use crate::{
         },
     },
     snapshots::{SnapshotRef, SnapshotStore},
-    store::{RunStatus, StagedReport},
+    store::{RunRecord, RunStatus, StagedReport},
     types::{ReportOutcome, ReportRequest, ReportSource, RunContext, RunPhase},
     ReportError,
 };
@@ -446,6 +446,136 @@ fn lock_until(app: &App, deadline: Instant) -> Result<ReportLock, ReportError> {
     )
 }
 
+struct FrozenPersonalInput {
+    run: RunRecord,
+    reference: SnapshotRef,
+    input: PersonalInput,
+}
+
+impl FrozenPersonalInput {
+    fn load(
+        app: &App,
+        id: &str,
+        snapshots: &SnapshotStore,
+        just_saved: Option<(SnapshotRef, PersonalInput)>,
+    ) -> Result<Self, ReportError> {
+        let run = app.store.get(id)?;
+        let expired = || ReportError::new("PERSONAL_INPUT_EXPIRED", "个人日报临时输入已过期");
+        let reference = SnapshotRef {
+            path: run.snapshot_path.clone().ok_or_else(expired)?,
+            sha256: run.snapshot_sha256.clone().ok_or_else(expired)?,
+        };
+        let input = match just_saved {
+            Some((saved, input)) if saved == reference => input,
+            _ => {
+                let value = snapshots.read(&reference).map_err(|e| {
+                    if e.code == "SNAPSHOT_MISSING" {
+                        expired()
+                    } else {
+                        e
+                    }
+                })?;
+                let input: PersonalInput = serde_json::from_value(value)?;
+                input.context.validate()?;
+                input.selection.validate()?;
+                if input.input_fingerprint != fingerprint(&input.fingerprint_fields())? {
+                    return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
+                }
+                input
+            }
+        };
+        if !matches!(input.version, 5 | 6 | BOUNDED_INPUT_VERSION)
+            || (input.version == BOUNDED_INPUT_VERSION) != input.prompts.is_some()
+            || input
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.version != input.version + 1)
+            || input.context.run_id != id
+            || run.input_fingerprint.as_deref() != Some(&input.input_fingerprint)
+            || !app
+                .config
+                .matches_personal_fingerprint(&input.recovery_fingerprint, true)?
+        {
+            return Err(snapshot_mismatch("个人日报冻结输入或配置已改变"));
+        }
+        Ok(Self {
+            run,
+            reference,
+            input,
+        })
+    }
+
+    fn into_report_input(
+        self,
+        app: &App,
+        snapshots: &SnapshotStore,
+        deadline: Instant,
+    ) -> Result<(RunRecord, PersonalInput, Option<EvidenceAttachment>), ReportError> {
+        let Self {
+            run,
+            reference,
+            mut input,
+        } = self;
+        let (attachment, publication) = if input.version == BOUNDED_INPUT_VERSION {
+            check_deadline(deadline)?;
+            let attachment = input.bounded_attachment(&app.config.report.root_alias)?;
+            let publication = input.publication_rules(&attachment)?;
+            (Some(attachment), Some(publication))
+        } else {
+            (None, None)
+        };
+        if reference.path
+            == format!(
+                "{}/personal-materials-{}.json",
+                input.context.run_id, reference.sha256
+            )
+        {
+            if input.version < 6
+                || input.plan.is_some()
+                || run.phase != RunPhase::Prepared
+                || !matches!(run.status, RunStatus::Running)
+            {
+                return Err(ReportError::new(
+                    "RUN_PHASE_INVALID",
+                    "当前状态不能为冻结材料选材",
+                ));
+            }
+            if input.context.config_fingerprint != run.config_fingerprint
+                || !app
+                    .config
+                    .matches_personal_fingerprint(&run.config_fingerprint, false)?
+            {
+                return Err(ReportError::new(
+                    "RECOVERY_CONFIG_CHANGED",
+                    "选材需要原运行配置",
+                ));
+            }
+            check_deadline(deadline)?;
+            input.prepare_plan(&app.config.llm, publication.as_ref())?;
+            check_deadline(deadline)?;
+            let planned = input.save(snapshots, "personal-input")?;
+            app.store
+                .freeze_personal_plan(&run, &planned, &input.input_fingerprint, Utc::now())?;
+            // Recovery uses the committed final input even if removing the old materials fails.
+            if let Some(session) = &app.processing {
+                session.quota.remove(&snapshots.root.join(reference.path))?;
+            }
+        }
+        if let Some(publication) = &publication {
+            match &input.plan {
+                Some(plan) if plan.target["publication"] != serde_json::to_value(publication)? => {
+                    return Err(snapshot_mismatch("冻结计划与完整依据或渲染模板不一致"));
+                }
+                None if !input.selection.materials.is_empty() => {
+                    return Err(snapshot_mismatch("冻结输入缺少模型计划"));
+                }
+                _ => {}
+            }
+        }
+        Ok((run, input, attachment))
+    }
+}
+
 fn finish_frozen(
     app: &App,
     id: &str,
@@ -454,99 +584,10 @@ fn finish_frozen(
     snapshots: &SnapshotStore,
     just_saved: Option<(SnapshotRef, PersonalInput)>,
 ) -> Result<ReportOutcome, ReportError> {
-    let run = app.store.get(id)?;
-    let expired = || ReportError::new("PERSONAL_INPUT_EXPIRED", "个人日报临时输入已过期");
-    let reference = SnapshotRef {
-        path: run.snapshot_path.clone().ok_or_else(expired)?,
-        sha256: run.snapshot_sha256.clone().ok_or_else(expired)?,
-    };
-    let mut input = match just_saved {
-        Some((saved, input)) if saved == reference => input,
-        _ => {
-            let value = snapshots.read(&reference).map_err(|e| {
-                if e.code == "SNAPSHOT_MISSING" {
-                    expired()
-                } else {
-                    e
-                }
-            })?;
-            let input: PersonalInput = serde_json::from_value(value)?;
-            input.context.validate()?;
-            input.selection.validate()?;
-            if input.input_fingerprint != fingerprint(&input.fingerprint_fields())? {
-                return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
-            }
-            input
-        }
-    };
+    let (run, input, attachment) = FrozenPersonalInput::load(app, id, snapshots, just_saved)?
+        .into_report_input(app, snapshots, deadline)?;
     let bounded = input.version == BOUNDED_INPUT_VERSION;
-    if !matches!(input.version, 5 | 6 | BOUNDED_INPUT_VERSION)
-        || bounded != input.prompts.is_some()
-        || input
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.version != input.version + 1)
-        || input.context.run_id != id
-        || run.input_fingerprint.as_deref() != Some(&input.input_fingerprint)
-        || !app
-            .config
-            .matches_personal_fingerprint(&input.recovery_fingerprint, true)?
-    {
-        return Err(snapshot_mismatch("个人日报冻结输入或配置已改变"));
-    }
     let root_alias = &app.config.report.root_alias;
-    let (attachment, publication) = if bounded {
-        check_deadline(deadline)?;
-        let attachment = input.bounded_attachment(root_alias)?;
-        let publication = input.publication_rules(&attachment)?;
-        (Some(attachment), Some(publication))
-    } else {
-        (None, None)
-    };
-    if reference.path == format!("{id}/personal-materials-{}.json", reference.sha256) {
-        if input.version < 6
-            || input.plan.is_some()
-            || run.phase != RunPhase::Prepared
-            || !matches!(run.status, RunStatus::Running)
-        {
-            return Err(ReportError::new(
-                "RUN_PHASE_INVALID",
-                "当前状态不能为冻结材料选材",
-            ));
-        }
-        if input.context.config_fingerprint != run.config_fingerprint
-            || !app
-                .config
-                .matches_personal_fingerprint(&run.config_fingerprint, false)?
-        {
-            return Err(ReportError::new(
-                "RECOVERY_CONFIG_CHANGED",
-                "选材需要原运行配置",
-            ));
-        }
-        check_deadline(deadline)?;
-        input.prepare_plan(&app.config.llm, publication.as_ref())?;
-        check_deadline(deadline)?;
-        let planned = input.save(snapshots, "personal-input")?;
-        app.store
-            .freeze_personal_plan(&run, &planned, &input.input_fingerprint, Utc::now())?;
-        // The database now owns the self-contained final input. An interrupted cleanup
-        // leaves only a quota-tracked file with its original seven-day expiry.
-        if let Some(session) = &app.processing {
-            session.quota.remove(&snapshots.root.join(reference.path))?;
-        }
-    }
-    if let Some(publication) = &publication {
-        match &input.plan {
-            Some(plan) if plan.target["publication"] != serde_json::to_value(publication)? => {
-                return Err(snapshot_mismatch("冻结计划与完整依据或渲染模板不一致"));
-            }
-            None if !input.selection.materials.is_empty() => {
-                return Err(snapshot_mismatch("冻结输入缺少模型计划"));
-            }
-            _ => {}
-        }
-    }
     let generated = if let Some(plan) = &input.plan {
         let transport = PersonalTransport {
             app,
