@@ -35,7 +35,35 @@ flowchart LR
 | 错误、日志与运维 | `ReportError` 保留对外错误码，`model` 管理调用重试，`health` 汇总诊断，`operations` 生成计划与日志 | PowerShell 读取既有任务和健康文件，调度替身用于验证；模型凭据只由配置与传输路径消费 |
 | 测试、构建与历史工具 | Cargo 管理两个程序和共享库，PowerShell 打包和校验，Python 工具以合成数据验证身份、维护和恢复 | 固定的 PDFium、协议配对、本地 HTTP 替身、历史字节夹具和数据库状态测试 |
 
-本轮已核实的重复、治理结果与保留理由见[任务池](deentropy-progress.md)和[决策记录](deentropy-adr.md)。旧包、历史格式及仅用于开发验收的工具保留各自用途。
+模板拥有日报的可见版式。仓库中的 `.archify` 保存有日期的架构图，`outputs` 和受版本管理的 `.artifacts` 保存历史资料。当前产品、离线验收工具及历史资料按各自入口核对。[任务池](deentropy-progress.md)记录已核实的重复与治理结果，[决策记录](deentropy-adr.md)说明兼容边界。
+
+### 如何复核当前依赖图
+
+在仓库根目录运行下面的命令。每行从调用方指向被引用的顶层模块、根定义或显式引用的工作区库。根文件中的 `ReportError`、`reader_sha256` 等共享定义单列，可以看出哪些模块使用它们。没有依赖时，箭头右侧为空。测试失败时会列出违反约束的源码位置。
+
+```powershell
+cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts -- --show-output
+```
+
+| 日报程序层级 | 模块 | 边界 |
+| --- | --- | --- |
+| 5　入口 | `main`、`cli`、库根 | 参数解析、格式选择、退出码和运行装配 |
+| 4　用例 | `run`、`operations`、`health`、`maintenance`、`search`、`personal_recovery` | 生成、巡检、保留、检索和恢复；搜索与保留逻辑只消费所需输入 |
+| 3　服务 | `model`、`publish`、`store` | 远程调用、文件发布、业务库和事务 |
+| 2　领域 | `config`、`evidence`、`reports` | 有效配置与指纹、材料权限、报告结构和显示规则 |
+| 1　处理与存储 | `processing_cache`、`scan`、`snapshots` | 本次扫描、临时配额和不可变输入 |
+| 0　基础 | `types`、`infra` | 共享标识、时间边界、规范化字节、文件和锁 |
+
+`daily_parsers` 的格式解析与 PDF 协议可以使用共享契约，契约可以使用设置与发现类型。`pdf_worker` 入口调度读取器，读取器使用错误、文件来源、原文摘录和按功能编译的识字模块。Cargo 清单约束包之间的方向，架构测试检查各包的顶层方向，并对基础模块施加更窄的依赖限制。嵌套模块按所属顶层模块归并。
+
+本轮验收的四个入口如下。边按调用方与目标去重，根文件本身不计入顶层模块数。
+
+| 编译入口 | 顶层模块 | 单列根定义 | 包内依赖边 | 显式工作区跨包引用 |
+| --- | ---: | ---: | ---: | ---: |
+| `daily_parsers/src/lib.rs` | 6 | 4 | 11 | 0 |
+| `daily_report/src/lib.rs` | 18 | 1 | 99 | 21 |
+| `daily_report/src/main.rs` | 0 | 2 | 2 | 15 |
+| `pdf_worker/src/main.rs` | 5 | 4 | 15 | 11 |
 
 ## 历史基线 `b69a04a4`
 
