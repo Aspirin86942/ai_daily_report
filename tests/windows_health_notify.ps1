@@ -319,6 +319,25 @@ Assert-Test (-not (Test-Path -LiteralPath (Join-Path $execLogDir 'health-notify-
 $execState = [IO.File]::ReadAllText((Join-Path $execLogDir 'health-notify-state.json'), $utf8Strict) | ConvertFrom-Json
 Assert-Test ([string]$execState.codes -like '*HEALTH_PROGRAM_FAILED*') 'Notification reason must carry HEALTH_PROGRAM_FAILED'
 
+# Phase A.5b: a warning report with exit 3 (scheduled log failure) must still fail
+# execution rather than collapsing into expected warning exit code 1.
+$warnLog = New-IsolatedConfig (Join-Path $root 'logic-warning-log-failure') 'Reliability Closure Health Probe Warning Log Failure'
+$warnLogStub = Join-Path $root 'stub-health-warning-log-failure.ps1'
+New-HealthStub $warnLogStub 'warning' 3 $false
+$warnLogStdout = & $script -Program $warnLogStub -ConfigDirectory $warnLog.config -NoNotify | Out-String
+$warnLogExit = $LASTEXITCODE
+Assert-Test ($warnLogExit -eq 4) ('Warning report with program exit 3 must return 4, got ' + $warnLogExit + ': ' + $warnLogStdout)
+$warnLogSummary = $warnLogStdout | ConvertFrom-Json
+Assert-Test ([string]$warnLogSummary.status -eq 'warning') 'Scheduled log failure must preserve the warning verdict in the summary'
+Assert-Test ([string]$warnLogSummary.execution_status -eq 'failed') 'Scheduled log failure must report execution_status=failed'
+Assert-Test ([int]$warnLogSummary.program_exit_code -eq 3) 'Summary must preserve scheduled log failure exit code 3'
+Assert-Test ([int]$warnLogSummary.expected_program_exit_code -eq 1) 'Summary must expect exit code 1 for warning verdict'
+Assert-Test (@($warnLogSummary.anomalies) -contains 'HEALTH_PROGRAM_FAILED') 'Summary anomalies must carry HEALTH_PROGRAM_FAILED'
+$warnLogError = [IO.File]::ReadAllText((Join-Path (Join-Path $warnLog.data 'logs') 'health-execution-error.json'), $utf8Strict) | ConvertFrom-Json
+Assert-Test ([string]$warnLogError.code -eq 'HEALTH_PROGRAM_FAILED') 'Warning log failure error record must carry HEALTH_PROGRAM_FAILED'
+Assert-Test ([int]$warnLogError.program_exit_code -eq 3) 'Warning log failure error record must keep exit code 3'
+Assert-Test ([int]$warnLogError.expected_program_exit_code -eq 1) 'Warning log failure error record must keep expected exit code 1'
+
 # Phase A.6: native execution succeeds; missing scheduled tasks still warn.
 $healthy = New-IsolatedConfig (Join-Path $root 'logic-healthy-exit0') 'Reliability Closure Health Probe Healthy'
 $healthyStub = Join-Path $root 'stub-health-healthy-exit0.ps1'

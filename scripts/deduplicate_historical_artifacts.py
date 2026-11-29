@@ -13,7 +13,6 @@ import msvcrt
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import uuid
 
 
@@ -76,7 +75,7 @@ def replace(source, destination):
     class RenameInfo(ctypes.Structure):
         _fields_ = [
             ("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
-            ("length", wintypes.DWORD), ("name", ctypes.c_byte * len(name)),
+            ("length", wintypes.DWORD), ("name", ctypes.c_byte * (len(name) + 2)),
         ]
     info = RenameInfo(3, None, len(name))
     ctypes.memmove(ctypes.addressof(info) + RenameInfo.name.offset, name, len(name))
@@ -201,20 +200,18 @@ def event(directory, **value):
 
 
 def quiet_window():
-    command = (
-        "@(Get-ScheduledTask | Where-Object {$_.TaskName -like 'AI Daily Report*'} | "
-        "ForEach-Object {$i=$_ | Get-ScheduledTaskInfo; [pscustomobject]@{"
-        "name=$_.TaskName;state=[int]$_.State;seconds=($i.NextRunTime-(Get-Date)).TotalSeconds}})"
-        " | ConvertTo-Json -Compress"
-    )
-    result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", command],
-        capture_output=True, check=True, creationflags=0x08000000,
-    )
-    tasks = json.loads(result.stdout)
-    expected = {"AI Daily Report", "AI Daily Report Health"}
-    if {t["name"] for t in tasks} != expected or any(t["state"] != 3 or t["seconds"] < 300 for t in tasks):
-        raise RuntimeError("Formal task active, unavailable or due within five minutes")
+    try:
+        return files._check_task_window()
+    except files.ToolError as exc:
+        raise RuntimeError(f"{exc.code}: {exc}") from exc
+
+
+def check_cutoff(upcoming):
+    if isinstance(upcoming, datetime):
+        try:
+            files._check_cutoff(upcoming)
+        except files.ToolError as exc:
+            raise RuntimeError(f"{exc.code}: {exc}") from exc
 
 
 def plan(project_root, output):
@@ -496,7 +493,7 @@ def operate_locked(path, expected, operation):
         raise ValueError("Unknown operation")
     manifest, root = load(path, expected)
     directory = Path(path).parent
-    quiet_window()
+    upcoming = quiet_window()
     if operation == "rollback" and shutil.disk_usage(root).free < manifest["rollback_growth_bytes"] + (1 << 30):
         raise RuntimeError("Rollback requires estimated growth plus 1 GiB")
     restored_ids = restored_identities(directory)
@@ -517,16 +514,18 @@ def operate_locked(path, expected, operation):
     changed = 0
     for number, group in enumerate(manifest["groups"]):
         if number % 25 == 0:
-            quiet_window()
+            upcoming = quiet_window()
         source = source_path(root, group[0]["path"])
         if operation == "apply":
             for entry in group[1:]:
+                check_cutoff(upcoming)
                 target = source_path(root, entry["path"])
                 changed += apply_one(source, target, entry, group[0], manifest, directory, restored_ids)
             restore_creation(source, group[0]["creation_ticks"])
             attrs(source, group[0]["attributes"] | READONLY)
         elif operation == "rollback":
             for entry in group[1:]:
+                check_cutoff(upcoming)
                 target = source_path(root, entry["path"])
                 changed += rollback_one(source, target, entry, group[0], manifest, directory)
             restore_creation(source, group[0]["creation_ticks"])

@@ -277,7 +277,9 @@ pub(crate) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
                 && prev.unit == group.unit
                 && prev.cols == group.cols
                 && group.start <= prev.end
+                && prev.start <= group.end
         }) {
+            prev.start = prev.start.min(group.start);
             prev.end = prev.end.max(group.end);
         } else {
             merged.push(group);

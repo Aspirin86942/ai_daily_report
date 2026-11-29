@@ -462,7 +462,7 @@ mod tests {
         time::UNIX_EPOCH,
     };
     use windows_sys::Win32::{
-        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        Foundation::{SetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
         System::{
             JobObjects::IsProcessInJob,
             Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE},
@@ -695,10 +695,13 @@ mod tests {
             1
         }
         let mut windows = BTreeSet::new();
-        assert_ne!(
-            unsafe { EnumWindows(visit, (&raw mut windows) as isize) },
-            0
-        );
+        // On an empty Win32 desktop (zero top-level windows), EnumWindows returns 0
+        // without setting a Win32 error.
+        unsafe { SetLastError(0) };
+        if unsafe { EnumWindows(visit, (&raw mut windows) as isize) } == 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(0), "EnumWindows failed: {error}");
+        }
         windows
     }
 }

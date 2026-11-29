@@ -8,6 +8,20 @@ use ai_daily_report::{
 };
 use clap::{CommandFactory, Parser};
 
+const SCHEDULED_LOG_FAILURE_EXIT_CODE: i32 = 3;
+
+fn emit_error_json(error: &ReportError, phase: Option<&str>) {
+    let mut body = serde_json::json!({
+        "error_code": error.code,
+        "message": error.message,
+        "retryable": error.retryable(),
+    });
+    if let Some(phase) = phase {
+        body["phase"] = serde_json::Value::String(phase.to_owned());
+    }
+    eprintln!("{body}");
+}
+
 fn main() {
     #[cfg(delay_network_imports)]
     {
@@ -46,10 +60,7 @@ fn main() {
         return;
     };
     if let Err(error) = execute(command, args.config_dir.as_deref(), started) {
-        eprintln!(
-            "{}",
-            serde_json::json!({"error_code":error.code,"message":error.message,"retryable":error.retryable()})
-        );
+        emit_error_json(&error, None);
         std::process::exit(1);
     }
 }
@@ -94,7 +105,7 @@ fn execute(
     let now = chrono::Utc::now();
     match command {
         command @ Command::Daily(_) => {
-            let scheduled = matches!(&command,Command::Daily(args)if args.scheduled);
+            let scheduled = matches!(&command, Command::Daily(args) if args.scheduled);
             let run_id = new_run_id();
             let mut target_date: Option<String> = None;
             let result = (|| {
@@ -105,7 +116,7 @@ fn execute(
                 let value = serde_json::to_value(run_report(request, &app)?)?;
                 Ok(value)
             })();
-            if scheduled {
+            let log_result = if scheduled {
                 ai_daily_report::operations::append_scheduled_log(
                     &config,
                     "daily",
@@ -113,9 +124,33 @@ fn execute(
                     Some(&run_id),
                     target_date.as_deref(),
                     &result,
-                )?;
+                )
+            } else {
+                Ok(())
+            };
+            match (result, log_result) {
+                (Ok(value), Ok(())) => print_json(&value),
+                (Ok(mut value), Err(log_err)) => {
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert(
+                            "scheduled_log_error".into(),
+                            serde_json::json!({
+                                "error_code": log_err.code,
+                                "message": log_err.message,
+                                "retryable": log_err.retryable(),
+                            }),
+                        );
+                    }
+                    print_json(&value)?;
+                    emit_error_json(&log_err, Some("scheduled_log"));
+                    std::process::exit(SCHEDULED_LOG_FAILURE_EXIT_CODE);
+                }
+                (Err(report_err), Ok(())) => Err(report_err),
+                (Err(report_err), Err(log_err)) => {
+                    emit_error_json(&log_err, Some("scheduled_log"));
+                    Err(report_err)
+                }
             }
-            print_json(&result?)
         }
         Command::Search(args) => {
             let value = ai_daily_report::search::execute(&config, &args)?;
@@ -192,7 +227,7 @@ fn execute(
             if let Some(path) = &args.output {
                 ai_daily_report::health::write_report(&report, path)?;
             }
-            if args.scheduled {
+            let log_err = if args.scheduled {
                 let value = serde_json::to_value(&report)?;
                 ai_daily_report::operations::append_scheduled_log(
                     &config,
@@ -201,9 +236,16 @@ fn execute(
                     None,
                     Some(&target.to_string()),
                     &Ok(value),
-                )?;
-            }
+                )
+                .err()
+            } else {
+                None
+            };
             println!("{}", ai_daily_report::health::render(&report, args.format));
+            if let Some(err) = log_err {
+                emit_error_json(&err, Some("scheduled_log"));
+                std::process::exit(SCHEDULED_LOG_FAILURE_EXIT_CODE);
+            }
             let code = ai_daily_report::health::exit_code(&report);
             if code != 0 {
                 std::process::exit(code);

@@ -44,6 +44,12 @@ fn html_text(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+fn verbatim_html_text(text: &str) -> String {
+    // source_verbatim escapes `&` -> `&amp;` before turning real `\r` into `&#13;`.
+    // Decode real CR entities first so literal `&#13;` (`&amp;#13;`) stays verbatim.
+    html_text(&text.replace("&#13;\n", "\n").replace("&#13;", "\n"))
+}
+
 fn markdown_text(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -251,7 +257,7 @@ impl Section<'_> {
         let mut original = None;
         let mut literals = String::new();
         let body = if let Some((before, literal, after)) = literal_block {
-            let literal = html_text(literal);
+            let literal = verbatim_html_text(literal);
             if let Some(r) =
                 reference.filter(|r| r.quote.replace("\r\n", "\n").replace('\r', "\n") == literal)
             {

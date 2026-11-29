@@ -284,7 +284,7 @@ def _utc_time(value):
 
 
 def read_task_window(now_utc: datetime) -> tuple[bool, datetime]:
-    """Read exactly the three existing tasks; never start, register or edit a task."""
+    """Read exactly the two existing tasks; never start, register or edit a task."""
     try:
         if now_utc.tzinfo is None or now_utc.utcoffset() != timedelta(0):
             raise ValueError("now_utc must be aware UTC")

@@ -454,11 +454,20 @@ fn reindex_updates_metadata_and_deleted_index_is_recoverable() {
     assert!(result.get("results").is_none());
     assert!(search::render(&result, Format::Text).contains("建立 9 个片段"));
     let meta = fixture.meta();
-    assert_eq!(meta["schema_version"], "6");
+    assert_eq!(meta["schema_version"], "7");
     assert_eq!(meta["source_count"], "5");
     assert_eq!(meta["source_max_updated_at"], "2026-10-17T10:00:00Z");
     assert_eq!(meta["indexed_fragments"], "9");
     assert_eq!(meta["skipped_reports"], "0");
+    fixture
+        .index()
+        .execute(
+            "UPDATE index_meta SET value='6' WHERE key='schema_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(fixture.execute(&arguments("审批"))["index_rebuilt"], true);
+    assert_eq!(fixture.meta()["schema_version"], "7");
     fixture
         .index()
         .execute(
@@ -467,7 +476,7 @@ fn reindex_updates_metadata_and_deleted_index_is_recoverable() {
         )
         .unwrap();
     assert_eq!(fixture.execute(&arguments("审批"))["index_rebuilt"], true);
-    assert_eq!(fixture.meta()["schema_version"], "6");
+    assert_eq!(fixture.meta()["schema_version"], "7");
     assert_eq!(fixture.execute(&reindex())["index_rebuilt"], true);
     assert_eq!(fixture.execute(&arguments("审批"))["index_rebuilt"], false);
     let index = fixture.config.paths.db_dir.join("report_search.sqlite3");
@@ -870,7 +879,7 @@ fn cli_phrase_requires_original_whitespace_and_one_contiguous_source_string() {
             .contains(&format!("[{literal}]")));
         if day == 1 {
             assert_eq!(hits["index_rebuilt"], true);
-            assert_eq!(fixture.meta()["schema_version"], "6");
+            assert_eq!(fixture.meta()["schema_version"], "7");
         }
     }
     assert_eq!(phrase("预算\n\n审批")["total"], 0);
@@ -1395,7 +1404,7 @@ fn failed_v3_index_upgrade_preserves_the_old_schema_and_all_data() {
     assert_eq!(fixture.meta()["schema_version"], "3");
     index.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
     assert_eq!(fixture.execute(&arguments("采购审批"))["total"], 1);
-    assert_eq!(fixture.meta()["schema_version"], "6");
+    assert_eq!(fixture.meta()["schema_version"], "7");
 }
 
 #[test]
@@ -1477,7 +1486,7 @@ fn check_phrase_index_encoding(encoding: &str) {
             .as_str()
             .unwrap()
             .contains("[甲 乙]"));
-        assert_eq!(fixture.meta()["schema_version"], "6");
+        assert_eq!(fixture.meta()["schema_version"], "7");
         let index = fixture.index();
         assert_eq!(
             index
@@ -1884,4 +1893,89 @@ fn bounded_v7_attachment_with_dedup_and_compact_ranges_is_searchable() {
     assert_eq!(loc["anchor"], "s002");
     assert_eq!(loc["source_ranges"], json!([second_range, second_col2]));
     assert!(loc["original_link"].as_str().unwrap().ends_with("#s001-p1"));
+}
+
+#[test]
+fn attachment_search_decodes_cr_entities_and_preserves_literal_entity_text() {
+    use ai_daily_report::{reports::personal::EvidenceAttachment, snapshots::digest};
+    let fixture = Fixture::new();
+
+    // 1) Real \r\n and lone \r in repeated quotes (rendered with `&#13;` by source_verbatim)
+    let cr_quote = "回车首行\r\n回车中行\r回车末行";
+    let (mut report, _) = attachment_report(cr_quote);
+    report.schema_version = 6;
+    let mut second = report.sources[0].clone();
+    let mut second_refs = report.evidence[&second.source_id].clone();
+    second.source_id = format!("src_{}", digest(b"second-cr-quote"));
+    second_refs[0].source_id.clone_from(&second.source_id);
+    second_refs[0].ranges[0].start = 30;
+    second_refs[0].ranges[0].end = 33;
+    let second_ranges = second_refs[0].ranges.clone();
+    report
+        .evidence
+        .insert(second.source_id.clone(), second_refs);
+    report.sources.push(second);
+    let encoded_cr = "回车首行&#13;\n回车中行&#13;回车末行";
+    let md_cr = format!(
+        "<a id=\"personal-evidence\"></a>\n\
+         # {} 个人日报 · 完整依据\n\n\
+         <a id=\"s001\"></a>\n\
+         ### S001 · 样本/文本.txt\n\n\
+         观察时间 2026-10-10 09:00。\n\n\
+         本次读取 · 文本 · 第 1–3 行\n\n\
+         <a id=\"s001-p1\"></a>\n\
+         <pre><code>{encoded_cr}</code></pre>\n\n\
+         <a id=\"s002\"></a>\n\
+         ### S002 · 样本/文本.txt\n\n\
+         观察时间 2026-10-10 09:00。\n\n\
+         本次读取 · 文本 · 第 30–32 行\n\n\
+         [查看相同原文](#s001-p1)\n",
+        report.date
+    );
+    report.evidence_attachment = Some(EvidenceAttachment {
+        sha256: digest(md_cr.as_bytes()),
+        markdown: md_cr,
+    });
+    fixture.put("daily", &report.date, json!(report));
+
+    let hits = fixture.execute(&SearchArgs {
+        phrase: true,
+        source: Some("S002".into()),
+        ..arguments("回车首行\n回车中行\n回车末行")
+    });
+    assert_eq!(hits["total"], 1);
+    let loc = &hits["results"][0]["location"];
+    assert_eq!(loc["source_ranges"], json!(second_ranges));
+    assert!(loc["original_link"].as_str().unwrap().ends_with("#s001-p1"));
+    assert_eq!(fixture.execute(&arguments("&#13;"))["total"], 0);
+
+    // 2) Literal `&#13;` in source text (rendered as `&amp;#13;` by source_verbatim)
+    let literal_fixture = Fixture::new();
+    let (mut literal_report, literal_range) = attachment_report("字面符号 &#13; 保留原文");
+    literal_report.schema_version = 6;
+    let md_literal = format!(
+        "<a id=\"personal-evidence\"></a>\n\
+         # {} 个人日报 · 完整依据\n\n\
+         <a id=\"s001\"></a>\n\
+         ### S001 · 样本/转义.txt\n\n\
+         观察时间 2026-10-10 09:00。\n\n\
+         本次读取 · 转义 · 第 1 行\n\n\
+         <a id=\"s001-p1\"></a>\n\
+         <pre><code>字面符号 &amp;#13; 保留原文</code></pre>\n",
+        literal_report.date
+    );
+    literal_report.evidence_attachment = Some(EvidenceAttachment {
+        sha256: digest(md_literal.as_bytes()),
+        markdown: md_literal,
+    });
+    literal_fixture.put("daily", &literal_report.date, json!(literal_report));
+    let lit_hits = literal_fixture.execute(&SearchArgs {
+        phrase: true,
+        ..arguments("字面符号 &#13; 保留原文")
+    });
+    assert_eq!(lit_hits["total"], 1);
+    assert_eq!(
+        lit_hits["results"][0]["location"]["source_ranges"],
+        json!([literal_range])
+    );
 }

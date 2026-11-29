@@ -23,7 +23,7 @@ use std::{
 };
 
 const MAX_FRAGMENT_CHARS: usize = 4000;
-const INDEX_VERSION: &str = "6";
+const INDEX_VERSION: &str = "7";
 const WEEK_FIELDS: &[(&str, &str)] = &[
     ("completed_work", "完成工作"),
     ("self_growth", "自我成长"),

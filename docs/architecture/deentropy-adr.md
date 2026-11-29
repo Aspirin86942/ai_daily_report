@@ -40,14 +40,30 @@
 
 用新检查回看 `b6317659`，可见旧检查漏掉的 PDF 四模块环、`health → cli`、`search → cli` 和 `maintenance → run`。这些依赖均通过迁移调用方解除。旧算法在 `scan/scheduler.rs` 遇到中间的测试属性即停止，基线只计 25 行。新算法在同一提交计为 1,002 行。全库基线因此从 30,073 行校正为 30,979 行，其中也包括其他文件的增减。新上限 31,906 行沿用原定的 927 行余量。度量同时计入注释与空行。
 
-### 本轮待确认
+### ADR-015　附件来源压缩仅在区间真正重叠或相邻时合并
 
-| 事项 | 需要确定的兼容边界 |
+`reports::personal::material::compact_ranges_label` 原先只按 `group.start <= prev.end` 合并相邻区间，遇到同一标签和列范围下的部分倒序、不相交来源行（例如先 `[16, 17)`、后 `[4, 5)`）时会吞掉较早行并错误扩展结束边界。现改为双向重叠/相邻条件 `group.start <= prev.end && prev.start <= group.end`，并用 `min(start)` 与 `max(end)` 更新合集。所有单调递增顺序及已发布历史附件保持逐字节不变，同时保留不相交倒序来源行号并正确合并倒序重叠区间。
+
+### ADR-016　搜索解码原文 `&#13;` 实体并触发派生索引 v6→v7 升级
+
+`reports::source_verbatim` 在生成 `<pre><code>...</code></pre>` 时先做 `&` 转义再把 `\r` 编码为 `&#13;`；[`search::attachment`](../../rust/daily_report/src/search/attachment.rs) 此前只解码 `&amp;/&lt;/&gt;`，导致含回车（`\r\n` / `\r`）或字面文字 `&#13;`（编码为 `&amp;#13;`）的引用块无法与原文精确匹配。现先将真实回车实体 `&#13;` 解码为 `\n`，再执行 HTML 转义解码（保留字面 `&amp;#13;` -> `&#13;`），并将 [`search::INDEX_VERSION`](../../rust/daily_report/src/search.rs) 升至 `"7"`，使现有 `report_search.sqlite3` 在下次检索时自动无损重建。
+
+### ADR-017　计划日志写入失败采用独立退出码 `3`
+
+当 `daily --scheduled` 或 `health --scheduled` 已产出业务结果（或报告已写出）但 `append_scheduled_log` 写入失败时，`main.rs` 使用独立退出码 `3` 并向 `stderr` 输出带 `"phase":"scheduled_log"` 的结构化错误；若 `daily --scheduled` 本身失败且日志写入也失败，仍保留原业务错误与退出码 `1`，仅向 `stderr` 额外记录日志错误。`3` 避开 `health` 的业务状态码集合 `{0, 1, 2}`，使 [`scripts/health_notify.ps1`](../../scripts/health_notify.ps1) 在 `warning`（期望退出码 `1`）场景下仍能准确识别 `HEALTH_PROGRAM_FAILED`（`execution_status=failed`，脚本退出码 `4`）并保留原始健康报告。
+
+### ADR-018　统一历史存储维护的计划任务窗口守卫
+
+[`scripts/deduplicate_historical_artifacts.py`](../../scripts/deduplicate_historical_artifacts.py) 移除独立的 PowerShell 模糊匹配查询，直接复用 [`scripts/compress_historical_artifacts.py`](../../scripts/compress_historical_artifacts.py) 的 `_check_task_window` 与 `_check_cutoff`（精确核对 `AI Daily Report` 与 `AI Daily Report Health` 两项任务、固定 `powershell.exe` 路径、空 `stderr`、`state == 3` 及扣除查询耗时的 300 秒 UTC 截止窗口），并在每次 `apply_one` / `rollback_one` 替换文件前复检截止窗口。
+
+### 本轮待确认（已全部确认解决）
+
+| 事项 | 确认结果与架构决策 |
 | --- | --- |
-| 附件中的倒序来源范围 | 当前压缩规则遇到部分倒序、不相交的行号会漏标较早行。修正会改变对应附件字节和哈希，需要确定新格式的启用条件以及旧冻结输入的回放规则。 |
-| 搜索具有回车的重复原文 | 已发布原文的回车编码可能导致搜索漏掉引用位置。修复需同时区分真实回车与字面文字 `&#13;`，并确定已有派生索引的重建时机。 |
-| 计划日志写入失败 | 日报可能已经发布，此时日志失败仍可成为 CLI 的最终错误。健康警告与部分日志失败都可能返回 1。变更需要确定任务退出码和通知脚本如何分别呈现业务结果与日志结果。 |
-| 历史维护的调度窗口 | 压缩和去重对任务名称、目录、超时和截止窗口的检查不同。统一前需要确定允许的任务集合，以及进入临界窗口时每次替换和回退的执行边界。 |
+| 附件中的倒序来源范围 | [done] 见 ADR-015；仅在区间双向重叠/相邻时合并，兼容既有递增区间字节。 |
+| 搜索具有回车的重复原文 | [done] 见 ADR-016；解码真实 `&#13;` 并保持字面 `&#13;`，`INDEX_VERSION` 升至 `"7"` 自动重建派生索引。 |
+| 计划日志写入失败 | [done] 见 ADR-017；业务成功后日志写失败退出 `3`，不掩盖日报失败（`1`）或健康 `warning`（`1`）。 |
+| 历史维护的调度窗口 | [done] 见 ADR-018；压缩与去重共用 `_check_task_window` / `_check_cutoff` 单一实现并逐文件复检。 |
 
 ### 上一轮决策
 

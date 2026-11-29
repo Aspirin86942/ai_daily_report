@@ -1,6 +1,7 @@
 """Isolated NTFS tests; production tasks and historical inputs are never used."""
 
 import ctypes
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
@@ -212,21 +213,98 @@ class DeduplicationTests(unittest.TestCase):
         self.run_action("apply", plan)
         self.run_action("verify", plan)
 
+    def test_replace_succeeds_for_every_path_length_alignment(self):
+        for pad in range(8):
+            folder = self.root / ("align-" + "a" * pad)
+            folder.mkdir()
+            src = folder / "src.tmp"
+            dst = folder / "dst.txt"
+            src.write_bytes(b"replacement")
+            dst.write_bytes(b"original")
+            tool.replace(src, dst)
+            self.assertEqual(dst.read_bytes(), b"replacement")
+            self.assertFalse(src.exists())
 
 
 class TaskWindowTests(unittest.TestCase):
     def test_current_tasks_are_required_and_busy_or_imminent_tasks_block_writes(self):
-        rows = [
-            {"name": "AI Daily Report", "state": 3, "seconds": 3600},
-            {"name": "AI Daily Report Health", "state": 3, "seconds": 3600},
-        ]
-        with mock.patch.object(tool.subprocess, "run") as run:
-            run.return_value.stdout = json.dumps(rows).encode()
-            tool.quiet_window()
-            for invalid in [rows[:1], [dict(rows[0], state=4), rows[1]], [rows[0], dict(rows[1], seconds=299)]]:
-                run.return_value.stdout = json.dumps(invalid).encode()
+        with mock.patch.object(
+            tool.files,
+            "read_task_window",
+            return_value=(False, datetime.now(timezone.utc) + timedelta(hours=1)),
+        ):
+            upcoming = tool.quiet_window()
+            self.assertIsInstance(upcoming, datetime)
+        for bad in [
+            (True, datetime.now(timezone.utc) + timedelta(hours=1)),
+            (False, datetime.now(timezone.utc) + timedelta(seconds=299)),
+        ]:
+            with mock.patch.object(tool.files, "read_task_window", return_value=bad):
                 with self.assertRaises(RuntimeError):
                     tool.quiet_window()
+        with mock.patch.object(
+            tool.files,
+            "read_task_window",
+            side_effect=tool.files.ToolError("TASK_QUERY_FAILED", "query failed", status="paused"),
+        ):
+            with self.assertRaises(RuntimeError):
+                tool.quiet_window()
+
+    def test_apply_and_rollback_recheck_cutoff_before_each_file(self):
+        with tempfile.TemporaryDirectory(prefix="dedup-window-") as tmp:
+            root = Path(tmp)
+            paths = []
+            for relative in tool.ALLOWED_ROOTS:
+                directory = root / relative
+                directory.mkdir(parents=True)
+                path = directory / "same.txt"
+                path.write_bytes(b"immutable window check\n" * 200)
+                os.utime(path, ns=(1_700_000_000_000_000_000,) * 2)
+                paths.append(path)
+            paths.sort(key=lambda p: p.relative_to(root).as_posix())
+            output = root / tool.EVIDENCE_ROOT / "window"
+            with mock.patch.object(
+                tool.files,
+                "read_task_window",
+                return_value=(False, datetime.now(timezone.utc) + timedelta(hours=1)),
+            ):
+                planned = tool.plan(root, output)
+                manifest = Path(planned["manifest"])
+                sha = planned["sha256"]
+                calls = {"n": 0}
+
+                def pause_on_second_target(_upcoming):
+                    calls["n"] += 1
+                    # Call 1: initial quiet_window(), Call 2: pre-write quiet_window() at number == 0,
+                    # Call 3: check_cutoff before group[1], Call 4: check_cutoff before group[2].
+                    if calls["n"] >= 4:
+                        raise tool.files.ToolError("TASK_IMMINENT", "within 300s", status="paused")
+
+                try:
+                    with mock.patch.object(tool.files, "_check_cutoff", side_effect=pause_on_second_target):
+                        with self.assertRaises(RuntimeError):
+                            tool.operate(manifest, sha, "apply")
+                    self.assertEqual(paths[1].stat().st_ino, paths[0].stat().st_ino)
+                    self.assertNotEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
+
+                    with mock.patch.object(tool.files, "_check_cutoff"):
+                        tool.operate(manifest, sha, "apply")
+                    self.assertEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
+
+                    calls["n"] = 0
+                    with mock.patch.object(tool.files, "_check_cutoff", side_effect=pause_on_second_target):
+                        with self.assertRaises(RuntimeError):
+                            tool.operate(manifest, sha, "rollback")
+                    self.assertNotEqual(paths[1].stat().st_ino, paths[0].stat().st_ino)
+                    self.assertEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
+
+                    with mock.patch.object(tool.files, "_check_cutoff"):
+                        tool.operate(manifest, sha, "rollback")
+                    self.assertNotEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
+                    self.assertNotEqual(paths[3].stat().st_ino, paths[0].stat().st_ino)
+                finally:
+                    for p in paths:
+                        tool.attrs(p, p.stat().st_file_attributes & ~tool.READONLY)
 
 
 if __name__ == "__main__":

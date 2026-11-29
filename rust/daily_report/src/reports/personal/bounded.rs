@@ -311,4 +311,28 @@ mod tests {
         assert_eq!(legacy.markdown.matches(&full_header).count(), 2);
         assert!(!legacy.markdown.contains("[查看相同原文]"));
     }
+
+    #[test]
+    fn compact_ranges_preserves_reverse_disjoint_and_merges_reverse_overlapping() {
+        let range = |start, end| SourceRange {
+            unit: SourceRangeUnit::SheetRow,
+            label: Some("汇总".into()),
+            start,
+            end,
+            column_start: Some(1),
+            column_end: Some(4),
+        };
+        assert_eq!(
+            super::material::compact_ranges_label(&[range(16, 17), range(4, 5)]),
+            "汇总 · 第 16 行，第 1–3 列、汇总 · 第 4 行，第 1–3 列"
+        );
+        assert_eq!(
+            super::material::compact_ranges_label(&[range(10, 15), range(8, 12)]),
+            "汇总 · 第 8–14 行，第 1–3 列"
+        );
+        assert_eq!(
+            super::material::compact_ranges_label(&[range(1, 3), range(3, 5)]),
+            "汇总 · 第 1–4 行，第 1–3 列"
+        );
+    }
 }
