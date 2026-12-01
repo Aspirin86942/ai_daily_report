@@ -448,6 +448,10 @@ fn kill_on_close_job() -> io::Result<std::os::windows::io::OwnedHandle> {
 }
 
 #[cfg(all(test, windows))]
+#[path = "../../tests/support/worker_path.rs"]
+mod worker_path;
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use daily_parsers::{
@@ -469,14 +473,15 @@ mod tests {
         },
     };
 
-    fn test_worker_path() -> PathBuf {
-        let executable = std::env::current_exe().unwrap();
-        executable
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ai-daily-pdf-worker.exe")
+    #[test]
+    fn locates_pdf_worker_profile_in_both_cargo_test_layouts() {
+        let profile = Path::new("target/x86_64-pc-windows-msvc/release");
+        for relative in ["deps/test.exe", "build/ai-daily-report/abc/out/test.exe"] {
+            assert_eq!(
+                worker_path::cargo_profile_dir(&profile.join(relative)),
+                profile
+            );
+        }
     }
 
     fn test_client(path: PathBuf) -> PdfClient {
@@ -496,7 +501,7 @@ mod tests {
     #[test]
     fn worker_reuses_one_process_and_background_startup_adds_no_console_windows() {
         let baseline = visible_console_windows();
-        let worker_path = test_worker_path();
+        let worker_path = worker_path::pdf_worker();
         let identity =
             pdf_worker_identity(&worker_path).expect("build the PDF worker and stage the DLL");
         assert_eq!(identity.pdfium_sha256, pinned_pdfium_sha256());
@@ -615,7 +620,7 @@ mod tests {
     fn operating_system_reaps_worker_when_parent_exits_without_dropping_client() {
         const PID_FILE: &str = "AIDR_PDF_TEST_PARENT_PID_FILE";
         if let Some(pid_file) = std::env::var_os(PID_FILE) {
-            let mut client = test_client(test_worker_path());
+            let mut client = test_client(worker_path::pdf_worker());
             let hello = client.check(deadline()).unwrap();
             std::fs::write(pid_file, hello.pid.to_string()).unwrap();
             std::process::exit(0);

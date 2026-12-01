@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
-assert_cmd = "2"
 chrono = { version = "=0.4.44", features = ["serde"] }
 glob = "=0.3.3"
 office_oxide = "=0.1.2"

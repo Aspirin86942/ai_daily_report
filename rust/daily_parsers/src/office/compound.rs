@@ -42,8 +42,9 @@ pub(super) fn pack(mut streams: Vec<(&str, Vec<u8>)>) -> Result<Vec<u8>, String>
         mini_start,
         mini_stream.len(),
     )?;
-    let entry_count = entries
-        .chunks_exact(128)
+    let (directory_entries, _) = entries.as_chunks::<128>();
+    let entry_count = directory_entries
+        .iter()
         .skip(1)
         .take_while(|entry| entry[66] != 0)
         .count();

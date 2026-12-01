@@ -153,7 +153,8 @@ fn validate_doc(word: &[u8], deadline: Instant, table: Option<&[u8]>) -> Result<
         .filter(|v| v.len() >= 4)
         .ok_or("invalid DOC piece table size")?;
     let pieces = (clx.len() - 4) / 12;
-    let offsets = clx[..4 * (pieces + 1)].chunks_exact(4).map(|b| dword(b, 0));
+    let (offset_bytes, _) = clx[..4 * (pieces + 1)].as_chunks::<4>();
+    let offsets = offset_bytes.iter().copied().map(u32::from_le_bytes);
     if pieces > 65_536 || !offsets.is_sorted() {
         return Err("invalid DOC piece table positions".into());
     }
