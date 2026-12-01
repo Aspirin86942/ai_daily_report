@@ -21,7 +21,7 @@ spec.loader.exec_module(tool)
 class DeduplicationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="dedup-isolated-")
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve(strict=True)
         self.window = mock.patch.object(tool, "quiet_window")
         self.window.start()
         self.paths = []
@@ -252,7 +252,7 @@ class TaskWindowTests(unittest.TestCase):
 
     def test_apply_and_rollback_recheck_cutoff_before_each_file(self):
         with tempfile.TemporaryDirectory(prefix="dedup-window-") as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve(strict=True)
             paths = []
             for relative in tool.ALLOWED_ROOTS:
                 directory = root / relative

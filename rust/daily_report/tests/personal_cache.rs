@@ -122,6 +122,38 @@ fn snapshots_reserve_both_paths_and_release_temporary_space() {
     assert_eq!(open(dir.path()).quota.used_bytes().unwrap(), 18_192);
 }
 
+#[cfg(windows)]
+#[test]
+fn snapshots_round_trip_from_an_alternate_windows_processing_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Processing Cache");
+    fs::create_dir(&root).unwrap();
+    let canonical = root.canonicalize().unwrap();
+    let short = dir.path().join("PROCES~1");
+    let alias = if short.is_dir() {
+        short
+    } else {
+        // The Win32 device path also names this directory on volumes without 8.3 aliases.
+        let path = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        std::path::PathBuf::from(format!(r"\\.\{path}"))
+    };
+    assert_eq!(alias.canonicalize().unwrap(), canonical);
+
+    let session = open(&alias);
+    let store = SnapshotStore::with_quota(
+        session.quota.root.join("snapshots"),
+        24_576,
+        Arc::clone(&session.quota),
+    )
+    .unwrap();
+    let bytes = br#"{"status":"ready"}"#;
+    let snapshot = store.put_bytes(&"a".repeat(32), "request", bytes).unwrap();
+    assert_eq!(store.read_bytes(&snapshot).unwrap(), bytes);
+    let configured_path = alias.join("snapshots").join(&snapshot.path);
+    session.quota.remove(&configured_path).unwrap();
+    assert!(!configured_path.exists());
+}
+
 #[test]
 fn abandoned_writer_is_counted_and_over_limit_commit_cleans_only_its_paths() {
     let dir = tempfile::tempdir().unwrap();

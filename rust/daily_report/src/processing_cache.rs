@@ -38,6 +38,7 @@ struct State {
 
 pub struct CacheQuota {
     pub root: PathBuf,
+    canonical_root: PathBuf,
     max_bytes: u64,
     control_bytes: u64,
     now: DateTime<Utc>,
@@ -122,6 +123,7 @@ impl CacheQuota {
         control_bytes: u64,
     ) -> Result<Self, ReportError> {
         let root = normalized_path(&std::path::absolute(root)?);
+        let canonical_root = normalized_path(&fs::canonicalize(&root)?);
         let ledger = root.join(".cache-ledger.json");
         let mut entries: BTreeMap<String, Entry> = if ledger.exists() {
             if fs::metadata(&ledger)?.len() > (control_bytes / 4).min(2 * 1024 * 1024) {
@@ -137,6 +139,7 @@ impl CacheQuota {
         }
         let quota = Self {
             root,
+            canonical_root,
             now,
             deadline,
             max_bytes,
@@ -174,12 +177,15 @@ impl CacheQuota {
 
     fn relative(&self, path: &Path) -> Result<String, ReportError> {
         let path = normalized_path(&std::path::absolute(path)?);
-        // canonicalize only the existing root; destinations need not exist yet.
+        // Snapshots use the canonical root even when the configured root is a Windows short path.
         let relative = path
             .strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(&self.canonical_root))
             .map_err(|_| ReportError::new("PROCESSING_PATH_INVALID", "写入超出处理区"))?;
         let relative = relative.to_string_lossy().replace('\\', "/");
-        self.path(&relative)?;
+        if self.path(&relative)? != path {
+            reject_redirects(&path, "PROCESSING_PATH_REDIRECTED")?;
+        }
         if control(&relative) {
             return Err(ReportError::new(
                 "PROCESSING_PATH_INVALID",

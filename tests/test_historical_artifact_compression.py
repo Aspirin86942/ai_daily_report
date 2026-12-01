@@ -49,7 +49,11 @@ tool = load_tool()
 
 class Fixture:
     def __init__(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="historical-compression-task1-")
+        # Windows file handles report the long path even when TEMP uses an 8.3 name.
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="historical-compression-task1-",
+            dir=Path(tempfile.gettempdir()).resolve(strict=True),
+        )
         self.root = Path(self.temp.name) / "source"
         self.root.mkdir()
         self.expected_paths = set()
