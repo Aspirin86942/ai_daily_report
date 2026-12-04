@@ -93,5 +93,6 @@ scripts/corpus/
 .artifacts/pdf-benchmark-retirement-*/
 .artifacts/arch-deentropy-*/
 .artifacts/governance-v2-*/
+.artifacts/ops-hardening-*/
 .releases/
 config-rust/
