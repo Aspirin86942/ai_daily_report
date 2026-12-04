@@ -159,16 +159,17 @@ pub(crate) fn run_attention_counts(
         .filter(|id| !active.iter().any(|(active_id, _)| active_id == id))
         .count();
     let cutoff = now - Duration::hours(24);
+    let sql_cutoff = (cutoff - Duration::days(2)).format("%Y-%m-%d").to_string();
     let failures_sql = format!(
         "SELECT r.created_at, (
              SELECT MAX(COALESCE(p.finished_at,p.created_at)) FROM report_runs p
              WHERE p.scope_id=r.scope_id AND p.target_date=r.target_date
                AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
                AND {VALID_PUBLISHED_SUMMARY_PREDICATE}
-         ) FROM report_runs r WHERE r.status='failed'"
+         ) FROM report_runs r WHERE r.status='failed' AND r.created_at>=?1"
     );
     let mut statement = conn.prepare(&failures_sql)?;
-    let rows = statement.query_map([], |row| row.try_into())?;
+    let rows = statement.query_map([&sql_cutoff], |row| row.try_into())?;
     let mut recent_failures = 0usize;
     let mut resolved_failures = 0usize;
     let mut failures = Vec::new();

@@ -1353,3 +1353,86 @@ fn personal_operation_logs_have_separate_retention_and_preserve_legacy_logs() {
     assert_eq!(event["retryable"], false);
     assert_eq!(event["termination"], "application_exit");
 }
+
+#[test]
+fn diagnostic_compaction_protects_unpublished_failed_run_within_snapshot_window() {
+    let (_dir, config) = setup();
+    let now = Utc::now();
+    let mut app = App::open(config, now).unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    app.transport = Box::new(Model {
+        sent: sent.clone(),
+        invalid: false,
+    });
+
+    let day1 = (now - chrono::Duration::days(3))
+        .with_timezone(&ai_daily_report::types::shanghai())
+        .date_naive();
+    let mut pub_req = request(day1, true);
+    pub_req.context.started_at = now - chrono::Duration::days(3);
+    let published = run_daily(pub_req, &app).unwrap();
+    assert_eq!(published.action, "published");
+
+    let day2 = day1.succ_opt().unwrap();
+    let mut failed_req = request(day2, true);
+    let failed_id = failed_req.context.run_id.clone();
+    failed_req.context.started_at = now - chrono::Duration::days(1);
+    app.transport = Box::new(Model {
+        sent: sent.clone(),
+        invalid: true,
+    });
+    assert_eq!(
+        run_daily(failed_req, &app).unwrap_err().code,
+        "MODEL_RESPONSE_INVALID"
+    );
+
+    // Push personal detail_bytes over the 8 MiB threshold via the published run's sources.
+    let db = app.store.connection().unwrap();
+    let large_meta = json!({"note": "x".repeat(1_100_000)}).to_string();
+    for index in 0..8 {
+        db.execute(
+            "INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES (?1,?2,?3)",
+            rusqlite::params![published.run_id, format!("pad_{index}"), large_meta],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE report_runs SET created_at=?1 WHERE run_id=?2",
+        rusqlite::params![(now - chrono::Duration::days(1)).to_rfc3339(), failed_id],
+    )
+    .unwrap();
+    drop(db);
+
+    let snapshots_root = app
+        .processing
+        .as_ref()
+        .unwrap()
+        .quota
+        .root
+        .join("snapshots");
+    app.store.compact_personal(now, &snapshots_root).unwrap();
+
+    let db = app.store.connection().unwrap();
+    let pub_sources: i64 = db
+        .query_row(
+            "SELECT count(*) FROM report_run_sources WHERE run_id=?",
+            [&published.run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pub_sources, 0);
+
+    let failed = app.store.get(&failed_id).unwrap();
+    assert!(failed
+        .snapshot_path
+        .as_deref()
+        .is_some_and(|p| snapshots_root.join(p).is_file()));
+    let failed_sources: i64 = db
+        .query_row(
+            "SELECT count(*) FROM report_run_sources WHERE run_id=?",
+            [&failed_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(failed_sources > 0);
+}

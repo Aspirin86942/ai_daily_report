@@ -1,13 +1,12 @@
 //! Outstanding personal reports stay visible until their current publication is usable.
 use crate::{
-    infra::json::read_frozen_report_json,
     processing_cache::RETENTION_DAYS,
     store::queries::{personal_failure_summaries, personal_recovery_candidates},
     types, ReportError,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -21,45 +20,115 @@ pub struct Issue {
     pub material_window_open: bool,
 }
 
-pub fn reasons(report: &Value) -> Vec<String> {
-    if !matches!(report["schema_version"].as_u64(), Some(5 | 6)) {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RecoveryOmissions {
+    read_failed: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RecoverySelection {
+    observed_files: Option<u64>,
+    omissions: Option<RecoveryOmissions>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RecoveryGap {
+    code: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RecoveryReport {
+    schema_version: Option<u64>,
+    quality: Option<String>,
+    items: Option<Vec<IgnoredAny>>,
+    gaps: Option<Vec<RecoveryGap>>,
+    selection: Option<RecoverySelection>,
+    user_notes: Option<String>,
+}
+
+impl RecoveryReport {
+    fn reasons(&self) -> Vec<String> {
+        let selection = self.selection.as_ref();
+        let read_failed = selection
+            .and_then(|s| s.omissions.as_ref())
+            .and_then(|o| o.read_failed)
+            .unwrap_or(0);
+        let observed_files = selection.and_then(|s| s.observed_files).unwrap_or(0);
+        collect_reasons(
+            self.schema_version,
+            self.gaps
+                .iter()
+                .flatten()
+                .filter_map(|gap| gap.code.as_deref()),
+            read_failed,
+            self.items.as_ref().is_some_and(Vec::is_empty),
+            observed_files,
+            self.user_notes.as_deref().unwrap_or(""),
+        )
+    }
+}
+
+fn is_attention_gap(code: &str) -> bool {
+    (code.starts_with("MODEL_") && code != "MODEL_COMPACTION_TOO_LONG")
+        || matches!(
+            code,
+            "PERSONAL_SUMMARY_UNAVAILABLE"
+                | "PERSONAL_CALL_LIMIT"
+                | "PARSE_UNAVAILABLE"
+                | "OFFICE_CONTENT_MISSING"
+                | "ARCHIVE_INPUT_PENDING"
+                | "MEMORY_RESERVE"
+                | "PROCESSING_CACHE_FULL"
+                | "PROCESSING_DEADLINE"
+                | "RUN_BUDGET_DEFERRED"
+        )
+}
+
+fn collect_reasons<'a>(
+    schema_version: Option<u64>,
+    gaps: impl Iterator<Item = &'a str>,
+    read_failed: u64,
+    items_empty: bool,
+    observed_files: u64,
+    user_notes: &str,
+) -> Vec<String> {
+    if !matches!(schema_version, Some(5 | 6)) {
         return vec![];
     }
     let mut reasons = BTreeSet::new();
-    for gap in report["gaps"].as_array().into_iter().flatten() {
-        let code = gap["code"].as_str().unwrap_or("");
-        if code.starts_with("MODEL_")
-            || matches!(
-                code,
-                "PERSONAL_SUMMARY_UNAVAILABLE"
-                    | "PERSONAL_CALL_LIMIT"
-                    | "PARSE_UNAVAILABLE"
-                    | "FILE_SIZE_LIMIT"
-                    | "OFFICE_CONTENT_MISSING"
-                    | "ARCHIVE_INPUT_PENDING"
-                    | "MEMORY_RESERVE"
-                    | "PROCESSING_CACHE_FULL"
-                    | "PROCESSING_DEADLINE"
-                    | "RUN_BUDGET_DEFERRED"
-            )
-        {
+    for code in gaps {
+        if is_attention_gap(code) {
             reasons.insert(code.to_owned());
         }
     }
-    if report["selection"]["omissions"]["read_failed"]
-        .as_u64()
-        .unwrap_or(0)
-        > 0
-    {
+    if read_failed > 0 {
         reasons.insert("PARSE_UNAVAILABLE".into());
     }
-    if report["items"].as_array().is_some_and(Vec::is_empty)
-        && (report["selection"]["observed_files"].as_u64().unwrap_or(0) > 0
-            || !report["user_notes"].as_str().unwrap_or("").is_empty())
-    {
+    if items_empty && (observed_files > 0 || !user_notes.is_empty()) {
         reasons.insert("PERSONAL_SUMMARY_UNAVAILABLE".into());
     }
     reasons.into_iter().collect()
+}
+
+pub fn reasons(report: &Value) -> Vec<String> {
+    collect_reasons(
+        report["schema_version"].as_u64(),
+        report["gaps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|gap| gap["code"].as_str()),
+        report["selection"]["omissions"]["read_failed"]
+            .as_u64()
+            .unwrap_or(0),
+        report["items"].as_array().is_some_and(Vec::is_empty),
+        report["selection"]["observed_files"].as_u64().unwrap_or(0),
+        report["user_notes"].as_str().unwrap_or(""),
+    )
 }
 
 pub fn issues(
@@ -76,13 +145,13 @@ pub fn issues(
         let report = row
             .report_json
             .as_deref()
-            .map(read_frozen_report_json)
+            .map(serde_json::from_str::<RecoveryReport>)
             .transpose()?;
         let (reason_codes, missing_summary) = if let Some(report) = &report {
             (
-                reasons(report),
-                report["items"].as_array().is_some_and(Vec::is_empty)
-                    && report["quality"] != "no_changes",
+                report.reasons(),
+                report.items.as_ref().is_some_and(Vec::is_empty)
+                    && report.quality.as_deref() != Some("no_changes"),
             )
         } else {
             (

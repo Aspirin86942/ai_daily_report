@@ -18,25 +18,25 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-const LIMIT: usize = 50 * 1024 * 1024;
+const LIMIT: usize = daily_parsers::office::MAX_XLSX_FILE_BYTES as usize;
 const CASES: [(&str, usize); 3] = [
     ("below.xlsx", LIMIT - 1),
     ("equal.xlsx", LIMIT),
     ("above.xlsx", LIMIT + 1),
 ];
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let table: [u32; 256] = std::array::from_fn(|index| {
-        (0..8).fold(index as u32, |crc, _| {
-            (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 }
-        })
-    });
-    !bytes.iter().fold(!0u32, |crc, &byte| {
-        (crc >> 8) ^ table[((crc as u8) ^ byte) as usize]
-    })
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
+        }
+    }
+    crc
 }
 
 fn write_workbook(file: &mut File, size: usize) {
+    static SPACE_CHUNK: [u8; 65_536] = [b' '; 65_536];
     let original = include_bytes!("fixtures/personal-headings.xlsx");
     let eocd_start = original.len() - 22;
     let mut end = original[eocd_start..].to_vec();
@@ -51,15 +51,22 @@ fn write_workbook(file: &mut File, size: usize) {
     let name = b"customXml/size-fixture.xml";
     let mut local = [0; 30];
     let mut central = [0; 46];
-    let mut payload =
-        vec![b' '; size - original.len() - local.len() - central.len() - 2 * name.len()];
-    payload[..10].copy_from_slice(b"<padding/>");
+    let payload_len = size - original.len() - local.len() - central.len() - 2 * name.len();
+    let tag = b"<padding/>";
+    let mut crc = crc32_update(!0u32, tag);
+    let mut remaining = payload_len - tag.len();
+    while remaining > 0 {
+        let len = remaining.min(SPACE_CHUNK.len());
+        crc = crc32_update(crc, &SPACE_CHUNK[..len]);
+        remaining -= len;
+    }
+    crc ^= !0u32;
 
     local[..4].copy_from_slice(b"PK\x03\x04");
     local[4..6].copy_from_slice(&20u16.to_le_bytes());
     local[12..14].copy_from_slice(&0x21u16.to_le_bytes());
-    local[14..18].copy_from_slice(&crc32(&payload).to_le_bytes());
-    let stored_size = (payload.len() as u32).to_le_bytes();
+    local[14..18].copy_from_slice(&crc.to_le_bytes());
+    let stored_size = (payload_len as u32).to_le_bytes();
     local[18..22].copy_from_slice(&stored_size);
     local[22..26].copy_from_slice(&stored_size);
     local[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
@@ -68,22 +75,22 @@ fn write_workbook(file: &mut File, size: usize) {
     central[4..6].copy_from_slice(&20u16.to_le_bytes());
     central[6..32].copy_from_slice(&local[4..30]);
     central[42..46].copy_from_slice(&(directory as u32).to_le_bytes());
-    let new_directory = directory + local.len() + name.len() + payload.len();
+    let new_directory = directory + local.len() + name.len() + payload_len;
     let new_directory_len = directory_len + central.len() + name.len();
     end[8..10].copy_from_slice(&records.to_le_bytes());
     end[10..12].copy_from_slice(&records.to_le_bytes());
     end[12..16].copy_from_slice(&(new_directory_len as u32).to_le_bytes());
     end[16..20].copy_from_slice(&(new_directory as u32).to_le_bytes());
-    for chunk in [
-        &original[..directory],
-        &local,
-        name,
-        &payload,
-        &original[directory..eocd_start],
-        &central,
-        name,
-        &end,
-    ] {
+    for chunk in [&original[..directory], &local, name, tag] {
+        file.write_all(chunk).unwrap();
+    }
+    let mut remaining = payload_len - tag.len();
+    while remaining > 0 {
+        let len = remaining.min(SPACE_CHUNK.len());
+        file.write_all(&SPACE_CHUNK[..len]).unwrap();
+        remaining -= len;
+    }
+    for chunk in [&original[directory..eocd_start], &central, name, &end] {
         file.write_all(chunk).unwrap();
     }
     assert_eq!(file.metadata().unwrap().len(), size as u64);
@@ -274,6 +281,11 @@ fn daily_xlsx_size_limit_preserves_admission_and_published_coverage() {
     );
     assert!(
         attachment.markdown.contains("below.xlsx") && attachment.markdown.contains("equal.xlsx")
+    );
+    assert!(
+        ai_daily_report::personal_recovery::issues(&db, "personal_work", Utc::now())
+            .unwrap()
+            .is_empty()
     );
     println!(
         "candidate={} sizes={:?} published FILE_SIZE_LIMIT",

@@ -679,3 +679,117 @@ fn health_yields_to_concurrent_writer_without_database_busy_error() {
         writer.join().unwrap();
     });
 }
+
+#[test]
+fn historical_attention_ignores_bounded_file_size_and_compaction_fallback_when_items_exist() {
+    let (_dir, config) = setup();
+    let store = Store::open(&config.paths.db_dir.join("reports.sqlite3"), now()).unwrap();
+    let conn = store.connection().unwrap();
+
+    for (date, run_id, code) in [
+        ("2026-10-15", "run-size", "FILE_SIZE_LIMIT"),
+        ("2026-10-16", "run-compact", "MODEL_COMPACTION_TOO_LONG"),
+        ("2026-10-14", "run-quota", "MODEL_QUOTA_EXHAUSTED"),
+    ] {
+        insert_run(
+            &config,
+            run_id,
+            date,
+            "succeeded",
+            "published",
+            "2026-10-17T01:00:00Z",
+        );
+        store.register_personal_run(run_id).unwrap();
+        let report_json = serde_json::json!({
+            "schema_version": 6,
+            "quality": "partial",
+            "items": [{"title": "有效事项", "text": "摘要内容", "kind": "progress", "statement_kind": "observed", "source_ids": ["s1"]}],
+            "gaps": [{"code": code}],
+            "selection": {"observed_files": 1, "omissions": {}},
+            "user_notes": "",
+            "evidence_attachment": {"markdown": "x".repeat(4096), "sha256": "a".repeat(64)}
+        });
+        conn.execute(
+            "UPDATE report_runs SET report_json=?1, quality='partial' WHERE run_id=?2",
+            rusqlite::params![report_json.to_string(), run_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,schema_version,report_kind,current_run_id)
+             VALUES (?1,'','','',?2,6,'personal_daily',?3)",
+            rusqlite::params![date, report_json.to_string(), run_id],
+        )
+        .unwrap();
+    }
+
+    // Target day 2026-10-15 still reports REPORT_CONTENT_PARTIAL, while HISTORICAL_REPORT_ATTENTION
+    // only retains 2026-10-14 (MODEL_QUOTA_EXHAUSTED) and excludes FILE_SIZE_LIMIT & MODEL_COMPACTION_TOO_LONG.
+    let result = check_at(&config, "2026-10-15", "2026-10-18T03:00:00Z");
+    assert!(result
+        .checks
+        .iter()
+        .any(|c| c.code == "REPORT_CONTENT_PARTIAL" && c.level == "warning"));
+    let history = historical(&result);
+    assert_eq!(history.level, "warning");
+    let reports = history.evidence["reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["target_date"], "2026-10-14");
+    assert_eq!(
+        reports[0]["reason_codes"],
+        serde_json::json!(["MODEL_QUOTA_EXHAUSTED"])
+    );
+    assert_eq!(
+        ai_daily_report::personal_recovery::reasons(&serde_json::json!({
+            "schema_version": 6,
+            "items": [{"title": "a"}],
+            "gaps": [{"code": "FILE_SIZE_LIMIT"}, {"code": "MODEL_COMPACTION_TOO_LONG"}],
+            "selection": {"observed_files": 1}
+        })),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn run_attention_handles_timezone_offsets_across_24h_cutoff_and_ignores_old_failures() {
+    let (_dir, config) = setup();
+    // now() is 2026-10-18T03:00:00Z; cutoff = 2026-10-17T03:00:00Z (= 2026-10-17T11:00:00+08:00).
+    insert_run(
+        &config,
+        "old-fail",
+        "2026-10-10",
+        "failed",
+        "created",
+        "2026-10-10T01:00:00Z",
+    );
+    insert_run(
+        &config,
+        "just-before-cutoff-shanghai",
+        "2026-10-16",
+        "failed",
+        "created",
+        "2026-10-17T10:59:59+08:00",
+    );
+    insert_run(
+        &config,
+        "recent-shanghai",
+        "2026-10-17",
+        "failed",
+        "created",
+        "2026-10-17T11:05:00+08:00",
+    );
+    insert_run(
+        &config,
+        "recent-utc",
+        "2026-10-17",
+        "failed",
+        "created",
+        "2026-10-18T01:00:00+00:00",
+    );
+    let check = attention(&config, "2026-10-17");
+    assert_eq!(check.level, "warning");
+    assert_eq!(check.evidence["recent_failures"], 2);
+    assert_eq!(
+        check.evidence["failures"],
+        serde_json::json!(["2026-10-17T11:05:00+08:00", "2026-10-18T01:00:00+00:00"])
+    );
+}

@@ -106,6 +106,22 @@ impl Store {
                 {
                     continue;
                 }
+                let resumable_unpublished = run.run_kind == "report"
+                    && matches!(
+                        run.phase,
+                        crate::types::RunPhase::Prepared | crate::types::RunPhase::Generating
+                    )
+                    && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
+                    && run.created_at >= input_cutoff
+                    && referenced
+                    && !conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE date=?)",
+                        [&run.target_date],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                if resumable_unpublished {
+                    continue;
+                }
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let current: bool = tx.query_row(

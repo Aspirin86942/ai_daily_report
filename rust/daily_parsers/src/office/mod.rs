@@ -20,7 +20,7 @@ use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-pub const MAX_XLSX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_XLSX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 type OfficeContent = (String, ParsedContentAudit, bool);
 
 struct OfficeInput<'a> {

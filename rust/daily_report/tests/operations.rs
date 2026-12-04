@@ -369,3 +369,82 @@ fn scheduled_health_preserves_a_newer_or_already_enriched_observation() {
     assert_eq!(health::persist(&later).unwrap(), path);
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+#[test]
+fn strict_doctor_cli_leaves_failed_runs_and_expired_snapshots_untouched() {
+    let (dir, config) = fixture();
+    let exe_dst = dir.path().join("ai-daily-report.exe");
+    fs::copy(env!("CARGO_BIN_EXE_ai-daily-report"), &exe_dst).unwrap();
+    let worker_src = worker_path::pdf_worker();
+    fs::copy(&worker_src, dir.path().join("ai-daily-pdf-worker.exe")).unwrap();
+    let pdfium_src = worker_src.parent().unwrap().join("pdfium.dll");
+    fs::copy(&pdfium_src, dir.path().join("pdfium.dll")).unwrap();
+
+    let now = Utc::now();
+    let old = now - chrono::Duration::days(40);
+    let snapshots_root = config.paths.data_dir.join("daily_cache/snapshots");
+    let app = App::open(config.clone(), old).unwrap();
+    let failed_id = ai_daily_report::types::new_run_id();
+    let day = (old)
+        .with_timezone(&ai_daily_report::types::shanghai())
+        .date_naive();
+    let context =
+        ai_daily_report::types::RunContext::new(failed_id.clone(), old, day, "fp".into()).unwrap();
+    app.store
+        .create_personal(&context, "report", &failed_id, None, old)
+        .unwrap();
+    let quota = &app.processing.as_ref().unwrap().quota;
+    let store = ai_daily_report::snapshots::SnapshotStore::with_quota(
+        snapshots_root.clone(),
+        ai_daily_report::processing_cache::MAX_BYTES,
+        std::sync::Arc::clone(quota),
+    )
+    .unwrap();
+    let snap = store
+        .put_bytes(&failed_id, "personal-input", b"{}")
+        .unwrap();
+    app.store
+        .prepare(&failed_id, &snap, &snap.sha256, &[], old)
+        .unwrap();
+    app.store
+        .fail(&failed_id, "MODEL_QUOTA_EXHAUSTED", false, old)
+        .unwrap();
+    // Expired (>7d) snapshot tracked in the processing cache ledger.
+    let expired_snap = snapshots_root.join("expired-dir/old.json");
+    quota.write(&expired_snap, b"expired").unwrap();
+    drop(store);
+    drop(app);
+
+    let system = std::env::var_os("SystemRoot").unwrap();
+    let output = std::process::Command::new(&exe_dst)
+        .env_clear()
+        .env("SystemRoot", &system)
+        .env("WINDIR", &system)
+        .env("PATH", Path::new(&system).join("System32"))
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
+        .env("DEEPSEEK_API_KEY", "synthetic-key")
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .args(["doctor", "--strict"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["model"]["calls"], 0);
+    assert!(expired_snap.is_file());
+    let conn = rusqlite::Connection::open(config.paths.db_dir.join("reports.sqlite3")).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM report_runs WHERE run_id=?",
+            [&failed_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}

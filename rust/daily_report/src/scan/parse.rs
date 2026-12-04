@@ -262,13 +262,19 @@ fn text_profile(profile: &NormalizedScannerSettings) -> daily_parsers::settings:
     text
 }
 
+const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * 1024 * 1024;
+
 pub(super) fn file_size_limit(
     profile: &NormalizedScannerSettings,
     backend: Option<ParserBackend>,
 ) -> u64 {
     let configured = profile.execution.max_file_size_bytes;
     if backend == Some(ParserBackend::RustXlsxBoundedV2) {
-        configured.min(office::MAX_XLSX_FILE_BYTES)
+        if configured == DEFAULT_MAX_FILE_SIZE_BYTES {
+            office::MAX_XLSX_FILE_BYTES
+        } else {
+            configured.min(office::MAX_XLSX_FILE_BYTES)
+        }
     } else {
         configured
     }

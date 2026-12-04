@@ -278,7 +278,11 @@ fn execute(
             &config, &sid, now, &kind,
         )?),
         Command::Doctor { check_model, .. } => {
-            let app = App::open(config, now)?;
+            let app = if check_model {
+                App::open(config, now)?
+            } else {
+                App::open_history(config, now)?
+            };
             print_json(&ai_daily_report::operations::doctor(
                 &app,
                 check_model,

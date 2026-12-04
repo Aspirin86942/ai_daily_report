@@ -277,10 +277,7 @@ impl ModelRunner<'_> {
         let output = if (200..300).contains(&response.status) {
             validate_response(frozen, &response.body)
         } else {
-            Err(ReportError::new(
-                "MODEL_HTTP_ERROR",
-                format!("模型服务返回 HTTP {}", response.status),
-            ))
+            Err(classify_http_error(response.status, &response.body))
         };
         completion.response = Some(&saved);
         completion.usage = serde_json::from_slice::<Value>(&response.body)
@@ -376,4 +373,111 @@ pub(crate) fn request_audit(usage: &Value) -> &Value {
     usage
         .get("request_audit")
         .unwrap_or(&usage["reserved_budget"]["request_audit"])
+}
+
+fn sanitize_detail(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn classify_http_error(status: u16, body: &[u8]) -> ReportError {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let err_code = error
+        .and_then(|value| value.get("code"))
+        .or_else(|| parsed.as_ref().and_then(|value| value.get("code")))
+        .and_then(Value::as_str)
+        .map(sanitize_detail)
+        .filter(|value| !value.is_empty());
+    let err_type = error
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .map(sanitize_detail)
+        .filter(|value| !value.is_empty());
+    let err_msg = error
+        .and_then(|value| value.get("message"))
+        .or_else(|| parsed.as_ref().and_then(|value| value.get("message")))
+        .and_then(Value::as_str)
+        .map(sanitize_detail)
+        .filter(|value| !value.is_empty());
+
+    let is_quota_tag = |tag: &str| {
+        matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "insufficient_quota"
+                | "credit_balance_exhausted"
+                | "quota_exceeded"
+                | "billing_hard_limit_reached"
+        )
+    };
+    let quota_msg = err_msg.as_deref().is_some_and(|message| {
+        let lower = message.to_ascii_lowercase();
+        [
+            "no credits remaining",
+            "credit_balance_exhausted",
+            "insufficient_quota",
+            "insufficient balance",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    });
+
+    let code = if status == 429
+        && (err_code.as_deref().is_some_and(is_quota_tag)
+            || err_type.as_deref().is_some_and(is_quota_tag)
+            || quota_msg)
+    {
+        "MODEL_QUOTA_EXHAUSTED"
+    } else if matches!(status, 401 | 403) {
+        "MODEL_AUTH_FAILED"
+    } else {
+        "MODEL_HTTP_ERROR"
+    };
+
+    let tag = err_code.as_deref().or(err_type.as_deref());
+    let raw_detail = match (tag, err_msg.as_deref()) {
+        (Some(tag), Some(message)) if !message.contains(tag) => format!("{tag}: {message}"),
+        (_, Some(message)) => message.to_owned(),
+        (Some(tag), None) => tag.to_owned(),
+        (None, None) => String::new(),
+    };
+    let detail: String = raw_detail.chars().take(160).collect();
+    let message = if detail.is_empty() {
+        format!("模型服务返回 HTTP {status}")
+    } else {
+        format!("模型服务返回 HTTP {status}（{detail}）")
+    };
+    ReportError::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_http_error;
+
+    #[test]
+    fn http_errors_classify_quota_auth_and_generic_failures() {
+        let quota = classify_http_error(
+            429,
+            br#"{"error":{"message":"OpenAI: You have no credits remaining.\nAdd credits.","type":"insufficient_quota","code":"credit_balance_exhausted"}}"#,
+        );
+        assert_eq!(quota.code, "MODEL_QUOTA_EXHAUSTED");
+        assert!(!quota.retryable());
+        assert!(quota.message.starts_with("模型服务返回 HTTP 429（"));
+        assert!(quota.message.contains("credit_balance_exhausted"));
+        assert!(!quota.message.contains('\n'));
+
+        let rate_limit = classify_http_error(
+            429,
+            br#"{"error":{"message":"Too many requests","type":"requests","code":"rate_limit_exceeded"}}"#,
+        );
+        assert_eq!(rate_limit.code, "MODEL_HTTP_ERROR");
+        assert!(rate_limit.message.contains("rate_limit_exceeded"));
+
+        let auth = classify_http_error(401, br#"{"error":{"message":"Invalid API key"}}"#);
+        assert_eq!(auth.code, "MODEL_AUTH_FAILED");
+        assert!(auth.message.contains("Invalid API key"));
+
+        let generic = classify_http_error(400, b"{}");
+        assert_eq!(generic.code, "MODEL_HTTP_ERROR");
+        assert_eq!(generic.message, "模型服务返回 HTTP 400");
+    }
 }

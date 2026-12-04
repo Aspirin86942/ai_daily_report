@@ -98,6 +98,16 @@ impl ProcessingSession {
             // Legacy archive objects are retired explicitly, never by this scanner.
             if path.starts_with(&snapshots) {
                 self.quota.remove(&path)?;
+                let mut directory = path.parent();
+                while let Some(current) = directory {
+                    if current == snapshots || !current.starts_with(&snapshots) {
+                        break;
+                    }
+                    if fs::remove_dir(current).is_err() {
+                        break;
+                    }
+                    directory = current.parent();
+                }
             }
         }
         Ok(())
