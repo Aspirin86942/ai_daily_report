@@ -1,5 +1,5 @@
 use super::{check_time, ParseFailure, INVALID_OFFICE, OFFICE_CONTENT_MISSING_MESSAGE};
-use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesStart, Event};
 use std::cell::Cell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
@@ -10,8 +10,8 @@ const MAX_ENTRIES: u64 = 4096;
 const MAX_DIRECTORY_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_XML_DEPTH: usize = 96;
 const MAX_XML_TOKEN: usize = 1024 * 1024;
-const MAX_CELL_BYTES: usize = 1024 * 1024;
-const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_CELL_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct CheckedReader<R> {
     inner: R,
@@ -227,10 +227,10 @@ fn zip_directory_info(reader: &mut (impl Read + Seek), size: u64) -> io::Result<
     Ok((count, directory_start, directory_bytes))
 }
 
-fn u16_at(bytes: &[u8], start: usize) -> u16 {
+pub(super) fn u16_at(bytes: &[u8], start: usize) -> u16 {
     u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap())
 }
-fn u32_at(bytes: &[u8], start: usize) -> u32 {
+pub(super) fn u32_at(bytes: &[u8], start: usize) -> u32 {
     u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
 }
 fn u64_at(bytes: &[u8], start: usize) -> u64 {
@@ -289,17 +289,6 @@ impl PartBudget {
         self.deadline -= (remaining / 5).min(Duration::from_millis(500));
     }
 
-    pub fn main_part<R: Read + Seek>(
-        &mut self,
-        zip: &mut ZipArchive<R>,
-    ) -> Option<office_oxide::core::opc::PartName> {
-        use office_oxide::core::relationships::{rel_types, Relationships};
-        let xml = self.complete(zip, "_rels/.rels", 1024 * 1024)?;
-        let links = Relationships::parse(&xml).ok()?;
-        let rel = links.first_by_type(rel_types::OFFICE_DOCUMENT)?;
-        links.resolve_target_from_root(&rel.id).ok()
-    }
-
     pub fn complete<R: Read + Seek>(
         &mut self,
         zip: &mut ZipArchive<R>,
@@ -336,9 +325,17 @@ impl PartBudget {
         let allowance = self.remaining.min(limit).min(size).min(ratio_limit);
         let mut bytes = Vec::new();
         let mut chunk = [0; 16 * 1024];
+        let mut read = |buffer: &mut [u8]| loop {
+            match member.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    check_time(self.deadline).map_err(|e| e.to_string())?;
+                }
+                result => return result.map_err(|e| e.to_string()),
+            }
+        };
         while bytes.len() < allowance && Instant::now() < self.deadline {
             let len = chunk.len().min(allowance - bytes.len());
-            let n = member.read(&mut chunk[..len]).map_err(|e| e.to_string())?;
+            let n = read(&mut chunk[..len])?;
             if n == 0 {
                 return Err("ZIP entry ended before its declared size".into());
             }
@@ -349,7 +346,7 @@ impl PartBudget {
             return Ok((bytes, true));
         }
         // Check EOF and the checksum. A forged size must not supply usable data.
-        if member.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
+        if read(&mut chunk[..1])? != 0 {
             return Err("ZIP entry exceeds its declared size".into());
         }
         Ok((bytes, false))
@@ -444,7 +441,7 @@ pub(super) fn validate_xml(
 pub(super) fn attr_value(e: &BytesStart<'_>, local_name: &[u8]) -> Result<Option<String>, String> {
     for attr in e.attributes().with_checks(false) {
         let attr = attr.map_err(|error| format!("XML attribute error: {error}"))?;
-        if is_local_name(attr.key.as_ref(), local_name) {
+        if attr.key.local_name().as_ref() == local_name {
             return attr
                 .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
                 .map(|value| Some(value.into_owned()))
@@ -454,32 +451,21 @@ pub(super) fn attr_value(e: &BytesStart<'_>, local_name: &[u8]) -> Result<Option
     Ok(None)
 }
 
-pub(super) fn is_local_name(name: &[u8], expected: &[u8]) -> bool {
-    let local = name
-        .iter()
-        .rposition(|byte| *byte == b':')
-        .map(|index| &name[index + 1..])
-        .unwrap_or(name);
-    local == expected
-}
-
-pub(super) fn unescape_text(e: &BytesText<'_>) -> Result<String, String> {
-    let decoded = e
-        .decode()
-        .map_err(|error| format!("XML text decode error: {error}"))?;
-    quick_xml::escape::unescape(&decoded)
+pub(super) fn unescape_text(event: Event<'_>) -> Result<String, String> {
+    let (kind, decoded) = match &event {
+        Event::Text(text) => ("text", text.decode()),
+        Event::GeneralRef(reference) => ("reference", reference.decode()),
+        _ => unreachable!("text event"),
+    };
+    let decoded = decoded.map_err(|error| format!("XML {kind} decode error: {error}"))?;
+    let escaped = if matches!(event, Event::GeneralRef(_)) {
+        format!("&{decoded};").into()
+    } else {
+        decoded
+    };
+    quick_xml::escape::unescape(&escaped)
         .map(|value| value.into_owned())
-        .map_err(|error| format!("XML text unescape error: {error}"))
-}
-
-pub(super) fn unescape_general_ref(e: &BytesRef<'_>) -> Result<String, String> {
-    let decoded = e
-        .decode()
-        .map_err(|error| format!("XML reference decode error: {error}"))?;
-    let wrapped = format!("&{decoded};");
-    quick_xml::escape::unescape(&wrapped)
-        .map(|value| value.into_owned())
-        .map_err(|error| format!("XML reference unescape error: {error}"))
+        .map_err(|error| format!("XML {kind} unescape error: {error}"))
 }
 
 #[cfg(test)]
@@ -514,6 +500,62 @@ mod tests {
             (vec![b'x'; 8], true)
         );
         assert_eq!(budget.remaining, 0);
+    }
+
+    #[test]
+    fn interrupted_member_reads_retry_with_the_same_byte_budget() {
+        use std::io::{Cursor, Write};
+        struct InterruptAt {
+            bytes: Cursor<Vec<u8>>,
+            offset: u64,
+            remaining: Rc<Cell<u8>>,
+        }
+        impl Read for InterruptAt {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.bytes.position() == self.offset && self.remaining.get() != 0 {
+                    self.remaining.set(self.remaining.get() - 1);
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.read(out)
+            }
+        }
+        impl Seek for InterruptAt {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.bytes.seek(pos)
+            }
+        }
+
+        let content = b"<root/>";
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "part.xml",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(content).unwrap();
+        let mut bytes = zip.finish().unwrap();
+        let offset = ZipArchive::new(&mut bytes)
+            .unwrap()
+            .by_index(0)
+            .unwrap()
+            .data_start()
+            .unwrap();
+        let remaining = Rc::new(Cell::new(0));
+        let mut zip = ZipArchive::new(InterruptAt {
+            bytes,
+            offset,
+            remaining: remaining.clone(),
+        })
+        .unwrap();
+        remaining.set(2);
+        let mut budget = PartBudget::new(Instant::now() + Duration::from_secs(5));
+        budget.remaining = content.len();
+        assert_eq!(
+            budget.read(&mut zip, "part.xml", content.len()).unwrap(),
+            (content.to_vec(), false)
+        );
+        assert_eq!((remaining.get(), budget.remaining), (0, 0));
     }
 
     #[test]

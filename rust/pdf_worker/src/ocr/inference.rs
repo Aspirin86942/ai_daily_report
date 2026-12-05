@@ -1,5 +1,5 @@
 use crate::error::PdfError;
-use daily_parsers::pdf_wire::reader_sha256;
+use daily_parsers::reader_sha256;
 use rusto_core::{
     config::InitializeConfig,
     engine::RustO,
@@ -9,6 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Read,
     path::Path,
+    sync::LazyLock,
 };
 
 #[derive(serde::Deserialize)]
@@ -39,11 +40,13 @@ fn verified_model(path: &Path, size: usize, digest: &str) -> Result<File, PdfErr
 }
 
 pub(super) fn load(models: &Path) -> Result<RustO, PdfError> {
-    let mut inputs: serde_json::Value =
-        serde_json::from_str(include_str!("../../../build-inputs.json"))
-            .expect("validated build manifest");
-    let files: Vec<ModelFile> = serde_json::from_value(inputs["image_ocr"]["files"].take())
-        .map_err(|_| PdfError::OcrModelMismatch)?;
+    static FILES: LazyLock<Result<Vec<ModelFile>, serde_json::Error>> = LazyLock::new(|| {
+        let mut inputs: serde_json::Value =
+            serde_json::from_str(include_str!("../../../build-inputs.json"))
+                .expect("validated build manifest");
+        serde_json::from_value(inputs["image_ocr"]["files"].take())
+    });
+    let files = FILES.as_ref().map_err(|_| PdfError::OcrModelMismatch)?;
     // Retain the read handles while RustO opens the same immutable files by path.
     let open = |name: &str| -> Result<_, PdfError> {
         let asset = files

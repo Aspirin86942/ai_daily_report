@@ -14,7 +14,9 @@ use daily_parsers::{
     discovery::DiscoveredFileOut,
     office,
     pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfSourceGuard},
-    settings::{NormalizedScannerSettings, OfficeParseProfile, ParseStatus},
+    settings::{
+        DiagnosticStage, ErrorCode, NormalizedScannerSettings, OfficeParseProfile, ParseStatus,
+    },
     text::{self, LightTextError},
 };
 use std::{
@@ -176,17 +178,7 @@ pub(super) fn backend(
     extension: &str,
     profile: &NormalizedScannerSettings,
 ) -> Option<ParserBackend> {
-    Some(match extension {
-        ".txt" | ".md" | ".log" | ".csv" | ".json" => ParserBackend::LightTextV2,
-        ".docx" | ".pptx" => ParserBackend::RustOfficeOxideV2,
-        ".xlsx" => ParserBackend::RustXlsxBoundedV2,
-        ".xls" => ParserBackend::RustXlsCalamineV3,
-        ".pdf" => PDF,
-        ".doc" | ".ppt" if profile.parse.office.legacy_extensions_enabled => {
-            ParserBackend::RustLegacyOfficeV3
-        }
-        _ => return None,
-    })
+    ParserBackend::for_extension(extension, profile.parse.office.legacy_extensions_enabled)
 }
 
 pub(super) fn query(
@@ -387,9 +379,9 @@ pub(super) fn run(
             Err(error) => failed(
                 file,
                 match error {
-                    LightTextError::FileTooLarge => "FILE_TOO_LARGE",
-                    LightTextError::TimedOut => "PARSER_TIMEOUT",
-                    _ => "PARSER_FAILED",
+                    LightTextError::FileTooLarge => ErrorCode::FileTooLarge,
+                    LightTextError::TimedOut => ErrorCode::ParserTimeout,
+                    _ => ErrorCode::ParserFailed,
                 },
                 error.to_string(),
                 true,
@@ -479,14 +471,14 @@ fn parse_pdf(
         Ok(response) => response,
         Err(error) => {
             let code = match error {
-                PdfClientError::Timeout => "PARSER_TIMEOUT",
+                PdfClientError::Timeout => ErrorCode::ParserTimeout,
                 PdfClientError::Start(_) | PdfClientError::PdfiumUnavailable(_) => {
-                    "PARSER_START_FAILED"
+                    ErrorCode::ParserStartFailed
                 }
                 PdfClientError::Protocol(_) | PdfClientError::InvalidRequest(_) => {
-                    "PARSER_INVALID_PAYLOAD"
+                    ErrorCode::ParserInvalidPayload
                 }
-                PdfClientError::WorkerExited => "PARSER_FAILED",
+                PdfClientError::WorkerExited => ErrorCode::ParserFailed,
             };
             let outcome = failed(file, code, error.to_string(), true);
             return (
@@ -517,7 +509,7 @@ fn parse_pdf(
         scan.classification.diagnostic.clone().unwrap_or_else(|| {
             diagnostic(
                 file,
-                "PARSER_INVALID_PAYLOAD",
+                ErrorCode::ParserInvalidPayload,
                 "PDF response has no definitive result".into(),
                 true,
             )
@@ -586,7 +578,7 @@ fn parsed_outcome(
     {
         return failed(
             file,
-            "PARSER_INVALID_PAYLOAD",
+            ErrorCode::ParserInvalidPayload,
             "parser result does not match the source request".into(),
             true,
         );
@@ -606,38 +598,48 @@ fn parsed_outcome(
 
 pub(super) fn source_error(file: &Candidate, error: &io::Error) -> Outcome {
     let code = match error.kind() {
-        io::ErrorKind::TimedOut => "STAGE_DEADLINE_EXHAUSTED",
-        io::ErrorKind::InvalidData => "SOURCE_VERSION_CHANGED",
-        _ => "SOURCE_GUARD_UNAVAILABLE",
+        io::ErrorKind::TimedOut => ErrorCode::StageDeadlineExhausted,
+        io::ErrorKind::InvalidData => ErrorCode::SourceVersionChanged,
+        _ => ErrorCode::SourceGuardUnavailable,
     };
     failed(file, code, error.to_string(), true)
 }
 
-pub(super) fn failed(file: &Candidate, code: &str, message: String, retryable: bool) -> Outcome {
+pub(super) fn failed(
+    file: &Candidate,
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+) -> Outcome {
     classify_error(diagnostic(file, code, message, retryable))
 }
 
-fn diagnostic(file: &Candidate, code: &str, message: String, retryable: bool) -> WorkerDiagnostic {
+fn diagnostic(
+    file: &Candidate,
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+) -> WorkerDiagnostic {
     WorkerDiagnostic {
-        error_code: code.into(),
+        error_code: code.as_str().into(),
         message,
         retryable,
-        stage: "parse".into(),
+        stage: DiagnosticStage::Parse.as_str().into(),
         file_path: Some(file.file.path.clone()),
         backend: file.backend.map(|backend| backend.as_str().into()),
     }
 }
 
 fn classify_error(diagnostic: WorkerDiagnostic) -> Outcome {
-    let (reason, status) = match diagnostic.error_code.as_str() {
-        "PARSER_TIMEOUT" => ("parser_timeout", ParseStatus::Timeout),
-        "STAGE_DEADLINE_EXHAUSTED" => ("scan_deadline", ParseStatus::Timeout),
-        "SOURCE_VERSION_CHANGED" => ("source_version_changed", ParseStatus::Error),
-        "SOURCE_GUARD_UNAVAILABLE" => ("source_guard_unavailable", ParseStatus::Error),
-        "PARSER_START_FAILED" => ("parser_start_failed", ParseStatus::Error),
-        "PROFILE_ROUTE_INVARIANT" => ("profile_route_invariant", ParseStatus::Error),
-        "PDF_PROTECTED" => ("pdf_protected", ParseStatus::Error),
-        "FILE_TOO_LARGE" => ("file_size_policy", ParseStatus::NotParsed),
+    let (reason, status) = match diagnostic.error_code.parse() {
+        Ok(ErrorCode::ParserTimeout) => ("parser_timeout", ParseStatus::Timeout),
+        Ok(ErrorCode::StageDeadlineExhausted) => ("scan_deadline", ParseStatus::Timeout),
+        Ok(ErrorCode::SourceVersionChanged) => ("source_version_changed", ParseStatus::Error),
+        Ok(ErrorCode::SourceGuardUnavailable) => ("source_guard_unavailable", ParseStatus::Error),
+        Ok(ErrorCode::ParserStartFailed) => ("parser_start_failed", ParseStatus::Error),
+        Ok(ErrorCode::ProfileRouteInvariant) => ("profile_route_invariant", ParseStatus::Error),
+        Ok(ErrorCode::PdfProtected) => ("pdf_protected", ParseStatus::Error),
+        Ok(ErrorCode::FileTooLarge) => ("file_size_policy", ParseStatus::NotParsed),
         _ if diagnostic.message == OFFICE_CONTENT_MISSING_MESSAGE => {
             ("office_content_missing", ParseStatus::Error)
         }

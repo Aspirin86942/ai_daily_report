@@ -21,26 +21,6 @@ use daily_parsers::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ScanSource {
-    pub source_id: String,
-    pub relative_path: String,
-    pub extension: String,
-    pub size_bytes: u64,
-    pub modified_at_utc: String,
-    pub observed_at_utc: String,
-    pub content_sha256: Option<String>,
-    pub excerpt_sha256: String,
-    pub excerpt: String,
-    pub parser_backend: String,
-    pub worker_lane: String,
-    pub parse_status: ParseStatus,
-    pub parse_truncated: bool,
-    pub excerpt_truncated: bool,
-    pub coverage_limits: Value,
-    pub reason: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct SourceProfile {
     pub observed_at_utc: String,

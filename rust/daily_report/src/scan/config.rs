@@ -1,3 +1,4 @@
+use daily_parsers::contract::ParserBackend;
 use daily_parsers::settings::{
     ContextProfile, DiscoveryProfile, ExecutionProfile, NormalizedScannerSettings,
     OfficeParseProfile, ParseProfile, PdfParseProfile, ReportMode, ScannerSettings,
@@ -107,14 +108,14 @@ pub fn normalize_scanner_settings(
                     .csv_encodings
                     .clone()
                     .unwrap_or_else(daily_parsers::settings::default_csv_encodings),
-                backend: "light_text_v2".to_string(),
+                backend: ParserBackend::LightTextV2.as_str().into(),
                 read_head_bytes: raw.direct_text_read_bytes.unwrap_or(default_head_bytes),
                 read_tail_bytes: raw.log_tail_read_bytes.unwrap_or(262_144),
                 max_chars: text_max_chars,
                 excerpt_max_chars: raw.text_excerpt_max_chars.unwrap_or(text_max_chars),
             },
             office: OfficeParseProfile {
-                primary_backend: "rust_office_oxide_v2".to_string(),
+                primary_backend: ParserBackend::RustOfficeOxideV2.as_str().into(),
                 legacy_extensions_enabled: raw.legacy_office_enabled.unwrap_or(false),
                 excel_max_sheets: raw.excel_max_sheets.unwrap_or(5),
                 excel_max_rows: raw.excel_max_rows.unwrap_or(50),
@@ -130,7 +131,7 @@ pub fn normalize_scanner_settings(
             pdf: PdfParseProfile {
                 image_ocr: raw.pdf_image_ocr.filter(|ocr| ocr.enabled),
                 selection_policy_version: CLASSIFIER_POLICY_VERSION.to_string(),
-                backend: "rust_pdfium_v3".to_string(),
+                backend: ParserBackend::RustPdfiumV3.as_str().into(),
                 max_pages: raw.pdf_max_pages.unwrap_or(5),
                 excerpt_max_chars: document_excerpt_max_chars,
             },

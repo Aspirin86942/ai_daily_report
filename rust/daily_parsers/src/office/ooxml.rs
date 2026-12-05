@@ -17,7 +17,7 @@ pub(super) fn bounded_document<R: Read + Seek>(
     budget: &mut PartBudget,
     word: bool,
     include_notes: bool,
-) -> Result<Cursor<Vec<u8>>, String> {
+) -> Result<(Cursor<Vec<u8>>, PartName), String> {
     let mut indexes = HashMap::new();
     for (index, name) in zip.file_names().enumerate() {
         indexes
@@ -82,7 +82,7 @@ pub(super) fn bounded_document<R: Read + Seek>(
             }
         }
     }
-    package.writer.finish().map_err(|e| e.to_string())
+    Ok((package.writer.finish().map_err(|e| e.to_string())?, main))
 }
 
 fn part_key(name: &str) -> String {

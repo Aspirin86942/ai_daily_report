@@ -1,8 +1,10 @@
 use super::sha256_hex;
 use daily_parsers::{
-    discovery::{build_source_version, local_candidate_is_readable, DiscoveredFileOut},
+    discovery::{
+        file_identity_sha256, local_candidate_is_readable, source_version_from_metadata,
+        DiscoveredFileOut,
+    },
     hex,
-    pdf_wire::file_identity_sha256,
     settings::SourceGuardKind,
 };
 use sha2::{Digest, Sha256};
@@ -10,7 +12,7 @@ use std::{
     fs::{File, Metadata},
     io::{self, Read},
     path::Path,
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,11 +101,7 @@ fn hash_file(
 }
 
 fn verify_version(metadata: &Metadata, file: &DiscoveredFileOut) -> io::Result<()> {
-    let modified = metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let current = build_source_version(modified.as_nanos(), metadata.len());
+    let current = source_version_from_metadata(metadata)?;
     if metadata.is_file() && current == file.source_version {
         Ok(())
     } else {

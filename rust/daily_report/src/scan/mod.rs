@@ -21,8 +21,8 @@ use self::{
 use crate::ReportError;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use daily_parsers::{
-    discovery::{self, DiscoveryIssueKind, DiscoveryRequest},
-    pdf_wire::file_identity_sha256,
+    contract::ParserBackend,
+    discovery::{self, file_identity_sha256, DiscoveryIssueKind, DiscoveryRequest},
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
         ParseStatus, RefillRoundAudit, ReportMode, ScannerSettings,
@@ -159,7 +159,7 @@ impl Scanner {
         let started = Instant::now();
         let mut verified_pdf = self.run_lock.try_lock().map_err(|_| {
             ReportError::new(
-                "SCAN_ALREADY_RUNNING",
+                ErrorCode::ScanAlreadyRunning.as_str(),
                 "another build_context call is active",
             )
         })?;
@@ -220,7 +220,7 @@ impl Scanner {
                         for file in pending_pdfs {
                             file.completed = Some(Completed::new(parse::failed(
                                 file,
-                                "PARSER_START_FAILED",
+                                ErrorCode::ParserStartFailed,
                                 error.to_string(),
                                 true,
                             )));
@@ -461,12 +461,12 @@ fn ordered_files(
         let outcome = if file.file.size_bytes > parse::file_size_limit(profile, file.backend) {
             Outcome::Omitted("file_size_policy")
         } else if file.backend.is_none() {
-            if matches!(file.file.extension.as_str(), ".doc" | ".ppt") {
+            if ParserBackend::is_legacy_extension(&file.file.extension) {
                 Outcome::Omitted("legacy_extension_disabled")
             } else {
                 parse::failed(
                     file,
-                    "PROFILE_ROUTE_INVARIANT",
+                    ErrorCode::ProfileRouteInvariant,
                     "file type has no in-process parser".into(),
                     false,
                 )

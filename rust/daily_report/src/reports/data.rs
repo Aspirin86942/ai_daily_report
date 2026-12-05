@@ -1,6 +1,5 @@
 use crate::{
     infra::json::{digest, valid_hash},
-    scan::sources::ScanSource,
     ReportError,
 };
 use chrono::{DateTime, Utc};
@@ -57,32 +56,6 @@ pub struct ReportSource {
 }
 
 impl ReportSource {
-    pub fn from_scan(source: &ScanSource) -> Result<Self, ReportError> {
-        let source = Self {
-            source_id: source.source_id.clone(),
-            source_kind: "file".into(),
-            relative_path: Some(source.relative_path.clone()),
-            extension: Some(source.extension.clone()),
-            size_bytes: source.size_bytes,
-            modified_at_utc: Some(source.modified_at_utc.clone()),
-            observed_at_utc: source.observed_at_utc.clone(),
-            content_sha256: source.content_sha256.clone(),
-            excerpt_sha256: source.excerpt_sha256.clone(),
-            excerpt_chars: source.excerpt.chars().count(),
-            model_chars: 0,
-            parser_backend: Some(source.parser_backend.clone()),
-            worker_lane: Some(source.worker_lane.as_str().into()),
-            parse_status: source.parse_status.as_str().into(),
-            parse_truncated: source.parse_truncated,
-            excerpt_truncated: source.excerpt_truncated,
-            model_truncated: false,
-            coverage_limits: source.coverage_limits.clone(),
-            reason: source.reason.clone(),
-            snapshot_ref: None,
-        };
-        source.validate()?;
-        Ok(source)
-    }
     pub fn user(text: &str, observed: DateTime<Utc>) -> Self {
         let hash = digest(text.as_bytes());
         Self {

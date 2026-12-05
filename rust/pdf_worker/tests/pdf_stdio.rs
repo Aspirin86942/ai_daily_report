@@ -2,11 +2,11 @@
 
 use daily_parsers::{
     contract::{ClassifyStatus, ParseRequest, ParserBackend, ParserLimits},
-    discovery::build_source_version,
+    discovery::{build_source_version, file_identity_sha256},
     pdf_wire::{
-        file_identity_sha256, pinned_pdfium_sha256, read_frame, write_frame, InspectAndExtract,
-        PdfCommand, PdfNegativeKind, PdfReply, PdfRequestFrame, PdfResponse, PdfResponseFrame,
-        PdfSourceGuard, MAX_REQUEST_FRAME, PDF_PROTOCOL_VERSION,
+        pinned_pdfium_sha256, read_frame, write_frame, InspectAndExtract, PdfCommand,
+        PdfNegativeKind, PdfReply, PdfRequestFrame, PdfResponse, PdfResponseFrame, PdfSourceGuard,
+        MAX_REQUEST_FRAME, PDF_PROTOCOL_VERSION,
     },
     PARSER_CONTENT_IDENTITY,
 };
@@ -397,7 +397,7 @@ fn wrong_source_hash_and_changed_same_size_file_have_no_cacheable_result() {
     assert_eq!(response.native_document_opens, 0);
 
     bad.expected_source_guard.as_mut().unwrap().sha256 =
-        daily_parsers::pdf_wire::reader_sha256(File::open(&path).unwrap()).unwrap();
+        daily_parsers::reader_sha256(File::open(&path).unwrap()).unwrap();
     let response = worker.read(bad);
     assert_eq!(response.extraction.unwrap().unwrap().content, "Source B");
 }

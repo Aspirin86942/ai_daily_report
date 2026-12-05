@@ -4,6 +4,7 @@ use super::{
     LightTextWarning, RawExcerpt, Selection, SourceRange, SourceRangeUnit, TextOutcome,
     LEGACY_CSV_FIELD_SIZE_LIMIT,
 };
+use crate::contract::{MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT, MAX_READ_RANGES};
 use std::time::Instant;
 
 struct Record {
@@ -146,12 +147,13 @@ pub(super) fn audited_csv(
     };
 
     let mut builder = AuditTextBuilder::new(max_chars, "csv");
+    builder.set_encoding(raw.encoding);
     if let Some(range) = raw.byte_range() {
         builder.read(range);
     }
     // Keep the original per-record read evidence for small files. Consecutive records
     // form one exact half-open range when listing them would exhaust the audit limit.
-    if rows.len() < 512 {
+    if rows.len() < MAX_READ_RANGES {
         for index in 0..rows.len() {
             builder.read(csv_range(index, index + 1));
         }
@@ -190,7 +192,7 @@ pub(super) fn audited_csv(
         } else {
             ContentUnitKind::TableRow
         };
-        after_fact |= matches!(kind, ContentUnitKind::TableRow | ContentUnitKind::Total);
+        after_fact |= kind.is_usable();
         let prefix = if kind == ContentUnitKind::TableHeader {
             "header: ".into()
         } else {
@@ -221,12 +223,7 @@ pub(super) fn audited_csv(
     let mut selection = Selection::new(records.len(), max_chars.saturating_add(1), usize::MAX);
     if !selection.keep(0..records.len(), |i| records[i].cost) {
         let mut order: Vec<_> = (0..records.len())
-            .filter(|&i| {
-                matches!(
-                    records[i].kind,
-                    ContentUnitKind::TableRow | ContentUnitKind::Total
-                )
-            })
+            .filter(|&i| records[i].kind.is_usable())
             .collect();
         if let Some(&last) = order.last() {
             records[last].priority = records[last].priority.min(2);
@@ -256,8 +253,7 @@ pub(super) fn audited_csv(
     let kept: Vec<_> = (0..records.len()).filter(|&i| selection.kept[i]).collect();
     let omitted = kept.len() != records.len();
     write_records(&mut builder, &records, &kept, usize::from(include_meta));
-    let (content, mut audit, bounded) = builder.finish();
-    audit.encoding = Some(raw.encoding.into());
+    let (content, audit, bounded) = builder.finish();
     Ok((content, raw.truncated || omitted || bounded, None, audit))
 }
 
@@ -269,13 +265,8 @@ fn write_records(
 ) {
     // Short CSVs retain one unit per record. Large ones may pack complete data records,
     // with their original row numbers and exact (possibly disjoint) source ranges.
-    let structural = |i: usize| {
-        matches!(
-            records[i].kind,
-            ContentUnitKind::TableHeader | ContentUnitKind::Unit
-        )
-    };
-    let available = 512 - metadata;
+    let structural = |i: usize| !records[i].kind.is_usable();
+    let available = MAX_CONTENT_UNITS - metadata;
     let last_fact = kept.iter().rfind(|&&i| !structural(i)).copied();
     let mut single: Vec<_> = kept
         .iter()
@@ -311,7 +302,7 @@ fn write_records(
                 let next = kept[end];
                 if next == kept[end - 1] + 1 {
                     ranges.last_mut().unwrap().end = next as u64 + 2;
-                } else if ranges.len() < 128 {
+                } else if ranges.len() < MAX_RANGES_PER_UNIT {
                     ranges.push(csv_range(next, next + 1));
                 } else {
                     break;

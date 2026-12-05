@@ -1,18 +1,16 @@
 //! Typed parser input, output and source ranges.
-pub use crate::settings::{
-    pdf_sample_pages, PdfPageAudit, PdfPageObservation, SourceGuardKind, OCR_BACKEND,
-    OCR_RANGE_LABEL,
-};
 use crate::settings::{
     require_range as validate_range, require_source_version, validate_text_window,
 };
 use crate::settings::{OfficeParseProfile, Validate};
+pub use crate::settings::{PdfPageAudit, PdfPageObservation, SourceGuardKind, OCR_RANGE_LABEL};
 use serde::{Deserialize, Serialize};
 
 mod content_audit;
 pub use content_audit::{
     AuditTextBuilder, ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange,
-    SourceRangeUnit,
+    SourceRangeUnit, MAX_AUDIT_BYTES, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT,
+    MAX_RANGE_LABEL_CHARS, MAX_READ_RANGES,
 };
 
 pub const OCR_PAGES_PER_FILE: u64 = 3;
@@ -80,15 +78,24 @@ impl ParserBackend {
         }
     }
 
-    pub fn supports(self, extension: &str) -> bool {
-        match self {
-            Self::LightTextV2 => matches!(extension, ".txt" | ".md" | ".csv" | ".json" | ".log"),
-            Self::RustOfficeOxideV2 => matches!(extension, ".docx" | ".pptx"),
-            Self::RustXlsxBoundedV2 => extension == ".xlsx",
-            Self::RustXlsCalamineV3 => extension == ".xls",
-            Self::RustPdfiumV3 => extension == ".pdf",
-            Self::RustLegacyOfficeV3 => matches!(extension, ".doc" | ".ppt"),
+    pub fn for_extension(extension: &str, legacy_enabled: bool) -> Option<Self> {
+        match extension {
+            ".txt" | ".md" | ".csv" | ".json" | ".log" => Some(Self::LightTextV2),
+            ".docx" | ".pptx" => Some(Self::RustOfficeOxideV2),
+            ".xlsx" => Some(Self::RustXlsxBoundedV2),
+            ".xls" => Some(Self::RustXlsCalamineV3),
+            ".pdf" => Some(Self::RustPdfiumV3),
+            ".doc" | ".ppt" if legacy_enabled => Some(Self::RustLegacyOfficeV3),
+            _ => None,
         }
+    }
+
+    pub fn supports(self, extension: &str) -> bool {
+        Self::for_extension(extension, true) == Some(self)
+    }
+
+    pub fn is_legacy_extension(extension: &str) -> bool {
+        Self::RustLegacyOfficeV3.supports(extension)
     }
 
     pub const fn lane(self) -> WorkerLane {
@@ -150,7 +157,7 @@ impl ParserLimits {
     }
 }
 
-fn validate_selected_pages(pages: &[u64], max_pages: u64) -> Result<(), String> {
+pub fn validate_selected_pages(pages: &[u64], max_pages: u64) -> Result<(), String> {
     if pages.is_empty()
         || pages.len() as u64 > max_pages
         || pages.contains(&0)

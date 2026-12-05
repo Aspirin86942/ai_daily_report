@@ -1,5 +1,5 @@
 use crate::office::parts::{
-    attr_value, is_local_name, unescape_general_ref, unescape_text, MAX_XML_DEPTH,
+    attr_value, unescape_text, MAX_CELL_BYTES, MAX_ROW_BYTES, MAX_XML_DEPTH,
 };
 use quick_xml::errors::SyntaxError;
 use quick_xml::events::{BytesStart, Event};
@@ -42,8 +42,6 @@ enum CellField {
 }
 
 const MAX_TEXT_BYTES: usize = 128 * 1024;
-const MAX_CELL_XML_BYTES: u64 = 1024 * 1024;
-const MAX_ROW_XML_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Sample cheap XML events together. Large tokens and completed rows still
 /// check the wall clock before decoding or emitting evidence.
@@ -129,7 +127,7 @@ fn visit_directory(
     xml.reader.config_mut().trim_text(true);
     while let Some(event) = xml.next(|_| false)? {
         match event {
-            Event::Start(e) | Event::Empty(e) if is_local_name(e.name().as_ref(), tag) => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == tag => {
                 if !visit(e)? {
                     return Ok(false);
                 }
@@ -258,7 +256,7 @@ pub(super) fn visit_sheet_rows(
         let Some(event) = xml
             .next(|event| {
                 matches!(event, Event::Eof)
-                    || matches!(event, Event::End(e) if is_local_name(e.name().as_ref(), b"row"))
+                    || matches!(event, Event::End(e) if e.local_name().as_ref() == b"row")
             })
             .map_err(|e| format!("worksheet XML error: {e}"))?
         else {
@@ -267,14 +265,14 @@ pub(super) fn visit_sheet_rows(
         let end = xml.reader.buffer_position();
         if current_cell
             .as_ref()
-            .is_some_and(|cell| end - cell.start > MAX_CELL_XML_BYTES)
-            || (current_row.is_some() && end - row_start > MAX_ROW_XML_BYTES)
+            .is_some_and(|cell| end - cell.start > MAX_CELL_BYTES as u64)
+            || (current_row.is_some() && end - row_start > MAX_ROW_BYTES as u64)
         {
             skip_row = true;
         }
         let empty = matches!(event, Event::Empty(_));
         match event {
-            Event::Start(e) | Event::Empty(e) if is_local_name(e.name().as_ref(), b"row") => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"row" => {
                 if read_count >= row_limit {
                     truncated = true;
                     break;
@@ -297,7 +295,7 @@ pub(super) fn visit_sheet_rows(
                 last_column = 0;
                 current_row = (!empty).then(Vec::new);
             }
-            Event::End(e) if is_local_name(e.name().as_ref(), b"row") => {
+            Event::End(e) if e.local_name().as_ref() == b"row" => {
                 if let Some(row) = current_row.take() {
                     truncated |= skip_row;
                     if !skip_row && !row.is_empty() && !sink(current_row_number, row)? {
@@ -306,7 +304,7 @@ pub(super) fn visit_sheet_rows(
                 }
             }
             Event::Start(e) | Event::Empty(e)
-                if is_local_name(e.name().as_ref(), b"c") && current_row.is_some() =>
+                if e.local_name().as_ref() == b"c" && current_row.is_some() =>
             {
                 let column_index = if let Some(address) = attr_value(&e, b"r")? {
                     let (column, row) =
@@ -338,7 +336,7 @@ pub(super) fn visit_sheet_rows(
                     });
                 }
             }
-            Event::End(e) if is_local_name(e.name().as_ref(), b"c") => {
+            Event::End(e) if e.local_name().as_ref() == b"c" => {
                 if let (Some(cell), Some(row)) = (current_cell.take(), current_row.as_mut()) {
                     if cell.capture && !skip_row {
                         let column = cell.column_index;
@@ -417,12 +415,10 @@ pub(super) fn vertical_sum_formula(formula: &str, row: u64) -> bool {
 fn append_text(target: &mut String, event: Event<'_>) -> Result<bool, String> {
     let text = match event {
         Event::Text(ref text) if text.len() > MAX_TEXT_BYTES => return Ok(false),
-        Event::Text(text) => unescape_text(&text)?,
         Event::GeneralRef(reference) if reference.len() > 32 => {
             return Err("invalid XML reference".into())
         }
-        Event::GeneralRef(reference) => unescape_general_ref(&reference)?,
-        _ => unreachable!("text event"),
+        event => unescape_text(event)?,
     };
     if target.len() + text.len() > MAX_TEXT_BYTES {
         return Ok(false);
@@ -473,15 +469,15 @@ pub(super) fn read_string_table(
         else {
             return Ok((result, true));
         };
-        if in_si && xml.reader.buffer_position() - string_start > MAX_CELL_XML_BYTES {
+        if in_si && xml.reader.buffer_position() - string_start > MAX_CELL_BYTES as u64 {
             skip_string = true;
         }
         match event {
-            Event::Empty(e) if is_local_name(e.name().as_ref(), b"si") => {
+            Event::Empty(e) if e.local_name().as_ref() == b"si" => {
                 result.insert(current_index, String::new());
                 current_index += 1;
             }
-            Event::Start(e) if is_local_name(e.name().as_ref(), b"si") => {
+            Event::Start(e) if e.local_name().as_ref() == b"si" => {
                 if in_si {
                     return Err("nested XLSX shared string".into());
                 }
@@ -490,7 +486,7 @@ pub(super) fn read_string_table(
                 skip_string = false;
                 current_text.clear();
             }
-            Event::End(e) if is_local_name(e.name().as_ref(), b"si") => {
+            Event::End(e) if e.local_name().as_ref() == b"si" => {
                 if skip_string {
                     limited = true;
                 } else {
@@ -499,10 +495,10 @@ pub(super) fn read_string_table(
                 current_index += 1;
                 in_si = false;
             }
-            Event::Start(e) if is_local_name(e.name().as_ref(), b"t") && in_si => {
+            Event::Start(e) if e.local_name().as_ref() == b"t" && in_si => {
                 in_text = true;
             }
-            Event::End(e) if is_local_name(e.name().as_ref(), b"t") => {
+            Event::End(e) if e.local_name().as_ref() == b"t" => {
                 in_text = false;
             }
             event @ (Event::Text(_) | Event::GeneralRef(_)) if in_si && in_text && !skip_string => {

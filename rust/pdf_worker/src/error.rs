@@ -1,4 +1,8 @@
-use daily_parsers::{contract::WorkerDiagnostic, pdf_wire::InspectAndExtract};
+use daily_parsers::{
+    contract::WorkerDiagnostic,
+    pdf_wire::{InspectAndExtract, FPDF_ERR_FORMAT, FPDF_ERR_PASSWORD},
+    settings::{DiagnosticStage, ErrorCode},
+};
 use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
 
 #[derive(Debug, thiserror::Error)]
@@ -7,9 +11,9 @@ pub(super) enum PdfError {
     Library(#[from] std::io::Error),
     #[error("PDF_PARSE_FAILED: {0}")]
     Native(#[from] PdfiumError),
-    #[error("FPDF_ERR_FORMAT")]
+    #[error("{FPDF_ERR_FORMAT}")]
     InvalidPdf,
-    #[error("FPDF_ERR_PASSWORD")]
+    #[error("{FPDF_ERR_PASSWORD}")]
     Protected,
     #[error("PDF source could not be read")]
     SourceIo,
@@ -58,22 +62,29 @@ impl PdfError {
 
     pub(super) fn diagnostic(&self, request: &InspectAndExtract) -> WorkerDiagnostic {
         let (code, retryable) = match self {
-            Self::Protected => ("PDF_PROTECTED", false),
-            Self::SourceIo => ("PARSER_START_FAILED", true),
-            Self::SourceChanged => ("SOURCE_VERSION_CHANGED", true),
-            Self::TooLarge => ("FILE_TOO_LARGE", false),
-            Self::Request | Self::Pages => ("PARSER_INVALID_PAYLOAD", false),
-            Self::Timeout => ("PARSER_TIMEOUT", true),
-            Self::OcrIneligible => ("PARSER_INVALID_PAYLOAD", false),
+            Self::Protected => (ErrorCode::PdfProtected, false),
+            Self::SourceIo => (ErrorCode::ParserStartFailed, true),
+            Self::SourceChanged => (ErrorCode::SourceVersionChanged, true),
+            Self::TooLarge => (ErrorCode::FileTooLarge, false),
+            Self::Request | Self::Pages | Self::OcrIneligible => {
+                (ErrorCode::ParserInvalidPayload, false)
+            }
+            Self::Timeout => (ErrorCode::ParserTimeout, true),
             #[cfg(feature = "ocr")]
-            Self::OcrLimits => ("PARSER_INVALID_PAYLOAD", false),
-            _ => ("PARSER_FAILED", false),
+            Self::OcrLimits => (ErrorCode::ParserInvalidPayload, false),
+            _ => (ErrorCode::ParserFailed, false),
         };
         WorkerDiagnostic {
-            error_code: code.into(),
+            error_code: code.as_str().into(),
             message: self.to_string(),
             retryable,
-            stage: if retryable { "process" } else { "parse" }.into(),
+            stage: if retryable {
+                DiagnosticStage::Process
+            } else {
+                DiagnosticStage::Parse
+            }
+            .as_str()
+            .into(),
             file_path: Some(request.parse.file_path.clone()),
             backend: Some(request.parse.backend.as_str().into()),
         }

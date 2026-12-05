@@ -59,7 +59,7 @@ impl ModelTransport for Model {
 
 fn install_pdf_worker(program_dir: &Path) {
     let worker = worker_path::pdf_worker();
-    fs::copy(&worker, program_dir.join("ai-daily-pdf-worker.exe")).unwrap();
+    fs::copy(&worker, program_dir.join(worker.file_name().unwrap())).unwrap();
     fs::copy(
         worker.with_file_name("pdfium.dll"),
         program_dir.join("pdfium.dll"),
@@ -575,7 +575,9 @@ fn reloaded_configuration_uses_the_adjacent_pdf_worker_for_daily_evidence() {
     let config = AppConfig::load_with_env(f._dir.path(), None, &BTreeMap::new()).unwrap();
     assert_eq!(
         config.pdf_worker_path,
-        config.program_dir.join("ai-daily-pdf-worker.exe")
+        config
+            .program_dir
+            .join(worker_path::pdf_worker().file_name().unwrap())
     );
     drop(f.app);
     f.app = App::open(config, Utc::now()).unwrap();
@@ -1446,7 +1448,9 @@ fn material_checkpoint_resumes_before_selection_and_replays_the_committed_reques
     .unwrap();
     assert_eq!(
         config.pdf_worker_path,
-        config.program_dir.join("ai-daily-pdf-worker.exe")
+        config
+            .program_dir
+            .join(worker_path::pdf_worker().file_name().unwrap())
     );
     drop(app);
     let mut f = Fixture {

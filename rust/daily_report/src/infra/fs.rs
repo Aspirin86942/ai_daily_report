@@ -1,20 +1,11 @@
 use crate::ReportError;
 use std::{
-    borrow::Cow,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-pub fn strip_verbatim_prefix(text: &str) -> Cow<'_, str> {
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        Cow::Owned(format!(r"\\{rest}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        Cow::Borrowed(rest)
-    } else {
-        Cow::Borrowed(text)
-    }
-}
+pub use daily_parsers::discovery::strip_verbatim_prefix;
 
 pub fn display_path(path: &Path) -> String {
     strip_verbatim_prefix(&path.to_string_lossy()).into_owned()
@@ -73,12 +64,12 @@ pub fn read_bounded_bytes(
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit {
-        return Err(ReportError::new(limit_code, "维护材料超过读取上限"));
+        return Err(ReportError::new(limit_code, "文件超过读取上限"));
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(ReportError::new(limit_code, "维护材料超过读取上限"));
+        return Err(ReportError::new(limit_code, "文件超过读取上限"));
     }
     Ok(bytes)
 }

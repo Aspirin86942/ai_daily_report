@@ -17,7 +17,7 @@ pub(super) fn parse<R: Read + Seek>(
     let limits = request.limits;
     let include_notes = limits.pptx_include_notes;
     let word = format == ".docx";
-    let package = ooxml::bounded_document(zip, &mut parts, word, include_notes)?;
+    let (package, main) = ooxml::bounded_document(zip, &mut parts, word, include_notes)?;
     // The stored XML makes the native reader charge its decoded bytes on
     // repeated visits to a part.
     let reader = parts::CheckedReader::new(package, request.deadline);
@@ -37,8 +37,8 @@ pub(super) fn parse<R: Read + Seek>(
             .iter()
             .any(|e| matches!(e, BlockElement::Table(_)))
         {
-            let (captions, incomplete) =
-                captions::read(zip, &docx, &mut parts).unwrap_or_else(|| (BTreeMap::new(), true));
+            let (captions, incomplete) = captions::read(zip, main.as_str(), &docx, &mut parts)
+                .unwrap_or_else(|| (BTreeMap::new(), true));
             bounded |= incomplete;
             captions
         } else {
@@ -162,7 +162,7 @@ pub(super) fn parse<R: Read + Seek>(
             .iter()
             .take(limits.pptx_max_slides as usize)
             .any(|s| charts::may_have_chart(&s.shapes))
-            .then(|| charts::SlideCharts::open(zip, parts))
+            .then(|| charts::SlideCharts::open(zip, main, parts))
             .flatten();
         if !include_notes {
             for slide in pptx.slides.iter_mut().take(limits.pptx_max_slides as usize) {

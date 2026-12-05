@@ -2,13 +2,13 @@
 
 use crate::{
     contract::{
-        ClassifyResult, ClassifyStatus, ParseRequest, ParseResult, ParserBackend, ParserLimits,
-        SourceRangeUnit, WorkerDiagnostic, OCR_RANGE_LABEL,
+        ClassifyResult, ClassifyStatus, ParseRequest, ParseResult, ParsedContentAudit,
+        ParserBackend, ParserLimits, SourceRangeUnit, WorkerDiagnostic, MAX_AUDIT_BYTES,
+        OCR_RANGE_LABEL,
     },
-    settings::{pdf_sample_pages, require_range, validate_pdf_policy, SourceGuardKind},
+    settings::{pdf_sample_pages, require_range, validate_pdf_policy, ErrorCode, SourceGuardKind},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -20,8 +20,8 @@ pub const PDF_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_REQUEST_FRAME: usize = 512 * 1024;
 const MAX_RESPONSE_FRAME: usize = 64 * 1024 * 1024;
 const HELLO_FRAME_LIMIT: usize = 16 * 1024;
-const MAX_CONTENT_AUDIT_BYTES: usize = 256 * 1024;
-const SOURCE_GUARD_DOMAIN: &[u8] = b"source-guard-v2\0";
+pub const FPDF_ERR_FORMAT: &str = "FPDF_ERR_FORMAT";
+pub const FPDF_ERR_PASSWORD: &str = "FPDF_ERR_PASSWORD";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,12 +32,7 @@ pub struct PdfSourceGuard {
 
 impl PdfSourceGuard {
     fn valid(&self) -> bool {
-        self.kind != SourceGuardKind::Unavailable
-            && self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        self.kind != SourceGuardKind::Unavailable && crate::valid_sha256(&self.sha256)
     }
 }
 
@@ -75,10 +70,9 @@ impl InspectAndExtract {
         self.parse.validate()?;
         require_range(self.inspect_max_pages, 1, 10_000, "inspect_max_pages")?;
         validate_pdf_policy(&self.policy_version)?;
-        if !std::path::Path::new(&self.parse.file_path).is_absolute()
-            || self
-                .inspect_timeout_ms
-                .is_some_and(|ms| !(1..=3_600_000).contains(&ms))
+        if self
+            .inspect_timeout_ms
+            .is_some_and(|ms| !(1..=3_600_000).contains(&ms))
             || self
                 .expected_source_guard
                 .as_ref()
@@ -144,9 +138,13 @@ pub enum PdfNegativeKind {
 impl PdfNegativeKind {
     /// Match the PDFium error code and message. Callers validate the diagnostic fields.
     pub fn from_diagnostic(error: &WorkerDiagnostic) -> Option<Self> {
-        match (error.error_code.as_str(), error.message.as_str()) {
-            ("PARSER_FAILED", "FPDF_ERR_FORMAT") => Some(Self::InvalidPdf),
-            ("PDF_PROTECTED", "FPDF_ERR_PASSWORD") => Some(Self::Protected),
+        match error.message.as_str() {
+            FPDF_ERR_FORMAT if error.error_code == ErrorCode::ParserFailed.as_str() => {
+                Some(Self::InvalidPdf)
+            }
+            FPDF_ERR_PASSWORD if error.error_code == ErrorCode::PdfProtected.as_str() => {
+                Some(Self::Protected)
+            }
             _ => None,
         }
     }
@@ -278,18 +276,41 @@ fn validate_extraction(
         .evidence_audit
         .as_ref()
         .ok_or("missing PDF extraction audit")?;
-    let pages = request.extraction_pages(page_count, first_text_page);
     let units = audit
         .content_units
         .as_ref()
         .ok_or("missing PDF source ranges")?;
-    let ranges = audit
+    if units.iter().any(|unit| unit.ranges.is_empty()) {
+        return Err("PDF extraction source range is outside the requested pages".into());
+    }
+    validate_extraction_ranges(
+        audit,
+        &request.extraction_pages(page_count, first_text_page),
+        page_count,
+        label,
+    )
+}
+
+/// Validate the page and label of every recorded read and emitted source range.
+pub fn validate_extraction_ranges(
+    audit: &ParsedContentAudit,
+    pages: &[u64],
+    page_count: u64,
+    label: Option<&str>,
+) -> Result<(), String> {
+    let pages: std::collections::HashSet<_> = pages.iter().copied().collect();
+    if audit
         .read_ranges
         .iter()
         .flatten()
-        .chain(units.iter().flat_map(|unit| &unit.ranges));
-    if units.iter().any(|unit| unit.ranges.is_empty())
-        || ranges.into_iter().any(|range| {
+        .chain(
+            audit
+                .content_units
+                .iter()
+                .flatten()
+                .flat_map(|unit| &unit.ranges),
+        )
+        .any(|range| {
             range.unit != SourceRangeUnit::PdfPage
                 || range.label.as_deref() != label
                 || range.start.checked_add(1) != Some(range.end)
@@ -341,11 +362,7 @@ impl PdfCommand {
             } if request.extract => excerpt_max_chars.min(10_000_000) as usize,
             _ => 0,
         };
-        let content_audit = if chars == 0 {
-            0
-        } else {
-            MAX_CONTENT_AUDIT_BYTES
-        };
+        let content_audit = if chars == 0 { 0 } else { MAX_AUDIT_BYTES };
         // One JSON scalar can require six bytes. The path and page observations
         // are outside ParsedContentAudit and have their own request bounds.
         let content = 6 * chars;
@@ -444,104 +461,13 @@ pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
     let mut file = options.open(&path)?;
-    if reader_sha256(&mut file)? != pinned_pdfium_sha256() {
+    if crate::reader_sha256(&mut file)? != pinned_pdfium_sha256() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "PDFIUM_VERSION_MISMATCH",
         ));
     }
     Ok((path, file))
-}
-
-pub use crate::reader_sha256;
-
-#[cfg(windows)]
-pub fn file_identity_sha256(file: &File) -> Option<(SourceGuardKind, String)> {
-    use std::{mem::size_of_val, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO,
-    };
-
-    let mut summary = BY_HANDLE_FILE_INFORMATION::default();
-    let mut id = FILE_ID_INFO::default();
-    let mut basic = FILE_BASIC_INFO::default();
-    let handle = file.as_raw_handle();
-    // The file owns the live handle and each output has the Win32 layout for its query.
-    let known = unsafe {
-        GetFileInformationByHandle(handle, &mut summary) != 0
-            && GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                (&raw mut id).cast(),
-                size_of_val(&id) as u32,
-            ) != 0
-            && GetFileInformationByHandleEx(
-                handle,
-                FileBasicInfo,
-                (&raw mut basic).cast(),
-                size_of_val(&basic) as u32,
-            ) != 0
-    };
-    let identifier = id.FileId.Identifier;
-    if !known
-        || summary.dwVolumeSerialNumber == 0
-        || identifier == [0; 16]
-        || basic.LastWriteTime <= 0
-        || basic.ChangeTime <= 0
-    {
-        return None;
-    }
-    let size = (u64::from(summary.nFileSizeHigh) << 32) | u64::from(summary.nFileSizeLow);
-    Some(metadata_guard(
-        SourceGuardKind::WindowsFileIdChangeTimeV1,
-        &[
-            &summary.dwVolumeSerialNumber.to_le_bytes(),
-            &identifier,
-            &size.to_le_bytes(),
-            &basic.LastWriteTime.to_le_bytes(),
-            &basic.ChangeTime.to_le_bytes(),
-        ],
-    ))
-}
-
-#[cfg(unix)]
-pub fn file_identity_sha256(file: &File) -> Option<(SourceGuardKind, String)> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = file.metadata().ok()?;
-    let mtime = u128::try_from(metadata.mtime()).ok()? * 1_000_000_000
-        + u128::try_from(metadata.mtime_nsec()).ok()?;
-    let ctime = u128::try_from(metadata.ctime()).ok()? * 1_000_000_000
-        + u128::try_from(metadata.ctime_nsec()).ok()?;
-    if metadata.dev() == 0 || metadata.ino() == 0 || mtime == 0 || ctime == 0 {
-        return None;
-    }
-    Some(metadata_guard(
-        SourceGuardKind::UnixInodeCtimeV1,
-        &[
-            &metadata.dev().to_le_bytes(),
-            &metadata.ino().to_le_bytes(),
-            &metadata.size().to_le_bytes(),
-            &mtime.to_le_bytes(),
-            &ctime.to_le_bytes(),
-        ],
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn file_identity_sha256(_: &File) -> Option<(SourceGuardKind, String)> {
-    None
-}
-
-#[cfg(any(unix, windows))]
-fn metadata_guard(kind: SourceGuardKind, fields: &[&[u8]]) -> (SourceGuardKind, String) {
-    let mut hasher = Sha256::new();
-    hasher.update(SOURCE_GUARD_DOMAIN);
-    for field in fields {
-        hasher.update(field);
-    }
-    (kind, crate::hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -654,7 +580,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
         let maximum = business_request(10_000_000, true).response_frame_limit();
-        assert!(maximum >= 60_000_000 + MAX_CONTENT_AUDIT_BYTES);
+        assert!(maximum >= 60_000_000 + MAX_AUDIT_BYTES);
         assert!(maximum <= MAX_RESPONSE_FRAME);
     }
 

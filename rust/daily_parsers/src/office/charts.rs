@@ -1,5 +1,7 @@
-use crate::contract::{AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit};
-use crate::office::parts::{self, attr_value, unescape_general_ref, unescape_text};
+use crate::contract::{
+    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_RANGE_LABEL_CHARS,
+};
+use crate::office::parts::{self, attr_value, unescape_text};
 use office_oxide::core::opc::PartName;
 use office_oxide::core::relationships::{rel_types, Relationships, TargetMode};
 use office_oxide::pptx::{GraphicContent, Shape};
@@ -14,6 +16,14 @@ const CHART: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DRAWING: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/main";
 const SLIDE: &[u8] = b"http://schemas.openxmlformats.org/presentationml/2006/main";
 const LINK: &[u8] = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+const CHART_ROLES: &[(&str, &str)] = &[
+    ("cat", "类别"),
+    ("xVal", "X"),
+    ("val", "缓存值"),
+    ("yVal", "Y"),
+    ("bubbleSize", "气泡大小"),
+];
 
 pub(super) fn may_have_chart(shapes: &[Shape]) -> bool {
     shapes.iter().any(|s| match s {
@@ -43,8 +53,11 @@ fn target(links: &Relationships, id: &str, kind: &str, source: &PartName) -> Opt
 }
 
 impl<'a, R: Read + Seek> SlideCharts<'a, R> {
-    pub fn open(zip: &'a mut ZipArchive<R>, mut parts: parts::PartBudget) -> Option<Self> {
-        let presentation = parts.main_part(zip)?;
+    pub fn open(
+        zip: &'a mut ZipArchive<R>,
+        presentation: PartName,
+        mut parts: parts::PartBudget,
+    ) -> Option<Self> {
         let xml = parts.complete(zip, &presentation.rels_path(), 1024 * 1024)?;
         let links = Relationships::parse(&xml).ok()?;
         Some(Self {
@@ -87,7 +100,7 @@ impl<'a, R: Read + Seek> SlideCharts<'a, R> {
                 continue;
             };
             let label = format!("{}#{} → {}", slide.as_str(), frame, part.as_str());
-            if label.chars().count() > 512 {
+            if label.chars().count() > MAX_RANGE_LABEL_CHARS {
                 limited = true;
                 continue;
             }
@@ -245,13 +258,7 @@ impl Series {
         let mut limited = false;
         for (index, fields) in &self.points {
             let mut line = format!("{prefix}，点 {index}");
-            for (key, label) in [
-                ("cat", "类别"),
-                ("xVal", "X"),
-                ("val", "缓存值"),
-                ("yVal", "Y"),
-                ("bubbleSize", "气泡大小"),
-            ] {
+            for &(key, label) in CHART_ROLES {
                 if let Some(v) = fields.get(key) {
                     line.push_str(&format!("，{label} {}", v.raw));
                     let cached_format = self.formats.get(key);
@@ -331,50 +338,50 @@ fn render_chart(
                     .last()
                     .is_some_and(|v| matches!(v.as_str(), "v" | "formatCode")) =>
             {
-                let text = match ev {
-                    Event::Text(e) => unescape_text(&e),
-                    Event::GeneralRef(e) => unescape_general_ref(&e),
-                    _ => unreachable!(),
-                }
-                .ok()?;
-                value.push_str(&text);
+                value.push_str(&unescape_text(ev).ok()?);
             }
             Event::End(_) => {
-                let tags: Vec<_> = path.iter().map(String::as_str).collect();
-                if let ["chartSpace", "chart", "plotArea", plot, "ser", tail @ ..] = tags.as_slice()
-                {
-                    if plot.ends_with("Chart") {
+                if let [space, chart, area, plot, ser, tail @ ..] = path.as_slice() {
+                    if space == "chartSpace"
+                        && chart == "chart"
+                        && area == "plotArea"
+                        && plot.ends_with("Chart")
+                        && ser == "ser"
+                    {
                         match tail {
                             [] => {
                                 ordinal += 1;
                                 limited |= series.emit(plot, ordinal, out, range);
                                 series = Series::default();
                             }
-                            ["tx", "v"] | ["tx", "strRef", "strCache", "pt", "v"] => {
+                            tags if tags == ["tx", "v"]
+                                || tags == ["tx", "strRef", "strCache", "pt", "v"] =>
+                            {
                                 series.name = value.clone()
                             }
-                            [role, "numRef", "numCache", "formatCode"]
-                            | [role, "numLit", "formatCode"]
-                                if matches!(
-                                    *role,
-                                    "cat" | "val" | "xVal" | "yVal" | "bubbleSize"
-                                ) =>
+                            [role, trail @ ..]
+                                if CHART_ROLES.iter().any(|&(key, _)| key == role)
+                                    && (trail == ["numRef", "numCache", "formatCode"]
+                                        || trail == ["numLit", "formatCode"]) =>
                             {
                                 series
                                     .formats
-                                    .insert((*role).into(), std::mem::take(&mut value));
+                                    .insert(role.clone(), std::mem::take(&mut value));
                             }
                             [role, trail @ ..]
-                                if matches!(
-                                    *role,
-                                    "cat" | "val" | "xVal" | "yVal" | "bubbleSize"
-                                ) && matches!(
-                                    trail,
-                                    ["numRef", "numCache", "pt", "v"]
-                                        | ["strRef", "strCache", "pt", "v"]
-                                        | ["numLit" | "strLit", "pt", "v"]
-                                        | ["multiLvlStrRef", "multiLvlStrCache", "lvl", "pt", "v"]
-                                ) =>
+                                if CHART_ROLES.iter().any(|&(key, _)| key == role)
+                                    && (trail == ["numRef", "numCache", "pt", "v"]
+                                        || trail == ["strRef", "strCache", "pt", "v"]
+                                        || trail == ["numLit", "pt", "v"]
+                                        || trail == ["strLit", "pt", "v"]
+                                        || trail
+                                            == [
+                                                "multiLvlStrRef",
+                                                "multiLvlStrCache",
+                                                "lvl",
+                                                "pt",
+                                                "v",
+                                            ]) =>
                             {
                                 if let Some(index) = point {
                                     if series.points.len() < 4096
@@ -384,7 +391,7 @@ fn render_chart(
                                             .points
                                             .entry(index)
                                             .or_default()
-                                            .entry((*role).into())
+                                            .entry(role.clone())
                                             .or_default();
                                         if !field.raw.is_empty() {
                                             field.raw.push_str(" / ");

@@ -10,7 +10,7 @@ use crate::ReportError;
 use daily_parsers::{
     contract::{ClassifyResult, ClassifyStatus, ParserBackend, OCR_PAGES_PER_FILE},
     pdf_wire::PdfNegativeKind,
-    settings::{NormalizedScannerSettings, ParseStatus, RefillRoundAudit},
+    settings::{ErrorCode, NormalizedScannerSettings, ParseStatus, RefillRoundAudit},
 };
 use std::{
     collections::VecDeque,
@@ -692,7 +692,7 @@ impl<'a> Scheduler<'a> {
                             .unwrap_or_else(|_| {
                                 Completed::new(parse::failed(
                                     file,
-                                    "PARSER_FAILED",
+                                    ErrorCode::ParserFailed,
                                     "parser task panicked".into(),
                                     true,
                                 ))
@@ -991,7 +991,7 @@ fn refunded_pages(pages: u64, result: &Completed) -> u64 {
 fn deadline_outcome(file: &Candidate) -> Outcome {
     parse::failed(
         file,
-        "STAGE_DEADLINE_EXHAUSTED",
+        ErrorCode::StageDeadlineExhausted,
         "scan dispatch deadline reached".into(),
         true,
     )

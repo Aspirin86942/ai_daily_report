@@ -1,6 +1,7 @@
 //! Stable first-excerpt opportunities, followed by bounded depth rounds.
 use daily_parsers::contract::{
     ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,
+    MAX_AUDIT_BYTES, MAX_CONTENT_UNITS,
 };
 use std::{
     borrow::Cow,
@@ -103,16 +104,6 @@ impl Piece<'_> {
             ranges: self.ranges.to_vec(),
         }
     }
-}
-
-fn useful(kind: ContentUnitKind) -> bool {
-    !matches!(
-        kind,
-        ContentUnitKind::Heading
-            | ContentUnitKind::TableHeader
-            | ContentUnitKind::Unit
-            | ContentUnitKind::Placeholder
-    )
 }
 
 fn splittable_prose(unit: &ContentUnit) -> bool {
@@ -344,16 +335,16 @@ fn bundles<'a>(
     pieces: &'a [Piece<'a>],
     constrained: bool,
 ) -> VecDeque<Block<'a>> {
-    let last_fact = pieces.iter().rposition(|p| useful(p.kind));
+    let last_fact = pieces.iter().rposition(|p| p.kind.is_usable());
     let ordinary = matches!(item.extension, ".txt" | ".md");
-    let first_fact = pieces.iter().position(|p| useful(p.kind));
+    let first_fact = pieces.iter().position(|p| p.kind.is_usable());
     let middle_section = pieces
         .windows(2)
         .enumerate()
         .filter(|(_, pair)| {
             pair[0].kind == ContentUnitKind::Heading
                 && !pair[0].ranges.is_empty()
-                && useful(pair[1].kind)
+                && pair[1].kind.is_usable()
         })
         .map(|(i, _)| i + 1)
         .min_by_key(|&i| i.abs_diff(pieces.len() / 2));
@@ -390,7 +381,7 @@ fn bundles<'a>(
                 }
             }
         }
-        if !useful(piece.kind) {
+        if !piece.kind.is_usable() {
             if piece.kind == ContentUnitKind::Placeholder {
                 continue;
             }
@@ -559,7 +550,7 @@ impl Selection {
                     let unit = piece.mapped(index + 1, through + separator as u64);
                     bytes +=
                         separator + serde_json::to_vec(&unit).expect("serializable unit").len();
-                    if bytes > 256 * 1024 {
+                    if bytes > MAX_AUDIT_BYTES {
                         return false;
                     }
                     through = unit.text_end;
@@ -619,7 +610,8 @@ impl Selection {
             let first = usize::from(self.unit_count == 0);
             let fits = |context: &[&Piece], reuse: usize| {
                 facts_cost + charged(&context[reuse..]) <= budget.saturating_add(first)
-                    && self.unit_count + block.facts.len() + context.len() - reuse <= 512
+                    && self.unit_count + block.facts.len() + context.len() - reuse
+                        <= MAX_CONTENT_UNITS
             };
             if !fits(context, reuse) && context.first().is_some_and(|p| preview_heading(p)) {
                 context = &context[1..];

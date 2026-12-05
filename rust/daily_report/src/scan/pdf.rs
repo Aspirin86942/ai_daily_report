@@ -2,10 +2,11 @@
 
 use daily_parsers::{
     pdf_wire::{
-        open_pinned_pdfium, pinned_pdfium_sha256, read_frame, reader_sha256, write_frame,
-        InspectAndExtract, PdfCommand, PdfReply, PdfRequestFrame, PdfResponse, PdfResponseFrame,
-        PdfWorkerHello, MAX_REQUEST_FRAME, PDF_PROTOCOL_VERSION,
+        open_pinned_pdfium, pinned_pdfium_sha256, read_frame, write_frame, InspectAndExtract,
+        PdfCommand, PdfReply, PdfRequestFrame, PdfResponse, PdfResponseFrame, PdfWorkerHello,
+        MAX_REQUEST_FRAME, PDF_PROTOCOL_VERSION,
     },
+    reader_sha256,
     settings::NormalizedScannerSettings,
     OCR_AVAILABLE, PARSER_CONTENT_IDENTITY,
 };
@@ -45,14 +46,11 @@ pub(crate) struct PdfWorkerIdentity {
     pub pdfium_sha256: String,
 }
 
-pub fn pdf_worker_path() -> io::Result<PathBuf> {
-    let executable = std::env::current_exe()?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| io::Error::other("application executable directory missing"))?;
-    let name = format!("ai-daily-pdf-worker{}", std::env::consts::EXE_SUFFIX);
-    Ok(directory.join(name))
-}
+pub(crate) const PDF_WORKER_FILENAME: &str = if std::env::consts::EXE_SUFFIX.is_empty() {
+    "ai-daily-pdf-worker"
+} else {
+    "ai-daily-pdf-worker.exe"
+};
 
 pub(crate) fn pdf_worker_identity(worker_path: &Path) -> Result<PdfWorkerIdentity, PdfClientError> {
     let path = worker_path.canonicalize().map_err(PdfClientError::Start)?;

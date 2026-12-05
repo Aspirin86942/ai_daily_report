@@ -1,15 +1,18 @@
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use glob::Pattern;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTimeError, UNIX_EPOCH};
 
 mod access;
+mod file_identity;
 mod walk;
 use access::EntryAccess;
+pub use file_identity::file_identity_sha256;
 
 /// Metadata-only recheck before opening an admitted source's data stream.
 pub fn local_candidate_is_readable(path: &Path, root: &Path) -> bool {
@@ -47,16 +50,6 @@ pub struct DiscoveredFileOut {
     pub modified_at: String,
     pub size_bytes: u64,
     pub source_version: String,
-    /// Engine-owned SourceGuardV2 wire kind, filled by the scanner core right
-    /// after discovery (the discovery crate cannot depend on the core guard
-    /// module). `windows_file_id_change_time_v1 | unix_inode_ctime_v1 |
-    /// content_sha256_v1 | unavailable`; null means the guard is not produced
-    /// yet (pre-wiring) and never for a full-v2 discovery file.
-    #[serde(default)]
-    pub source_guard_kind: Option<String>,
-    /// Engine-owned SourceGuardV2 SHA-256; null when the kind is unavailable.
-    #[serde(default)]
-    pub source_guard_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,7 +59,6 @@ pub enum DiscoveryIssueKind {
     Metadata,
     ModifiedTime,
     Canonicalize,
-    SourceVersion,
     AbsolutePath,
     Alias,
     LinkExcluded,
@@ -235,8 +227,6 @@ fn discover_files_report(
                 .to_string(),
             size_bytes,
             source_version: build_source_version(mtime_ns, size_bytes),
-            source_guard_kind: None,
-            source_guard_sha256: None,
         });
         Ok(())
     };
@@ -475,18 +465,18 @@ fn contract_path_string(path: &Path) -> String {
     }
 }
 
-pub fn normalize_contract_path_text(value: &str) -> String {
-    if let Some(stripped) = value.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{stripped}");
+pub fn strip_verbatim_prefix(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(text)
     }
-    if let Some(stripped) = value.strip_prefix(r"\\?\") {
-        return stripped.to_string();
-    }
-    value.to_string()
 }
 
-pub fn bootstrap_file_identity(resolved_path: &Path) -> String {
-    bootstrap_file_identity_from_text(&contract_path_string(resolved_path))
+pub fn normalize_contract_path_text(value: &str) -> String {
+    strip_verbatim_prefix(value).into_owned()
 }
 
 fn bootstrap_file_identity_from_text(resolved_path: &str) -> String {
@@ -567,21 +557,35 @@ fn lower_extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn observed_file_time(metadata: &Metadata) -> io::Result<(DateTime<Local>, u128)> {
-    let duration = metadata
+fn modified_since_epoch(
+    metadata: &Metadata,
+    before_epoch: impl FnOnce(SystemTimeError) -> io::Error,
+) -> io::Result<Duration> {
+    metadata
         .modified()?
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("modified time is before unix epoch: {error}"),
-            )
-        })?;
+        .map_err(before_epoch)
+}
+
+fn observed_file_time(metadata: &Metadata) -> io::Result<(DateTime<Local>, u128)> {
+    let duration = modified_since_epoch(metadata, |error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("modified time is before unix epoch: {error}"),
+        )
+    })?;
     let modified = Local
         .timestamp_opt(duration.as_secs() as i64, duration.subsec_nanos())
         .single()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ambiguous local timestamp"))?;
     Ok((modified, duration.as_nanos()))
+}
+
+pub fn source_version_from_metadata(metadata: &Metadata) -> io::Result<String> {
+    Ok(build_source_version(
+        modified_since_epoch(metadata, io::Error::other)?.as_nanos(),
+        metadata.len(),
+    ))
 }
 
 pub fn build_source_version(mtime_ns: u128, size_bytes: u64) -> String {

@@ -3,14 +3,15 @@ use super::{
     LightTextError, LightTextWarning, RawExcerpt, Selection, TextOutcome,
 };
 use crate::contract::{
-    AuditTextBuilder, ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange,
-    SourceRangeUnit,
+    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
+    MAX_RANGES_PER_UNIT,
 };
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 
 const MAX_PIECES: usize = 16_384;
+const TABLE_GROUP_CHARS: u64 = 512;
 
 struct Piece<'a> {
     text: &'a str,
@@ -161,7 +162,7 @@ fn pieces(
             } else if page_breaks && margin {
                 let key = (header, text);
                 if let Some(previous) = seen.get(&key).map(|&i| &mut output[i]) {
-                    if previous.repeats.len() < 127 {
+                    if previous.repeats.len() < MAX_RANGES_PER_UNIT - 1 {
                         previous.repeats.push(span);
                         continue;
                     }
@@ -384,7 +385,7 @@ fn candidates(
                 .filter(|&i| !pieces[i].text.is_empty());
             let prefix: u64 = prefix_rows.clone().map(|i| pieces[i].chars + 1).sum();
             let prefix_lines = prefix_rows.count();
-            if row < end && prefix < budget && prefix_lines < 128 {
+            if row < end && prefix < budget && prefix_lines < MAX_RANGES_PER_UNIT {
                 while row < end {
                     check_time(deadline)?;
                     let start = row;
@@ -393,8 +394,8 @@ fn candidates(
                     while row < end {
                         let next = cost + pieces[row].chars + 1;
                         if row > start
-                            && (next > budget.min(512)
-                                || prefix_lines + row - start == 128
+                            && (next > budget.min(TABLE_GROUP_CHARS)
+                                || prefix_lines + row - start == MAX_RANGES_PER_UNIT
                                 || fact_rank(pieces[row].text) != rank)
                         {
                             break;
@@ -469,85 +470,6 @@ fn candidates(
     Ok(bounded)
 }
 
-/// Emit the already priced slices verbatim. A trailing tab can be the last
-/// field of the last row, and is part of both the character and source span.
-struct TextOutput {
-    text: String,
-    max_chars: u64,
-    audit: ParsedContentAudit,
-    audit_bytes: usize,
-}
-
-impl TextOutput {
-    fn new(audit: ParsedContentAudit, max_chars: u64) -> Self {
-        let audit_bytes = serde_json::to_vec(&audit)
-            .expect("serializable audit")
-            .len();
-        Self {
-            text: String::new(),
-            max_chars,
-            audit,
-            audit_bytes,
-        }
-    }
-
-    fn push(
-        &mut self,
-        text: &str,
-        chars: u64,
-        kind: ContentUnitKind,
-        ranges: Vec<SourceRange>,
-    ) -> bool {
-        let units = self.audit.content_units.as_mut().unwrap();
-        let separator = usize::from(!units.is_empty());
-        let start = units.last().map_or(0, |last| last.text_end + 1);
-        let end = start + chars;
-        if end > self.max_chars || units.len() >= 512 || ranges.len() > 128 {
-            return false;
-        }
-        let unit = ContentUnit {
-            unit_id: format!("u{}", units.len() + 1),
-            kind,
-            text_start: start,
-            text_end: end,
-            ranges,
-        };
-        let old_usable = self.audit.usable_chars.unwrap();
-        let usable = old_usable
-            + if matches!(
-                kind,
-                ContentUnitKind::Heading
-                    | ContentUnitKind::TableHeader
-                    | ContentUnitKind::Unit
-                    | ContentUnitKind::Placeholder
-            ) {
-                0
-            } else {
-                chars
-            };
-        // The selector has already charged every character and unit slot. Price
-        // just this unit's JSON, its comma and the usable_chars digit change.
-        let bytes = self.audit_bytes
-            + separator
-            + serde_json::to_vec(&unit)
-                .expect("serializable content unit")
-                .len()
-            + usable.to_string().len()
-            - old_usable.to_string().len();
-        if bytes > 256 * 1024 {
-            return false;
-        }
-        if separator != 0 {
-            self.text.push('\n');
-        }
-        self.text.push_str(text);
-        self.audit_bytes = bytes;
-        self.audit.usable_chars = Some(usable);
-        units.push(unit);
-        true
-    }
-}
-
 pub(super) fn audited_text(
     windows: &[RawExcerpt],
     max_chars: u64,
@@ -558,6 +480,7 @@ pub(super) fn audited_text(
     let sampled = windows.len() > 1;
     let raw = &windows[0];
     let mut builder = AuditTextBuilder::new(max_chars, "text");
+    builder.set_encoding(raw.encoding);
     let mut all = Vec::new();
     let mut parts = Vec::new();
     let mut bounded = raw.truncated;
@@ -618,7 +541,11 @@ pub(super) fn audited_text(
     let meta_cost = metadata.chars().count() as u64 + 1;
     let reserve_meta = log && meta_cost <= budget;
     let remaining = budget - if reserve_meta { meta_cost } else { 0 };
-    let mut selection = Selection::new(all.len(), remaining, 512 - usize::from(reserve_meta));
+    let mut selection = Selection::new(
+        all.len(),
+        remaining,
+        MAX_CONTENT_UNITS - usize::from(reserve_meta),
+    );
     if !selection.keep(0..all.len(), |i| all[i].cost) {
         bounded = true;
         let mut order: Vec<_> = (0..all.len())
@@ -656,11 +583,8 @@ pub(super) fn audited_text(
             selection.keep(required, |i| all[i].cost);
         }
     }
-    let (_, mut audit, _) = builder.finish();
-    audit.encoding = Some(raw.encoding.into());
-    let mut output = TextOutput::new(audit, max_chars);
     if reserve_meta || (meta_cost <= selection.remaining && selection.slots > 0) {
-        bounded |= !output.push(&metadata, meta_cost - 1, ContentUnitKind::Heading, vec![]);
+        builder.push_exact(&metadata, ContentUnitKind::Heading, vec![]);
     } else {
         bounded = true;
     }
@@ -673,7 +597,7 @@ pub(super) fn audited_text(
         let pieces = &parts[c.window];
         if c.header.is_empty() {
             let p = &pieces[c.rows.start];
-            kept[i] = output.push(p.text, p.chars, c.kind, p.ranges().collect());
+            kept[i] = builder.push_exact(p.text, c.kind, p.ranges().collect());
         } else {
             let lines = c
                 .page_unit
@@ -684,18 +608,9 @@ pub(super) fn audited_text(
                 .map(|i| &pieces[i])
                 .filter(|p| !p.text.is_empty());
             let text = lines.clone().map(|p| p.text).collect::<Vec<_>>().join("\n");
-            kept[i] = output.push(
-                &text,
-                c.cost - 1,
-                c.kind,
-                lines.flat_map(Piece::ranges).collect(),
-            );
+            kept[i] = builder.push_exact(&text, c.kind, lines.flat_map(Piece::ranges).collect());
         }
-        bounded |= !kept[i];
     }
-    if output.audit.usable_chars == Some(0) {
-        output.text.clear();
-        output.audit.content_units = Some(Vec::new());
-    }
-    Ok((output.text, bounded, warning, output.audit))
+    let (text, audit, truncated) = builder.finish();
+    Ok((text, bounded || truncated, warning, audit))
 }

@@ -1,9 +1,10 @@
 use super::*;
 use crate::scan::config::MAX_PARSED_FILE_CHARS;
 use daily_parsers::{
-    contract::{ContentUnitKind, ParserBackend, SourceRangeUnit, OCR_RANGE_LABEL},
+    contract::{validate_selected_pages, ContentUnitKind, ParserBackend, OCR_RANGE_LABEL},
     hex,
-    settings::pdf_sample_pages,
+    pdf_wire::validate_extraction_ranges,
+    settings::{pdf_sample_pages, DiagnosticStage},
 };
 use rusqlite::Row;
 use sha2::{Digest, Sha256};
@@ -34,12 +35,10 @@ impl PdfWindow {
                 self.policy_version.as_str(),
                 "pdf_text_presence_v1" | "pdf_text_presence_v2"
             )
-            && self.selected_pages.as_ref().is_none_or(|pages| {
-                !pages.is_empty()
-                    && pages.len() as u64 <= self.extract_max_pages
-                    && !pages.contains(&0)
-                    && pages.iter().collect::<HashSet<_>>().len() == pages.len()
-            })
+            && self
+                .selected_pages
+                .as_ref()
+                .is_none_or(|pages| validate_selected_pages(pages, self.extract_max_pages).is_ok())
     }
 
     fn inspection_pages(&self, page_count: u64) -> Vec<u64> {
@@ -88,7 +87,7 @@ impl PdfNegative {
             Self::NoText(observation) => observation.valid_for(window, true),
             Self::Damaged(error) | Self::PasswordProtected(error) => {
                 !error.retryable
-                    && error.stage == "parse"
+                    && error.stage == DiagnosticStage::Parse.as_str()
                     && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
                     && PdfNegativeKind::from_diagnostic(error) == Some(self.kind())
             }
@@ -155,29 +154,9 @@ impl ParsePayload {
                     .and_then(|pages| pages.last())
                     .filter(|page| page.has_text)
                     .map(|page| page.page);
-                let pages: HashSet<_> = window
-                    .extraction_pages(observation.page_count, first_text)
-                    .into_iter()
-                    .collect();
-                let expected_label = first_text.is_none().then_some(OCR_RANGE_LABEL);
-                audit
-                    .read_ranges
-                    .iter()
-                    .flatten()
-                    .chain(
-                        audit
-                            .content_units
-                            .iter()
-                            .flatten()
-                            .flat_map(|unit| &unit.ranges),
-                    )
-                    .all(|range| {
-                        range.unit == SourceRangeUnit::PdfPage
-                            && range.label.as_deref() == expected_label
-                            && range.start <= observation.page_count
-                            && range.start.checked_add(1) == Some(range.end)
-                            && pages.contains(&range.start)
-                    })
+                let pages = window.extraction_pages(observation.page_count, first_text);
+                let label = first_text.is_none().then_some(OCR_RANGE_LABEL);
+                validate_extraction_ranges(audit, &pages, observation.page_count, label).is_ok()
             }
             _ => false,
         }

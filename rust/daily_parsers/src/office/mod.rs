@@ -12,13 +12,13 @@ use crate::contract::{
     AuditTextBuilder, ParseRequest, ParseResult, ParsedContentAudit, ParserBackend,
     WorkerDiagnostic, OFFICE_CONTENT_MISSING_MESSAGE,
 };
-use crate::discovery::build_source_version;
-use crate::settings::OfficeParseProfile;
+use crate::discovery::source_version_from_metadata;
+use crate::settings::{DiagnosticStage, ErrorCode, OfficeParseProfile};
 use parts::{CheckedReader, PartBudget};
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::Path;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const MAX_XLSX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 type OfficeContent = (String, ParsedContentAudit, bool);
@@ -35,27 +35,27 @@ struct ParseFailure {
 }
 
 const INVALID_OFFICE: ParseFailure = ParseFailure {
-    code: "PARSER_FAILED",
+    code: ErrorCode::ParserFailed.as_str(),
     message: "Office format or structure is invalid or exceeds the parser resource limit",
     retryable: false,
 };
 const TIMED_OUT: ParseFailure = ParseFailure {
-    code: "PARSER_TIMEOUT",
+    code: ErrorCode::ParserTimeout.as_str(),
     message: "Office parsing reached its deadline",
     retryable: true,
 };
 const TOO_LARGE: ParseFailure = ParseFailure {
-    code: "FILE_TOO_LARGE",
+    code: ErrorCode::FileTooLarge.as_str(),
     message: "file exceeds the Office size limit",
     retryable: false,
 };
 const SOURCE_CHANGED: ParseFailure = ParseFailure {
-    code: "SOURCE_VERSION_CHANGED",
+    code: ErrorCode::SourceVersionChanged.as_str(),
     message: "file source version changed or became unavailable",
     retryable: true,
 };
 const READ_FAILED: ParseFailure = ParseFailure {
-    code: "PARSER_FAILED",
+    code: ErrorCode::ParserFailed.as_str(),
     message: "Office file could not be read",
     retryable: true,
 };
@@ -69,14 +69,14 @@ pub fn parse(
             error_code: failure.code.into(),
             message: failure.message.into(),
             retryable: failure.retryable,
-            stage: "parse".into(),
+            stage: DiagnosticStage::Parse.as_str().into(),
             file_path: Some(request.file_path.clone()),
             backend: Some(request.backend.as_str().into()),
         })
     };
     request.validate().map_err(|_| {
         error(ParseFailure {
-            code: "PARSER_INVALID_PAYLOAD",
+            code: ErrorCode::ParserInvalidPayload.as_str(),
             message: "Office parse request is invalid",
             retryable: false,
         })
@@ -96,14 +96,17 @@ pub fn parse(
     if metadata.len() > size_limit {
         return Err(error(TOO_LARGE));
     }
-    if source_version(&metadata).as_ref().ok() != Some(&request.expected_source_version) {
+    if source_version_from_metadata(&metadata).as_ref().ok()
+        != Some(&request.expected_source_version)
+    {
         return Err(error(SOURCE_CHANGED));
     }
     check_time(deadline).map_err(|_| error(TIMED_OUT))?;
     let file = File::open(path).map_err(|_| error(READ_FAILED))?;
     let opened = file.metadata().map_err(|_| error(READ_FAILED))?;
     if !opened.is_file()
-        || source_version(&opened).as_ref().ok() != Some(&request.expected_source_version)
+        || source_version_from_metadata(&opened).as_ref().ok()
+            != Some(&request.expected_source_version)
     {
         return Err(error(SOURCE_CHANGED));
     }
@@ -116,7 +119,7 @@ pub fn parse(
     // No opaque library result is admitted after the time budget expires.
     check_time(deadline).map_err(|_| error(TIMED_OUT))?;
     let observed_source_version = fs::metadata(path)
-        .and_then(|metadata| source_version(&metadata))
+        .and_then(|metadata| source_version_from_metadata(&metadata))
         .map_err(|_| error(SOURCE_CHANGED))?;
     if observed_source_version != request.expected_source_version {
         return Err(error(SOURCE_CHANGED));
@@ -225,14 +228,6 @@ fn check_time(deadline: Instant) -> io::Result<()> {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
-}
-
-fn source_version(metadata: &Metadata) -> io::Result<String> {
-    let modified = metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    Ok(build_source_version(modified.as_nanos(), metadata.len()))
 }
 
 fn escape_markdown_cell(value: &str) -> String {

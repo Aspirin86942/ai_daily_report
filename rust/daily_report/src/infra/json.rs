@@ -7,16 +7,10 @@ pub fn digest(bytes: &[u8]) -> String {
     daily_parsers::hex(&Sha256::digest(bytes))
 }
 
-pub fn valid_hash(value: &str) -> bool {
-    hex(value, 64)
-}
+pub use daily_parsers::valid_sha256 as valid_hash;
 
 pub(crate) fn valid_run_id(value: &str) -> bool {
-    hex(value, 32)
-}
-
-fn hex(value: &str, length: usize) -> bool {
-    value.len() == length
+    value.len() == 32
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))

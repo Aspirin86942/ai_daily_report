@@ -393,7 +393,21 @@ fn single_source_of_truth_invariants() {
     };
 
     assert_only_in("FixedOffset::east_opt", &["types.rs"]);
-    assert_only_in(r#"\\?\UNC\"#, &["infra/fs.rs"]);
+    let prefix_owners: BTreeSet<_> = workspace_graphs()
+        .iter()
+        .flat_map(|(root, graph)| {
+            let (src, _) = root.rsplit_once('/').unwrap();
+            graph
+                .non_test_files
+                .iter()
+                .filter(|(_, production)| production.contains(r#"\\?\UNC\"#))
+                .map(move |(file, _)| format!("{src}/{file}"))
+        })
+        .collect();
+    assert_eq!(
+        prefix_owners,
+        BTreeSet::from(["daily_parsers/src/discovery/mod.rs".to_owned()])
+    );
     assert_only_in("\"reports.sqlite3\"", &["types.rs"]);
     assert_only_in("\"report_search.sqlite3\"", &["types.rs"]);
     assert_only_in("\"scan_cache_v4.sqlite3\"", &["types.rs"]);

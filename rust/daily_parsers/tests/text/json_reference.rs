@@ -99,3 +99,35 @@ fn utf8_and_gb18030_csv_keep_exact_preview_bytes_and_source_offsets() {
         assert!(!parsed.truncated);
     }
 }
+
+#[test]
+fn text_table_preserves_its_trailing_empty_column_and_original_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table.txt");
+    let input = "项目\t金额\t备注\r\n乙\t42\t\r\n";
+    let table = "项目\t金额\t备注\n乙\t42\t";
+    fs::write(&path, input).unwrap();
+    let parsed = parse_light_text(&path, ".txt", &profile(), 4096).unwrap();
+    assert_eq!(
+        parsed.content,
+        format!("Text preview\nexcerpt_source: head\nread_window_truncated: false\n{table}")
+    );
+    assert!(!parsed.truncated);
+    let audit = parsed.evidence_audit;
+    audit.validate(&parsed.content).unwrap();
+    assert_eq!(audit.encoding.as_deref(), Some("utf-8"));
+    assert_eq!(audit.usable_chars, Some(table.chars().count() as u64));
+    let row = audit.content_units.unwrap().pop().unwrap();
+    let ranges: Vec<_> = row
+        .ranges
+        .iter()
+        .map(|r| (r.unit, r.start, r.end))
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            (SourceRangeUnit::TextChar, 0, 8),
+            (SourceRangeUnit::TextChar, 10, 15)
+        ]
+    );
+}

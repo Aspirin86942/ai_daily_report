@@ -4,7 +4,10 @@ pub fn pdf_worker() -> PathBuf {
     let directory = std::env::var_os("AI_DAILY_TEST_WORKER_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cargo_profile_dir(&std::env::current_exe().unwrap()).to_owned());
-    directory.join("ai-daily-pdf-worker.exe")
+    directory.join(format!(
+        "ai-daily-pdf-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 pub(super) fn cargo_profile_dir(test_executable: &Path) -> &Path {

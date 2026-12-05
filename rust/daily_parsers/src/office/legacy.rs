@@ -1,4 +1,4 @@
-use super::parts::{self, CheckedReader};
+use super::parts::{self, u16_at, u32_at, CheckedReader};
 use super::spreadsheet::{self, XlsxBudget};
 use super::{check_time, OfficeContent};
 use calamine::{Reader, Xls};
@@ -23,11 +23,9 @@ pub(super) fn read_compound_file(
 ) -> Result<CompoundPayload, String> {
     let mut header = [0; 60];
     reader.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if !matches!(
-        (word_at(&header, 26), word_at(&header, 30)),
-        (3, 9) | (4, 12)
-    ) || word_at(&header, 32) != 6
-        || dword(&header, 56) != 4096
+    if !matches!((u16_at(&header, 26), u16_at(&header, 30)), (3, 9) | (4, 12))
+        || u16_at(&header, 32) != 6
+        || u32_at(&header, 56) != 4096
     {
         return Err("invalid compound sector size".into());
     }
@@ -121,15 +119,15 @@ fn read_stream<R: Read + Seek>(
 fn validate_doc(word: &[u8], deadline: Instant, table: Option<&[u8]>) -> Result<(), String> {
     // The pinned DOC decoder uses these FIB fields to find the CLX piece table.
     // Ordered character offsets bound the decoded text even for overlapping byte spans.
-    let max_chars = word.get(0x4c..0x50).map_or(0, |v| dword(v, 0));
+    let max_chars = word.get(0x4c..0x50).map_or(0, |v| u32_at(v, 0));
     if max_chars > 2_000_000 {
         return Err("DOC character limit".into());
     }
     if word.len() < 0x1aa {
         return Ok(());
     }
-    let start = dword(word, 0x1a2) as usize;
-    let size = dword(word, 0x1a6) as usize;
+    let start = u32_at(word, 0x1a2) as usize;
+    let size = u32_at(word, 0x1a6) as usize;
     if size == 0 {
         return Ok(());
     }
@@ -141,13 +139,13 @@ fn validate_doc(word: &[u8], deadline: Instant, table: Option<&[u8]>) -> Result<
         check_time(deadline).map_err(|e| e.to_string())?;
         let header = clx.get(..3).ok_or("incomplete DOC property record")?;
         clx = clx
-            .get(3 + usize::from(word_at(header, 1))..)
+            .get(3 + usize::from(u16_at(header, 1))..)
             .ok_or("incomplete DOC property data")?;
     }
     if clx.len() < 5 || clx[0] != 2 {
         return Err("invalid DOC piece table".into());
     }
-    let size = dword(clx, 1) as usize;
+    let size = u32_at(clx, 1) as usize;
     let clx = clx
         .get(5..5 + size)
         .filter(|v| v.len() >= 4)
@@ -176,7 +174,7 @@ fn validate_ppt(bytes: &[u8], deadline: Instant) -> Result<(), String> {
             .get(offset..end)
             .and_then(|rest| rest.get(..8))
             .ok_or("invalid PPT record header")?;
-        let record_end = offset + 8 + dword(header, 4) as usize;
+        let record_end = offset + 8 + u32_at(header, 4) as usize;
         if record_end > end {
             return Err("invalid PPT record length".into());
         }
@@ -209,11 +207,11 @@ pub(super) fn validate_workbook(workbook: &[u8], deadline: Instant) -> Result<()
             break;
         }
         if kind == 0x0042 && body.len() >= 2 {
-            codepage = word_at(body, 0);
+            codepage = u16_at(body, 0);
         }
         if kind == 0x00fc {
             let mut parts = vec![body.get(8..).ok_or("incomplete XLS shared string table")?];
-            while remaining.len() > 4 && word_at(remaining, 0) == 0x003c {
+            while remaining.len() > 4 && u16_at(remaining, 0) == 0x003c {
                 if parts.len() == 8192 {
                     return Err("XLS shared string continuation limit".into());
                 }
@@ -225,7 +223,7 @@ pub(super) fn validate_workbook(workbook: &[u8], deadline: Instant) -> Result<()
             if body.len() < 6 || starts.len() >= 1024 {
                 return Err("invalid XLS sheet directory".into());
             }
-            starts.push(dword(body, 0) as usize);
+            starts.push(u32_at(body, 0) as usize);
         }
         if kind == 0x0018 {
             name_records += 1;
@@ -285,7 +283,7 @@ pub(super) fn validate_workbook(workbook: &[u8], deadline: Instant) -> Result<()
                 if body.len() < 4 {
                     return Err("invalid XLS cell record".into());
                 }
-                (usize::from(word_at(body, 0)), usize::from(word_at(body, 2)))
+                (usize::from(u16_at(body, 0)), usize::from(u16_at(body, 2)))
             };
             let last_col = if kind == 0x00bd {
                 if body.len() < 12 || (body.len() - 6) % 6 != 0 {
@@ -305,7 +303,7 @@ pub(super) fn validate_workbook(workbook: &[u8], deadline: Instant) -> Result<()
                     return Err("invalid XLS shared string cell".into());
                 }
                 // An out-of-range index produces no cell in Calamine.
-                if let Some(cost) = string_costs.get(dword(body, 6) as usize) {
+                if let Some(cost) = string_costs.get(u32_at(body, 6) as usize) {
                     string_copies += cost;
                     if string_copies > MAX_STRING_COPIES {
                         return Err("XLS shared string memory limit".into());
@@ -352,17 +350,17 @@ fn shared_string_costs(
             return Err("XLS shared string count limit".into());
         }
         let flags = *bytes.get(2).ok_or(invalid)?;
-        let mut chars_left = usize::from(word_at(bytes, 0));
+        let mut chars_left = usize::from(u16_at(bytes, 0));
         bytes = &bytes[3..];
         let mut extra = 0;
         if flags & 8 != 0 {
             let (size, rest) = bytes.split_at_checked(2).ok_or(invalid)?;
-            extra = 4 * usize::from(word_at(size, 0));
+            extra = 4 * usize::from(u16_at(size, 0));
             bytes = rest;
         }
         if flags & 4 != 0 {
             let (size, rest) = bytes.split_at_checked(4).ok_or(invalid)?;
-            extra += dword(size, 0) as usize;
+            extra += u32_at(size, 0) as usize;
             bytes = rest;
         }
         let mut width = usize::from(flags & 1) + 1;
@@ -399,12 +397,12 @@ fn shared_string_costs(
 
 fn validate_dimensions(body: &[u8]) -> Result<(), String> {
     let (first, end, col) = match body.len() {
-        10 => (u32::from(word_at(body, 0)), u32::from(word_at(body, 2)), 4),
-        14 | 16 => (dword(body, 0), dword(body, 4), 8),
+        10 => (u32::from(u16_at(body, 0)), u32::from(u16_at(body, 2)), 4),
+        14 | 16 => (u32_at(body, 0), u32_at(body, 4), 8),
         _ => return Err("invalid XLS dimension record".into()),
     };
-    let col_first = word_at(body, col);
-    let col_end = word_at(body, col + 2);
+    let col_first = u16_at(body, col);
+    let col_end = u16_at(body, col + 2);
     if first > 65_535
         || end > 65_536
         || col_first > 255
@@ -429,19 +427,11 @@ fn biff_record<'a>(
         check_time(deadline).map_err(|e| e.to_string())?;
     }
     let header = remaining.get(..4).ok_or("incomplete XLS record header")?;
-    let kind = word_at(header, 0);
-    let end = 4 + usize::from(word_at(header, 2));
+    let kind = u16_at(header, 0);
+    let end = 4 + usize::from(u16_at(header, 2));
     let body = remaining.get(4..end).ok_or("incomplete XLS record body")?;
     *remaining = &remaining[end..];
     Ok((kind, body))
-}
-
-fn word_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
-}
-
-fn dword(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
 fn xls_text(cell: &calamine::Data) -> String {

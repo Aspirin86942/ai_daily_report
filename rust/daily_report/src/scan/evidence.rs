@@ -8,13 +8,12 @@ use super::{
 };
 use chrono::{DateTime, Utc};
 use daily_parsers::{
-    contract::{ClassifyStatus, WorkerDiagnostic},
+    contract::{ClassifyStatus, ParserBackend, WorkerDiagnostic},
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
         ParseStatus, RefillRoundAudit,
     },
 };
-use serde::{de::value::StrDeserializer, Deserialize};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -191,13 +190,10 @@ pub(super) fn assemble<const BENCHMARK: bool>(
 }
 
 fn diagnostic(error: &WorkerDiagnostic) -> Diagnostic {
-    let code = ErrorCode::deserialize(StrDeserializer::<serde::de::value::Error>::new(
-        &error.error_code,
-    ))
-    .unwrap_or(ErrorCode::ParserFailed);
+    let code = error.error_code.parse().unwrap_or(ErrorCode::ParserFailed);
     let backend = if !error.retryable
         && matches!(code, ErrorCode::ParserFailed | ErrorCode::PdfProtected)
-        && error.backend.as_deref() == Some("rust_pdfium_v3")
+        && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
         && error.message.contains("FPDF_ERR_")
     {
         Some("pdf_classifier".into())

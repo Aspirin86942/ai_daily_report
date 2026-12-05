@@ -1,5 +1,6 @@
 use crate::contract::{
-    AuditTextBuilder, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,
+    AuditTextBuilder, ContentUnitKind, ParsedContentAudit, ParserBackend, SourceRange,
+    SourceRangeUnit,
 };
 use crate::settings::{TextParseProfile, Validate};
 use serde_json::{value::RawValue, Value};
@@ -19,7 +20,6 @@ use daily_csv::audited_csv;
 use daily_text::audited_text;
 use windows::RawExcerpt;
 
-const TEXT_FILE_TYPES: &[&str] = &[".txt", ".md", ".csv", ".json", ".log"];
 const LEGACY_CSV_FIELD_SIZE_LIMIT: usize = 131_072;
 pub const MAX_TEXT_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 type TextOutcome = (String, bool, Option<LightTextWarning>, ParsedContentAudit);
@@ -147,7 +147,7 @@ fn parse(
         .validate()
         .map_err(|_| LightTextError::InvalidProfile)?;
     let normalized_type = file_type.to_lowercase();
-    if !TEXT_FILE_TYPES.contains(&normalized_type.as_str()) {
+    if !ParserBackend::LightTextV2.supports(&normalized_type) {
         return Err(LightTextError::UnsupportedExtension);
     }
     check_time(deadline)?;

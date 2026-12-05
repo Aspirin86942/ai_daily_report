@@ -1,7 +1,8 @@
 use crate::error::PdfError;
 use daily_parsers::{
-    discovery::build_source_version,
-    pdf_wire::{file_identity_sha256, reader_sha256, InspectAndExtract, PdfSourceGuard},
+    discovery::{file_identity_sha256, source_version_from_metadata},
+    pdf_wire::{InspectAndExtract, PdfSourceGuard},
+    reader_sha256,
     settings::SourceGuardKind,
 };
 use std::{
@@ -9,7 +10,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 
 pub(super) fn check_deadline(deadline: Instant) -> Result<(), PdfError> {
@@ -104,12 +105,17 @@ fn check_version(file: &File, request: &InspectAndExtract) -> Result<u64, PdfErr
         return Err(PdfError::SourceIo);
     }
     let bytes = metadata.len();
-    let modified = metadata
-        .modified()
-        .map_err(|_| PdfError::SourceIo)?
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| PdfError::SourceChanged)?;
-    if request.parse.expected_source_version != build_source_version(modified.as_nanos(), bytes) {
+    let version = source_version_from_metadata(&metadata).map_err(|error| {
+        if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<std::time::SystemTimeError>())
+        {
+            PdfError::SourceChanged
+        } else {
+            PdfError::SourceIo
+        }
+    })?;
+    if request.parse.expected_source_version != version {
         return Err(PdfError::SourceChanged);
     }
     // FPDF_FILEACCESS stores the length as an unsigned long, 32 bits on Windows.

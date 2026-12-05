@@ -606,6 +606,28 @@ fn edit_member(
 }
 
 #[test]
+fn content_types_main_part_fallback_preserves_captions_and_chart_ranges() {
+    let dir = tempdir().unwrap();
+    for name in ["scopes.docx", "delivery.pptx"] {
+        let original = rich_fixture(name);
+        let copy = dir.path().join(name);
+        edit_member(&original, &copy, "_rels/.rels", |xml| {
+            let edited = xml.replace("relationships/officeDocument", "relationships/unused");
+            assert_ne!(edited, xml);
+            edited
+        });
+        let parse_file = |path: &std::path::Path| {
+            parse(&rich_request(path, ParserBackend::RustOfficeOxideV2)).unwrap()
+        };
+        let expected = parse_file(&original);
+        let actual = parse_file(&copy);
+        assert_eq!(actual.content, expected.content);
+        assert_eq!(actual.evidence_audit, expected.evidence_audit);
+        assert_eq!(actual.truncated, expected.truncated);
+    }
+}
+
+#[test]
 fn pptx_uses_point_indices_and_only_the_slide_internal_chart_relationship() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("points.pptx");

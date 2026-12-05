@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub const MAX_AUDIT_BYTES: usize = 256 * 1024;
+pub const MAX_CONTENT_UNITS: usize = 512;
+pub const MAX_READ_RANGES: usize = 512;
+pub const MAX_RANGES_PER_UNIT: usize = 128;
+pub const MAX_RANGE_LABEL_CHARS: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceRangeUnit {
@@ -46,7 +52,7 @@ impl SourceRange {
             || self
                 .label
                 .as_ref()
-                .is_some_and(|label| label.chars().count() > 512)
+                .is_some_and(|label| label.chars().count() > MAX_RANGE_LABEL_CHARS)
         {
             return Err("source range is invalid".to_string());
         }
@@ -79,6 +85,15 @@ pub enum ContentUnitKind {
     Slide,
     Text,
     Placeholder,
+}
+
+impl ContentUnitKind {
+    pub const fn is_usable(self) -> bool {
+        !matches!(
+            self,
+            Self::Heading | Self::TableHeader | Self::Unit | Self::Placeholder
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +173,7 @@ impl ParsedContentAudit {
                 || !identities.insert(&unit.unit_id)
                 || unit.text_start >= unit.text_end
                 || unit.text_end > text_chars
-                || unit.ranges.len() > 128
+                || unit.ranges.len() > MAX_RANGES_PER_UNIT
                 || unit.text_start < previous_end
             {
                 return Err("parser content unit is invalid".to_string());
@@ -171,7 +186,7 @@ impl ParsedContentAudit {
         if serde_json::to_vec(self)
             .map_err(|_| "parser audit cannot be encoded")?
             .len()
-            > 256 * 1024
+            > MAX_AUDIT_BYTES
         {
             return Err("parser audit exceeds metadata byte budget".to_string());
         }
@@ -210,12 +225,18 @@ impl AuditTextBuilder {
         }
     }
 
+    pub fn set_encoding(&mut self, encoding: &str) {
+        let previous = self.audit.encoding.replace(encoding.to_owned());
+        self.audit_bytes = self.audit_bytes - serde_json::to_vec(&previous).unwrap().len()
+            + serde_json::to_vec(encoding).unwrap().len();
+    }
+
     pub fn read(&mut self, range: SourceRange) {
         let Some(ranges) = self.audit.read_ranges.as_mut() else {
             return;
         };
         if !ranges.contains(&range) {
-            if ranges.len() == 512 {
+            if ranges.len() == MAX_READ_RANGES {
                 self.drop_read_ranges();
                 return;
             }
@@ -224,7 +245,7 @@ impl AuditTextBuilder {
             self.read_array_bytes += added;
             ranges.push(range);
         }
-        if self.audit_bytes > 256 * 1024 {
+        if self.audit_bytes > MAX_AUDIT_BYTES {
             self.drop_read_ranges();
         }
     }
@@ -236,14 +257,26 @@ impl AuditTextBuilder {
     }
 
     pub fn push(&mut self, text: &str, kind: ContentUnitKind, ranges: Vec<SourceRange>) -> bool {
-        let text = text.trim();
+        self.push_exact(text.trim(), kind, ranges)
+    }
+
+    /// Preserve every character of an already selected unit, including empty TSV fields.
+    pub fn push_exact(
+        &mut self,
+        text: &str,
+        kind: ContentUnitKind,
+        ranges: Vec<SourceRange>,
+    ) -> bool {
         if text.is_empty() {
             return true;
         }
         let sep = if self.content.is_empty() { "" } else { "\n" };
         let size = text.chars().count() as u64;
         let units = self.audit.content_units.as_mut().unwrap();
-        if self.chars + sep.len() as u64 + size > self.max_chars || units.len() >= 512 {
+        if self.chars + sep.len() as u64 + size > self.max_chars
+            || units.len() >= MAX_CONTENT_UNITS
+            || ranges.len() > MAX_RANGES_PER_UNIT
+        {
             self.truncated = true;
             return false;
         }
@@ -256,7 +289,10 @@ impl AuditTextBuilder {
             ranges,
         };
         let added = serde_json::to_vec(&unit).unwrap().len() + usize::from(!units.is_empty());
-        if self.audit_bytes + added > 256 * 1024 {
+        let previous = self.audit.usable_chars.unwrap();
+        let usable = previous + if kind.is_usable() { size } else { 0 };
+        let added = added + (usable.max(1).ilog10() - previous.max(1).ilog10()) as usize;
+        if self.audit_bytes + added > MAX_AUDIT_BYTES {
             self.truncated = true;
             return false;
         }
@@ -265,18 +301,7 @@ impl AuditTextBuilder {
         self.content.push_str(sep);
         self.content.push_str(text);
         self.chars = start + size;
-        if !matches!(
-            kind,
-            ContentUnitKind::Heading
-                | ContentUnitKind::TableHeader
-                | ContentUnitKind::Unit
-                | ContentUnitKind::Placeholder
-        ) {
-            let usable = self.audit.usable_chars.as_mut().unwrap();
-            let previous_digits = (*usable).max(1).ilog10();
-            *usable += size;
-            self.audit_bytes += ((*usable).max(1).ilog10() - previous_digits) as usize;
-        }
+        self.audit.usable_chars = Some(usable);
         true
     }
 
@@ -327,6 +352,41 @@ mod tests {
             builder.audit_bytes,
             serde_json::to_vec(&builder.audit).unwrap().len()
         );
+    }
+
+    #[test]
+    fn exact_units_preserve_tabs_and_reject_oversized_range_lists_atomically() {
+        let mut builder = AuditTextBuilder::new(10, "text");
+        let range = SourceRange::new(SourceRangeUnit::TextChar, 0, 3, None);
+        builder.read(range.clone());
+        for encoding in ["utf-8-sig", "utf-8"] {
+            builder.set_encoding(encoding);
+            assert_eq!(
+                builder.audit_bytes,
+                serde_json::to_vec(&builder.audit).unwrap().len()
+            );
+        }
+        assert!(builder.push_exact(
+            "\t列\t",
+            ContentUnitKind::TableRow,
+            vec![range.clone(); MAX_RANGES_PER_UNIT]
+        ));
+        assert!(!builder.push_exact(
+            "X",
+            ContentUnitKind::Text,
+            vec![range.clone(); MAX_RANGES_PER_UNIT + 1]
+        ));
+        assert!(builder.push(" Y ", ContentUnitKind::Text, vec![range.clone()]));
+        let (content, audit, truncated) = builder.finish();
+        assert_eq!(content, "\t列\t\nY");
+        assert!(truncated);
+        assert_eq!(audit.read_ranges, Some(vec![range]));
+        assert_eq!(audit.encoding.as_deref(), Some("utf-8"));
+        assert_eq!(audit.usable_chars, Some(4));
+        let units = audit.content_units.as_ref().unwrap();
+        assert_eq!((units[0].text_start, units[0].text_end), (0, 3));
+        assert_eq!((units[1].text_start, units[1].text_end), (4, 5));
+        audit.validate(&content).unwrap();
     }
 
     #[test]

@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 mod layout;
 pub(super) use layout::{format_page_text, page_bounds, read_page_text};
 
-// AuditTextBuilder can record at most 512 complete units, including their page ranges.
-const MAX_LINES: usize = 512;
+use daily_parsers::contract::MAX_CONTENT_UNITS;
 
 pub(super) struct PageText {
     pub page: u64,
@@ -90,7 +89,7 @@ pub(super) fn read_pages(
     // A newline is charged to every line, with one free leading newline for the document.
     let limit = Budget {
         chars: max_chars.saturating_add(1),
-        lines: MAX_LINES,
+        lines: MAX_CONTENT_UNITS,
     };
     let share = Budget {
         chars: limit.chars.div_ceil(numbers.len()),

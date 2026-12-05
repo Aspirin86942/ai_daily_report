@@ -1,5 +1,9 @@
 use super::{invalid, Paths, ReportProfile, ReportSettings};
-use crate::{scan::config::apply_personal_limits, types::SCAN_CACHE_FILENAME, ReportError};
+use crate::{
+    scan::{config::apply_personal_limits, pdf::PDF_WORKER_FILENAME},
+    types::SCAN_CACHE_FILENAME,
+    ReportError,
+};
 use daily_parsers::settings::ScannerSettings;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
@@ -352,7 +356,7 @@ impl super::AppConfig {
             retention: section(&mut settings, "retention")?,
             schedule: section(&mut settings, "schedule")?,
             index_db_path: program_dir.join(index),
-            pdf_worker_path: program_dir.join("ai-daily-pdf-worker.exe"),
+            pdf_worker_path: program_dir.join(PDF_WORKER_FILENAME),
             proxy_http: settings["proxy"]["http_proxy"]
                 .as_str()
                 .unwrap_or("")

@@ -1,10 +1,13 @@
-use crate::office::parts::{self, attr_value, unescape_general_ref, unescape_text};
+use crate::contract::MAX_RANGE_LABEL_CHARS;
+use crate::office::parts::{self, attr_value, unescape_text};
 use office_oxide::docx::{BlockElement, DocxDocument};
 use quick_xml::events::Event;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::Instant;
 use zip::read::ZipArchive;
+
+const MAX_CAPTION_DEPTH: usize = 128;
 
 pub(super) struct Caption {
     pub text: String,
@@ -80,11 +83,11 @@ fn global_table_number(text: &str) -> Option<usize> {
 // a different block sequence cannot supply an attributed table caption.
 pub(super) fn read<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
+    main: &str,
     doc: &DocxDocument,
     parts: &mut parts::PartBudget,
 ) -> Option<(BTreeMap<usize, Caption>, bool)> {
-    let main = parts.main_part(zip)?;
-    let xml = parts.complete(zip, main.as_str(), 8 * 1024 * 1024)?;
+    let xml = parts.complete(zip, main, 8 * 1024 * 1024)?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     reader.config_mut().trim_text(false);
     let mut stack = Vec::new();
@@ -108,7 +111,7 @@ pub(super) fn read<R: Read + Seek>(
                 };
                 let tag = e.local_name();
                 let tag = tag.as_ref();
-                if stack.len() >= 128 {
+                if stack.len() >= MAX_CAPTION_DEPTH {
                     return None;
                 }
                 if !empty
@@ -128,9 +131,9 @@ pub(super) fn read<R: Read + Seek>(
                         && stack.len() == depth + 2
                         && stack.last().is_some_and(|s| s == b"tblPr")
                     {
-                        native = attr_value(&e, b"val")
-                            .ok()?
-                            .filter(|s| !s.trim().is_empty() && s.chars().count() <= 512);
+                        native = attr_value(&e, b"val").ok()?.filter(|s| {
+                            !s.trim().is_empty() && s.chars().count() <= MAX_RANGE_LABEL_CHARS
+                        });
                     } else if paragraph && tag == b"fldSimple" {
                         marked |= attr_value(&e, b"instr")
                             .ok()?
@@ -150,14 +153,13 @@ pub(super) fn read<R: Read + Seek>(
                         .any(|s| matches!(s.as_slice(), b"del" | b"drawing" | b"txbxContent"))
                 {
                     let out = if tag == b"t" { &mut text } else { &mut field };
-                    if out.len() < 2048 {
-                        let part = match ev {
-                            Event::Text(e) => unescape_text(&e),
-                            Event::GeneralRef(e) => unescape_general_ref(&e),
-                            _ => unreachable!(),
-                        }
-                        .ok()?;
-                        out.extend(part.chars().take(513));
+                    if out.len() < MAX_RANGE_LABEL_CHARS * char::MAX.len_utf8() {
+                        out.extend(
+                            unescape_text(ev)
+                                .ok()?
+                                .chars()
+                                .take(MAX_RANGE_LABEL_CHARS + 1),
+                        );
                     }
                 }
             }
@@ -171,7 +173,8 @@ pub(super) fn read<R: Read + Seek>(
                     if paragraph {
                         paragraph_number += 1;
                         let text = text.trim();
-                        let visible = !text.is_empty() && text.chars().count() <= 512;
+                        let visible =
+                            !text.is_empty() && text.chars().count() <= MAX_RANGE_LABEL_CHARS;
                         let styled = caption_style(doc, blocks.len())
                             && !text.starts_with('图')
                             && !text.to_ascii_lowercase().starts_with("figure");

@@ -34,7 +34,10 @@ fn v2_maps_known_legacy_paths_and_preserves_explicit_parallelism() {
         .ends_with("scratch/scan_cache_v4.sqlite3"));
     assert_eq!(
         config.pdf_worker_path,
-        config.program_dir.join("ai-daily-pdf-worker.exe")
+        config.program_dir.join(format!(
+            "ai-daily-pdf-worker{}",
+            std::env::consts::EXE_SUFFIX
+        ))
     );
     assert_eq!(config.scanner.max_workers, Some(1));
     assert!(!dir.path().join("scratch").exists());

@@ -3,7 +3,7 @@ use super::{
     applicable_unit, cell_ranges, column_name, exception, is_header_row, positioned_values, total,
     unit, PreviewSheet, XlsxBudget, XlsxRow,
 };
-use crate::contract::{AuditTextBuilder, ContentUnitKind};
+use crate::contract::{AuditTextBuilder, ContentUnitKind, MAX_RANGES_PER_UNIT};
 use crate::office::{escape_markdown_cell, OfficeContent};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -248,7 +248,7 @@ pub(super) fn render_workbook(
         if let Some(whole) = whole {
             rendered.push(whole);
         }
-        rendered.retain(|row| row.ranges.len() <= 128);
+        rendered.retain(|row| row.ranges.len() <= MAX_RANGES_PER_UNIT);
         prepared.push((heading, rendered));
     }
     // All rows are already read within the physical limits. Share the rendering
@@ -278,7 +278,10 @@ pub(super) fn render_workbook(
                 !rows[i].cells.is_empty() && rows[i].kind != ContentUnitKind::Placeholder
             }));
             choice.covered = choice.structure.len();
-        } else if let Some(first) = rows.iter().position(|r| r.useful() && !r.cells.is_empty()) {
+        } else if let Some(first) = rows
+            .iter()
+            .position(|r| r.kind.is_usable() && !r.cells.is_empty())
+        {
             choice.admit(first, &mut remaining);
         }
     }
@@ -291,7 +294,10 @@ pub(super) fn render_workbook(
         let mut order = Vec::new();
         if remaining > 0 && Instant::now() < select_until {
             for (i, row) in rows.iter().enumerate() {
-                if row.useful() && !choice.selected.contains(&i) && choice.costs[i] <= remaining {
+                if row.kind.is_usable()
+                    && !choice.selected.contains(&i)
+                    && choice.costs[i] <= remaining
+                {
                     cheapest = cheapest.min(choice.costs[i]);
                     order.push(i);
                 }
@@ -343,4 +349,30 @@ pub(super) fn render_workbook(
     }
     let (content, audit, truncated) = builder.finish();
     (content, audit, truncated || selection_truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formula_padding_is_never_a_required_header() {
+        let rows = [
+            ContentUnitKind::TableHeader,
+            ContentUnitKind::Placeholder,
+            ContentUnitKind::TableRow,
+        ]
+        .map(|kind| XlsxRow {
+            kind,
+            text: "row".into(),
+            ranges: vec![],
+            separator: None,
+            cells: vec![],
+        });
+        let mut selection = SheetSelection::new("Sheet", &rows);
+        let mut budget = selection.heading_cost + rows[0].chars() + rows[2].chars();
+        selection.admit(2, &mut budget);
+        assert_eq!(selection.selected, BTreeSet::from([0, 2]));
+        assert_eq!(budget, 0);
+    }
 }

@@ -174,8 +174,6 @@ mod profiles;
 pub use profiles::*;
 mod diagnostic;
 pub use diagnostic::*;
-mod context;
-pub use context::*;
 
 #[cfg(test)]
 #[path = "../../tests/unit/settings.rs"]

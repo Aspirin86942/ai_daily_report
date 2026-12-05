@@ -1,7 +1,10 @@
 mod render;
 mod summary;
 
-use crate::contract::{ContentUnitKind, SourceRange, SourceRangeUnit};
+use crate::contract::{
+    ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT,
+    MAX_RANGE_LABEL_CHARS,
+};
 use crate::office::{escape_markdown_cell, OfficeContent};
 use render::render_workbook;
 use std::cmp::Reverse;
@@ -44,13 +47,6 @@ struct XlsxRow {
 impl XlsxRow {
     fn chars(&self) -> usize {
         self.text.chars().count() + 1 + self.separator.as_ref().map_or(0, |s| s.chars().count() + 1)
-    }
-
-    fn useful(&self) -> bool {
-        matches!(
-            self.kind,
-            ContentUnitKind::TableRow | ContentUnitKind::Total
-        )
     }
 }
 
@@ -293,8 +289,8 @@ pub(super) struct SheetSample {
 impl SheetSample {
     pub fn new(name: &str, limit: usize) -> Self {
         Self {
-            name: name.chars().take(512).collect(),
-            limit: limit.min(512),
+            name: name.chars().take(MAX_RANGE_LABEL_CHARS).collect(),
+            limit: limit.min(MAX_CONTENT_UNITS),
             rows: BTreeMap::new(),
             seen: 0,
             priority: 0,
@@ -370,8 +366,8 @@ impl SheetSample {
         let first = scores.keys().next().copied();
         let mut columns: Vec<_> = scores.keys().copied().collect();
         columns.sort_by_key(|c| (Some(*c) != first, Reverse(scores[c]), *c));
-        let mut truncated = self.truncated || columns.len() > max_columns.min(128);
-        columns.truncate(max_columns.min(128));
+        let mut truncated = self.truncated || columns.len() > max_columns.min(MAX_RANGES_PER_UNIT);
+        columns.truncate(max_columns.min(MAX_RANGES_PER_UNIT));
         columns.sort_unstable();
         let max_rows = cell_limit / columns.len().max(1);
         if rows.len() > max_rows {
