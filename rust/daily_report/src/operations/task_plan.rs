@@ -143,7 +143,17 @@ fn task_definition(
     } else {
         false
     };
-    let mut plan = json!({"project_root":root,"program":program,"config_dir":config_dir,"arguments":arguments,"schedule":schedule,"task_name":task_name,"task_path":"\\","user_sid":sid,"owner_marker":owner,"data_dir":display_path(&config.paths.data_dir),"work_dir":display_path(&config.paths.work_dir),"reports_dir":display_path(&config.paths.reports_dir),"credential_present":!config.api_key().is_empty(),"capabilities_configured":config.llm.context_window_tokens.is_some()&&config.llm.verified_max_output_tokens.is_some(),"model_check_verified":verified,"xml":document});
+    let mut plan = json!({
+        "project_root": root, "program": program, "config_dir": config_dir,
+        "arguments": arguments, "schedule": schedule, "task_name": task_name,
+        "task_path": "\\", "user_sid": sid, "owner_marker": owner,
+        "data_dir": display_path(&config.paths.data_dir),
+        "work_dir": display_path(&config.paths.work_dir),
+        "reports_dir": display_path(&config.paths.reports_dir),
+        "credential_present": !config.api_key().is_empty(),
+        "capabilities_configured": config.llm.verified_token_limits().is_ok(),
+        "model_check_verified": verified, "xml": document,
+    });
     if matches!(kind, TaskKind::Health) {
         plan["kind"] = json!("health");
     }

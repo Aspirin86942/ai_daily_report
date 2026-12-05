@@ -132,6 +132,35 @@ fn reasoning_configuration_preserves_legacy_fingerprints_and_rejects_mixed_proto
 }
 
 #[test]
+fn model_limits_have_the_same_readiness_in_config_task_and_request_planning() {
+    let (_dir, mut config) = fixture();
+    for (context, maximum, missing) in [
+        (None, None, Some("模型上下文容量尚未确认")),
+        (None, Some(256), Some("模型上下文容量尚未确认")),
+        (Some(4096), None, Some("模型输出容量尚未确认")),
+        (Some(4096), Some(256), None),
+    ] {
+        config.llm.context_window_tokens = context;
+        config.llm.verified_max_output_tokens = maximum;
+        assert_eq!(
+            config.config_check()["model_limits_verified"],
+            missing.is_none()
+        );
+        let plan = operations::task_plan(&config, "S-1-5-21-123", now()).unwrap();
+        assert_eq!(plan["capabilities_configured"], missing.is_none());
+
+        let limit = ai_daily_report::model::plan::request_limit(&config.llm, 128);
+        if let Some(message) = missing {
+            let error = limit.unwrap_err();
+            assert_eq!(error.code, "MODEL_CAPABILITY_UNVERIFIED");
+            assert_eq!(error.message, message);
+        } else {
+            assert_eq!(limit.unwrap(), 4096 - 1024 - 128);
+        }
+    }
+}
+
+#[test]
 fn task_plan_is_read_only_escapes_xml_and_uses_direct_rust_entry() {
     let (_dir, config) = fixture();
     let plan = operations::task_plan(&config, "S-1-5-21-123", now()).unwrap();

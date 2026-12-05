@@ -73,12 +73,7 @@ pub(super) fn payload(
     Ok(value)
 }
 pub fn request_limit(llm: &Llm, output: u64) -> Result<usize, ReportError> {
-    let context = llm
-        .context_window_tokens
-        .ok_or_else(|| ReportError::new("MODEL_CAPABILITY_UNVERIFIED", "模型上下文容量尚未确认"))?;
-    let maximum = llm
-        .verified_max_output_tokens
-        .ok_or_else(|| ReportError::new("MODEL_CAPABILITY_UNVERIFIED", "模型输出容量尚未确认"))?;
+    let (context, maximum) = llm.verified_token_limits()?;
     if output > maximum.min(llm.max_tokens) || output == 0 {
         return Err(ReportError::new(
             "MODEL_OUTPUT_LIMIT_INVALID",

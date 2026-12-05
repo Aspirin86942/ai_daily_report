@@ -1,4 +1,4 @@
-use super::schema::{invalid, valid_endpoint_url, AppConfig};
+use super::schema::{invalid, valid_endpoint_url, AppConfig, Llm};
 use crate::{
     infra::json::fingerprint,
     types::{shanghai, DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE},
@@ -7,6 +7,18 @@ use crate::{
 use chrono::Utc;
 use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
+
+impl Llm {
+    pub(crate) fn verified_token_limits(&self) -> Result<(u64, u64), ReportError> {
+        let context = self.context_window_tokens.ok_or_else(|| {
+            ReportError::new("MODEL_CAPABILITY_UNVERIFIED", "模型上下文容量尚未确认")
+        })?;
+        let output = self.verified_max_output_tokens.ok_or_else(|| {
+            ReportError::new("MODEL_CAPABILITY_UNVERIFIED", "模型输出容量尚未确认")
+        })?;
+        Ok((context, output))
+    }
+}
 
 impl AppConfig {
     pub fn fingerprint(&self, recovery: bool) -> Result<String, ReportError> {
@@ -188,6 +200,6 @@ impl AppConfig {
     pub fn config_check(&self) -> Value {
         json!({"status":"ok", "config_dir":self.config_dir, "timezone":self.report.timezone,
             "local_date":Utc::now().with_timezone(&shanghai()).date_naive(),
-            "max_attempts":self.llm.max_retries, "model_limits_verified":self.llm.context_window_tokens.is_some() && self.llm.verified_max_output_tokens.is_some()})
+            "max_attempts":self.llm.max_retries, "model_limits_verified":self.llm.verified_token_limits().is_ok()})
     }
 }
