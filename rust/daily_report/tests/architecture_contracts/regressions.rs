@@ -319,6 +319,30 @@ mod from_root_definition {
 }
 
 #[test]
+fn wire_enum_reexports_keep_the_dependency_on_the_declaring_module() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+macro_rules! wire_enum {
+    (pub enum $name:ident { $var:ident => $value:literal }) => { pub enum $name { $var } };
+}
+mod api { pub use crate::labels::*; }
+mod labels {
+    wire_enum! { pub enum Status { Success => "success" } }
+    pub fn record(_: crate::client::Entry) {}
+}
+mod client {
+    pub struct Entry;
+    pub type Status = crate::api::Status;
+}
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert!(graph.submodule_edges["client"].contains_key("labels"));
+    assert!(!Tarjan::find_cycles(&graph.submodule_edges).is_empty());
+}
+
+#[test]
 fn binary_root_helpers_belong_to_the_entry_layer_without_fabricating_cycles() {
     let root = fixture(&[(
         "src/bin/tool.rs",

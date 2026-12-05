@@ -1,10 +1,164 @@
 use daily_parsers::contract::{ParseRequest, ParserBackend, WorkerLane};
 use daily_parsers::office::{parse, MAX_XLSX_FILE_BYTES};
-use daily_parsers::settings::OfficeParseProfile;
+use daily_parsers::settings::{DiagnosticStage, ErrorCode, OfficeParseProfile, ParseStatus};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::time::UNIX_EPOCH;
 use tempfile::tempdir;
+
+// These methods are also part of the public const API.
+const _: [&str; 5] = [
+    ParserBackend::LightTextV2.as_str(),
+    WorkerLane::RustCore.as_str(),
+    ParseStatus::Success.as_str(),
+    DiagnosticStage::Request.as_str(),
+    ErrorCode::InvalidRequest.as_str(),
+];
+
+// Fixed variant/spelling pairs and their order come from the 99114f89 wire contract.
+fn assert_wire_spellings<T>(cases: &[(T, &str)], as_str: fn(T) -> &'static str)
+where
+    T: Copy + std::fmt::Debug + PartialEq + serde::Serialize + serde::de::DeserializeOwned,
+{
+    for &(variant, spelling) in cases {
+        assert_eq!(as_str(variant), spelling);
+        assert_eq!(serde_json::to_value(variant).unwrap(), spelling);
+        assert_eq!(
+            serde_json::from_value::<T>(spelling.into()).unwrap(),
+            variant
+        );
+    }
+
+    let names = cases
+        .iter()
+        .map(|(_, spelling)| format!("`{spelling}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let error = serde_json::from_value::<T>("unknown".into()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("unknown variant `unknown`, expected one of {names}")
+    );
+}
+
+#[test]
+fn parser_backend_wire_contract() {
+    use ParserBackend::*;
+    let cases = [
+        (LightTextV2, "light_text_v2"),
+        (RustOfficeOxideV2, "rust_office_oxide_v2"),
+        (RustXlsxBoundedV2, "rust_xlsx_bounded_v2"),
+        (RustXlsCalamineV3, "rust_xls_calamine_v3"),
+        (RustPdfiumV3, "rust_pdfium_v3"),
+        (RustLegacyOfficeV3, "rust_legacy_office_v3"),
+    ];
+    assert_wire_spellings(&cases, ParserBackend::as_str);
+}
+
+#[test]
+fn worker_lane_wire_contract() {
+    use WorkerLane::*;
+    let cases = [
+        (RustCore, "rust_core"),
+        (RustOfficeProcessV3, "rust_office_process_v3"),
+        (RustOfficeInProcess, "rust_office_in_process"),
+        (RustPdfProcessV3, "rust_pdf_process_v3"),
+    ];
+    assert_wire_spellings(&cases, WorkerLane::as_str);
+}
+
+#[test]
+fn parse_status_wire_contract() {
+    use ParseStatus::*;
+    let cases = [
+        (Success, "success"),
+        (Error, "error"),
+        (Timeout, "timeout"),
+        (NotParsed, "not_parsed"),
+    ];
+    assert_wire_spellings(&cases, ParseStatus::as_str);
+}
+
+#[test]
+fn diagnostic_stage_wire_contract() {
+    use DiagnosticStage::*;
+    let cases = [
+        (Request, "request"),
+        (Discovery, "discovery"),
+        (Cache, "cache"),
+        (Parse, "parse"),
+        (Context, "context"),
+        (Process, "process"),
+        (Doctor, "doctor"),
+        (Internal, "internal"),
+    ];
+    assert_wire_spellings(&cases, DiagnosticStage::as_str);
+}
+
+#[test]
+fn error_code_wire_contract() {
+    use ErrorCode::*;
+    let cases = [
+        (InvalidRequest, "INVALID_REQUEST"),
+        (ContractVersionMismatch, "CONTRACT_VERSION_MISMATCH"),
+        (WorkDirNotFound, "WORK_DIR_NOT_FOUND"),
+        (WorkDirNotDirectory, "WORK_DIR_NOT_DIRECTORY"),
+        (DiscoveryEntryUnreadable, "DISCOVERY_ENTRY_UNREADABLE"),
+        (FileTooLarge, "FILE_TOO_LARGE"),
+        (ParserStartFailed, "PARSER_START_FAILED"),
+        (ParserTimeout, "PARSER_TIMEOUT"),
+        (ParserInvalidPayload, "PARSER_INVALID_PAYLOAD"),
+        (ParserFailed, "PARSER_FAILED"),
+        (PdfProtected, "PDF_PROTECTED"),
+        (WorkerHandshakeFailed, "WORKER_HANDSHAKE_FAILED"),
+        (WorkerVersionMismatch, "WORKER_VERSION_MISMATCH"),
+        (WorkerBuildChanged, "WORKER_BUILD_CHANGED"),
+        (SourceVersionChanged, "SOURCE_VERSION_CHANGED"),
+        (CacheOpenFailed, "CACHE_OPEN_FAILED"),
+        (CacheWriteFailed, "CACHE_WRITE_FAILED"),
+        (ScanAlreadyRunning, "SCAN_ALREADY_RUNNING"),
+        (RequestInProgress, "REQUEST_IN_PROGRESS"),
+        (RequestIdConflict, "REQUEST_ID_CONFLICT"),
+        (RunNotFound, "RUN_NOT_FOUND"),
+        (RunCorrupt, "RUN_CORRUPT"),
+        (ContextBudgetInvalid, "CONTEXT_BUDGET_INVALID"),
+        (NotImplemented, "NOT_IMPLEMENTED"),
+        (RustCoreCrashed, "RUST_CORE_CRASHED"),
+        (StageDeadlineExhausted, "STAGE_DEADLINE_EXHAUSTED"),
+        (BudgetModelMismatch, "BUDGET_MODEL_MISMATCH"),
+        (
+            ContextFixedSectionsOverBudget,
+            "CONTEXT_FIXED_SECTIONS_OVER_BUDGET",
+        ),
+        (ProfileRouteInvariant, "PROFILE_ROUTE_INVARIANT"),
+        (SourceFileLimitExceeded, "SOURCE_FILE_LIMIT_EXCEEDED"),
+        (SourceGuardUnavailable, "SOURCE_GUARD_UNAVAILABLE"),
+        (ScannerDbSchemaMismatch, "SCANNER_DB_SCHEMA_MISMATCH"),
+        (DiagnosticsAggregated, "DIAGNOSTICS_AGGREGATED"),
+        (
+            SnapshotReuseProjectedAsFresh,
+            "SNAPSHOT_REUSE_PROJECTED_AS_FRESH",
+        ),
+        (
+            ParseCacheNotApplicableProjectedAsMiss,
+            "PARSE_CACHE_NOT_APPLICABLE_PROJECTED_AS_MISS",
+        ),
+        (
+            CacheMissReasonProjectedAsNewFile,
+            "CACHE_MISS_REASON_PROJECTED_AS_NEW_FILE",
+        ),
+        (SourceGuardNotProjected, "SOURCE_GUARD_NOT_PROJECTED"),
+        (WorkerRssUnavailable, "WORKER_RSS_UNAVAILABLE"),
+        (InternalError, "INTERNAL_ERROR"),
+    ];
+    assert_wire_spellings(&cases, ErrorCode::as_str);
+    for (value, spelling) in cases {
+        assert_eq!(spelling.parse::<ErrorCode>().unwrap(), value);
+    }
+    let unknown: serde::de::value::Error = "unknown".parse::<ErrorCode>().unwrap_err();
+    let json_error = serde_json::from_value::<ErrorCode>("unknown".into()).unwrap_err();
+    assert_eq!(unknown.to_string(), json_error.to_string());
+}
 
 #[test]
 fn strict_worker_request_parses_bounded_xlsx() {

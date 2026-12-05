@@ -30,54 +30,27 @@ pub struct WorkerDiagnostic {
     pub backend: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ParserBackend {
-    #[serde(rename = "light_text_v2")]
-    LightTextV2,
-    #[serde(rename = "rust_office_oxide_v2")]
-    RustOfficeOxideV2,
-    #[serde(rename = "rust_xlsx_bounded_v2")]
-    RustXlsxBoundedV2,
-    #[serde(rename = "rust_xls_calamine_v3")]
-    RustXlsCalamineV3,
-    #[serde(rename = "rust_pdfium_v3")]
-    RustPdfiumV3,
-    #[serde(rename = "rust_legacy_office_v3")]
-    RustLegacyOfficeV3,
+wire_enum! {
+    pub enum ParserBackend {
+        LightTextV2 => "light_text_v2",
+        RustOfficeOxideV2 => "rust_office_oxide_v2",
+        RustXlsxBoundedV2 => "rust_xlsx_bounded_v2",
+        RustXlsCalamineV3 => "rust_xls_calamine_v3",
+        RustPdfiumV3 => "rust_pdfium_v3",
+        RustLegacyOfficeV3 => "rust_legacy_office_v3",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerLane {
-    RustCore,
-    RustOfficeProcessV3,
-    RustOfficeInProcess,
-    RustPdfProcessV3,
-}
-
-impl WorkerLane {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RustCore => "rust_core",
-            Self::RustOfficeProcessV3 => "rust_office_process_v3",
-            Self::RustOfficeInProcess => "rust_office_in_process",
-            Self::RustPdfProcessV3 => "rust_pdf_process_v3",
-        }
+wire_enum! {
+    pub enum WorkerLane {
+        RustCore => "rust_core",
+        RustOfficeProcessV3 => "rust_office_process_v3",
+        RustOfficeInProcess => "rust_office_in_process",
+        RustPdfProcessV3 => "rust_pdf_process_v3",
     }
 }
 
 impl ParserBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LightTextV2 => "light_text_v2",
-            Self::RustOfficeOxideV2 => "rust_office_oxide_v2",
-            Self::RustXlsxBoundedV2 => "rust_xlsx_bounded_v2",
-            Self::RustXlsCalamineV3 => "rust_xls_calamine_v3",
-            Self::RustPdfiumV3 => "rust_pdfium_v3",
-            Self::RustLegacyOfficeV3 => "rust_legacy_office_v3",
-        }
-    }
-
     pub fn for_extension(extension: &str, legacy_enabled: bool) -> Option<Self> {
         match extension {
             ".txt" | ".md" | ".csv" | ".json" | ".log" => Some(Self::LightTextV2),

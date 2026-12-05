@@ -393,7 +393,7 @@ fn literal_suffix(expr: &Expr) -> String {
     suffix
 }
 
-fn declaration(item: &Item) -> Option<(&syn::Ident, &syn::Visibility)> {
+fn declaration(item: &Item) -> Option<(String, bool)> {
     let (name, attrs, vis): (_, &[Attribute], _) = match item {
         Item::Const(item) => (&item.ident, &item.attrs, &item.vis),
         Item::Enum(item) => (&item.ident, &item.attrs, &item.vis),
@@ -405,9 +405,24 @@ fn declaration(item: &Item) -> Option<(&syn::Ident, &syn::Visibility)> {
         Item::TraitAlias(item) => (&item.ident, &item.attrs, &item.vis),
         Item::Type(item) => (&item.ident, &item.attrs, &item.vis),
         Item::Union(item) => (&item.ident, &item.attrs, &item.vis),
+        Item::Macro(item) if item.mac.path.is_ident("wire_enum") && !test_only(&item.attrs) => {
+            // This workspace macro declares a single enum. Its labels are string literals.
+            let header = |input: ParseStream<'_>| {
+                let attrs = input.call(Attribute::parse_outer)?;
+                let visibility: syn::Visibility = input.parse()?;
+                input.parse::<Token![enum]>()?;
+                let name: syn::Ident = input.parse()?;
+                let _: TokenStream = input.parse()?;
+                Ok((!test_only(&attrs))
+                    .then(|| (name.to_string(), visible_from_parent(&visibility))))
+            };
+            return header
+                .parse2(item.mac.tokens.clone())
+                .expect("wire_enum! declaration");
+        }
         _ => return None,
     };
-    (!test_only(attrs)).then_some((name, vis))
+    (!test_only(attrs)).then(|| (name.to_string(), visible_from_parent(vis)))
 }
 
 fn visible_from_parent(visibility: &syn::Visibility) -> bool {
@@ -492,8 +507,7 @@ impl SourceVisitor<'_, '_> {
             if matches!(item, Item::Mod(_)) {
                 continue;
             }
-            if let Some((ident, visibility)) = declaration(item) {
-                let name = ident.to_string();
+            if let Some((name, public)) = declaration(item) {
                 let name = unraw(&name);
                 let owner = if namespace == 0 {
                     let owner = if self.scan.graph.binary_entry && name == "main" {
@@ -515,12 +529,9 @@ impl SourceVisitor<'_, '_> {
                 } else {
                     module.clone()
                 };
-                self.scan.names.declare_item(
-                    namespace,
-                    name,
-                    &owner,
-                    visible_from_parent(visibility),
-                );
+                self.scan
+                    .names
+                    .declare_item(namespace, name, &owner, public);
             }
         }
         // Register use aliases before assigning a root impl to its defining type.
@@ -564,7 +575,7 @@ impl SourceVisitor<'_, '_> {
                 .into_iter()
                 .find(|owner| owner.starts_with("crate::"));
         }
-        let name = declaration(item)?.0.to_string();
+        let (name, _) = declaration(item)?;
         self.scan.graph.root_definitions.get(unraw(&name)).cloned()
     }
 

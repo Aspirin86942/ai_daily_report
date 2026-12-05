@@ -1,26 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-// Each public variant is listed once. Serde independently derives the wire spelling.
-macro_rules! diagnostic_enum {
-    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        $(#[$attr])*
-        pub enum $name { $($variant),+ }
-
-        impl $name {
-            pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $wire),+ }
-            }
-
-            #[cfg(test)]
-            const ALL: &[Self] = &[$(Self::$variant),+];
-        }
-    };
-}
-
-diagnostic_enum! {
+wire_enum! {
     /// Error code spellings consumed by existing scanner diagnostics and cache records.
-    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
     pub enum ErrorCode {
         InvalidRequest => "INVALID_REQUEST",
         ContractVersionMismatch => "CONTRACT_VERSION_MISMATCH",
@@ -64,8 +45,7 @@ diagnostic_enum! {
     }
 }
 
-diagnostic_enum! {
-    #[serde(rename_all = "snake_case")]
+wire_enum! {
     pub enum DiagnosticStage {
         Request => "request",
         Discovery => "discovery",
@@ -97,23 +77,12 @@ pub struct Diagnostic {
     pub backend: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParseStatus {
-    Success,
-    Error,
-    Timeout,
-    NotParsed,
-}
-
-impl ParseStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Error => "error",
-            Self::Timeout => "timeout",
-            Self::NotParsed => "not_parsed",
-        }
+wire_enum! {
+    pub enum ParseStatus {
+        Success => "success",
+        Error => "error",
+        Timeout => "timeout",
+        NotParsed => "not_parsed",
     }
 }
 
@@ -138,19 +107,4 @@ pub struct RefillRoundAudit {
     pub reserved_chars: u64,
     pub refunded_chars: u64,
     pub refunded_classification_pages: u64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diagnostic_names_match_the_serialized_contract() {
-        for &value in ErrorCode::ALL {
-            assert_eq!(value.as_str(), serde_json::to_value(value).unwrap());
-        }
-        for &value in DiagnosticStage::ALL {
-            assert_eq!(value.as_str(), serde_json::to_value(value).unwrap());
-        }
-    }
 }

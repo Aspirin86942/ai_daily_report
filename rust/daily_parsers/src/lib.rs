@@ -1,4 +1,27 @@
 //! Shared discovery, bounded document parsing and typed evidence.
+
+// Both the serialized name and the static label use the same public spelling.
+macro_rules! wire_enum {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+        pub enum $name {
+            $(
+                #[serde(rename = $wire)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+    };
+}
+
 pub mod contract;
 pub mod discovery;
 pub mod office;
