@@ -22,18 +22,18 @@ const APPROVED_ROOTS: [&str; 4] = [
 
 fn workspace_graphs() -> &'static BTreeMap<String, CrateGraph> {
     static GRAPHS: OnceLock<BTreeMap<String, CrateGraph>> = OnceLock::new();
-    GRAPHS.get_or_init(|| {
-        let rust_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("daily_report lives under rust/");
-        cargo_product_targets()
-            .into_iter()
-            .map(|(root, binary)| {
-                let graph = build_crate_graph(&rust_dir.join(&root), binary);
-                (root, graph)
-            })
-            .collect()
-    })
+    GRAPHS.get_or_init(|| product_graphs(cargo_metadata()))
+}
+
+fn product_graphs(metadata: &serde_json::Value) -> BTreeMap<String, CrateGraph> {
+    let rust_dir = Path::new(metadata["workspace_root"].as_str().unwrap());
+    cargo_product_targets(metadata)
+        .into_iter()
+        .map(|(root, binary)| {
+            let graph = build_crate_graph(&rust_dir.join(&root), binary);
+            (root, graph)
+        })
+        .collect()
 }
 
 struct Tarjan<'a> {
@@ -538,32 +538,33 @@ fn single_source_of_truth_invariants() {
 
 fn cargo_metadata() -> &'static serde_json::Value {
     static METADATA: OnceLock<serde_json::Value> = OnceLock::new();
-    METADATA.get_or_init(|| {
-        let output = Command::new(env!("CARGO"))
-            .current_dir(repo_root().join("rust"))
-            .args([
-                "metadata",
-                "--manifest-path",
-                "Cargo.toml",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--locked",
-                "--offline",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "cargo metadata: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
-    })
+    METADATA.get_or_init(|| read_cargo_metadata(&repo_root().join("rust")))
 }
 
-fn cargo_product_targets() -> Vec<(String, bool)> {
-    let metadata = cargo_metadata();
+fn read_cargo_metadata(workspace: &Path) -> serde_json::Value {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace)
+        .args([
+            "metadata",
+            "--manifest-path",
+            "Cargo.toml",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--locked",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn cargo_product_targets(metadata: &serde_json::Value) -> Vec<(String, bool)> {
     let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
     let mut compiled = Vec::new();
     for package in metadata["packages"].as_array().unwrap() {
@@ -592,7 +593,7 @@ fn cargo_product_targets() -> Vec<(String, bool)> {
 
 #[test]
 fn architecture_checks_cover_cargo_production_targets() {
-    let mut compiled: Vec<_> = cargo_product_targets()
+    let mut compiled: Vec<_> = cargo_product_targets(cargo_metadata())
         .into_iter()
         .map(|(root, _)| root)
         .collect();

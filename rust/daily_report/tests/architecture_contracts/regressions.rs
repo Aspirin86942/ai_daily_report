@@ -344,22 +344,31 @@ mod client {
 
 #[test]
 fn binary_root_helpers_belong_to_the_entry_layer_without_fabricating_cycles() {
-    let root = fixture(&[(
-        "src/bin/tool.rs",
-        r#"
+    let root = fixture(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='architecture-probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        ),
+        ("src/lib.rs", "pub fn helper() {}"),
+        (
+            "src/bin/tool.rs",
+            r#"
 mod reader {
     pub(super) fn start() { super::helper(); }
 }
 fn helper() {}
 fn main() { reader::start(); }
 "#,
-    )]);
-    let graph = build_crate_graph(&root.path().join("src/bin/tool.rs"), true);
-    assert_eq!(dependencies(&graph, super::ROOT), ["reader"]);
-    assert_eq!(dependencies(&graph, "reader"), ["crate::helper"]);
+        ),
+    ]);
+    let graphs = super::product_graphs(&super::read_cargo_metadata(root.path()));
+    assert!(!graphs["src/lib.rs"].binary_entry);
+    let graph = &graphs["src/bin/tool.rs"];
+    assert_eq!(dependencies(graph, super::ROOT), ["reader"]);
+    assert_eq!(dependencies(graph, "reader"), ["crate::helper"]);
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
     assert_eq!(
-        super::layer_violations(&graph, &[&["reader"], &[super::ROOT]]),
+        super::layer_violations(graph, &[&["reader"], &[super::ROOT]]),
         ["reader (L0) -> crate::helper (L1) (tool.rs:2)"]
     );
 }
