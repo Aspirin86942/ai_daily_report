@@ -1,5 +1,62 @@
 # 架构降熵决策记录（ADR）与待确认事项
 
+## 三轮系统治理决策（2026-12-05，分支 `Aspirin86942/arch-deentropy-20261205`）
+
+本轮基于本地 `main`（`8e1ae9cc`），按「单一真相来源 → 深度模块解耦 → 全工作区子模块零环 → 工具链与 CI 门禁固化」的顺序以 8 个原子提交推进，全部历史回放、数据库 Schema、PDF 协议 v1、退出码及运维边界保持兼容。
+
+### ADR-019　收口个人存储契约并修正保留期与路径边界（`328f7f7e`）
+
+- **背景**：`processing_cache` 快照子目录与锁名、快照文件名语法、`personal_run:` 标记和明细字节估算在 `operations/rollback`、`run`、`maintenance/retention`、`store` 间重复拼接；`store/personal.rs` 以字符串字典序比较带微秒的 RFC3339 时间戳导致精度边界错误；`evidence.rs::comparable` 未处理 Windows `\\?\UNC\`；`store::file_sha` 误把 `BACKUP_PATH_REDIRECTED` 吞并并重复校验重定向；`store/periods` 与 `store/reports` 互调成环。
+- **决策**：在 `processing_cache` 封装 `SNAPSHOTS_SUBDIR`、`snapshots_dir`、`acquire_lock` 与 `infra::locking::is_lock_filename`；在 `snapshots.rs` 统一文件名解析与路径生成并删除死函数 `reject_redirects`/`fingerprint`；`store/personal.rs` 改用解析后的 UTC 时间与固定 6 位微秒格式比较，拆分 `compact_personal_until` 保留 `is_resumable_unpublished_run` 语义，统一 `PERSONAL_RUN_MARKER = "5"` 与明细字节 SQL；增加 `Store::quick_check()`，删除 `store::file_sha`，将 `read_run`/`daily_pointer` 下沉至 `store/queries.rs` 消除子模块环；`evidence.rs::comparable` 复用 `strip_verbatim_prefix`。
+- **Deletion Test**：移除 `store::file_sha`、`snapshots::{reject_redirects, fingerprint}` 和 `operations::display_path` 后，调用方直接使用规范原语且消除了错误码掩盖。
+
+### ADR-020　分离冻结个人日报规划、执行与渲染并清理死代码（`f6836adb`）
+
+- **背景**：`model/` 内部存在三向子模块环；`run/personal.rs`（803 行）混杂 v5/v6/v7 输入分派、历史兼容与网络传输；活动模板文件名与 `include_str!` 在 `reports/personal`、`operations/doctor` 和 `run/personal` 间重复；多处遗留不可达代码（`finish`、`audited_calls`、`TransportFailure::retryable`、`HttpResponse.retry_after`、`FrozenCall`、`RecoveryInputs`）增加阅读负担。
+- **决策**：将 `model/plan.rs` 独立为纯叶模块，拆分 `model/personal/{planner,step,validation}` 与 `model/runner.rs` 并将 `model/mod.rs` 缩为 9 行门面；将 `run/personal.rs` 拆分为 `run/personal/{mod,input,legacy,transport}` 并以显式 `InputFormat::{LegacyV5, DetailedV6, BoundedV7}` 分派；用 `active_template!` 宏统一活动模板嵌入并由 `doctor` 复用；在 `types` / `config` / `lib` / `reports::personal::material` 统一 `MAX_HTTP_RESPONSE_BYTES`、`valid_endpoint_url`、4 项可重试网络错误码、附件链接规则及范围格式化；删除上述 6 组已核实死代码。
+- **兼容验证**：3 份历史保留包回放逐字节一致，9 项合成事实定位全通过，远程请求为 0。
+
+### ADR-021　跨包统一解析审计、路由与来源校验并切断 `reports -> scan`（`9af319d4`）
+
+- **背景**：`daily_parsers/src/text/daily_text.rs` 维护了与 `AuditTextBuilder` 平行的 `TextOutput`；错误码/阶段字符串、扩展名到后端映射、verbatim 前缀剥离、文件身份哈希和 64 位小写 SHA-256 校验在三个包内多处复制；`reports/data.rs::ReportSource::from_scan` 让领域层 `reports` 反向依赖 `scan`。
+- **决策**：为 `AuditTextBuilder` 补充 `push_exact`/`set_encoding` 并强制 `MAX_RANGES_PER_UNIT` 后删除 `TextOutput`；新增 `ErrorCode::as_str()`、`DiagnosticStage::as_str()`、`ParserBackend::{for_extension, is_legacy_extension}`；将 `strip_verbatim_prefix`、`file_identity_sha256`、`source_version_from_metadata` 与 `daily_parsers::valid_sha256` 收口为三包唯一实现；在 `pdf_worker/src/ocr/inference.rs` 缓存构建清单；收敛 `office/` XML 反转义、小端读取与图表常量；删除死类型/函数 `ScanSource`、`ReportSource::from_scan`、`TEXT_FILE_TYPES`、`settings/context.rs`、`pdf_worker_path()` 与无用发现守卫字段。
+- **架构收益**：永久切断 `reports -> scan` 边，净减 99 行生产代码，OCR 全目标编译保持 0 警告。
+
+### ADR-022　解耦检索、发布与命令分发并强化 SQLite 重定向拦截（`13f8d08f`）
+
+- **背景**：`search/` 存在内部子模块环；`publish` 仅为不可变原子落盘依赖 `processing_cache`；`infra/sqlite.rs` 未对读写连接统一拦截重解析点；`health.rs::check_reports_db` 与 `main.rs::execute` 过长。
+- **决策**：将 `search.rs` 拆出无环的 `search/{types,extract,render}` 并复用 `reports/period.rs` 字段清单；将无配额的 `write_immutable_file` 迁入 `infra/fs.rs` 彻底切断 `publish -> processing_cache`；在 `infra/sqlite.rs` 对 `reports.sqlite3` 与 `report_search.sqlite3` 均执行重定向拦截；统一 `publish::daily_report_path`、`Schedule::health_task_name()` 与 `App::acquire_report_lock()`，并分解 `health.rs::check_reports_db` 与 `main.rs::execute`。
+- **兼容边界**：保留检索索引 v7、`logs/.health-publish.lock`（`File::try_lock()`）、先附件后正文发布顺序及 CLI 退出码 `0/1/2/3`。
+
+### ADR-023　消除三个 Rust 包全部内部子模块循环（`8d6c983a`）
+
+- **背景**：二轮实现了顶层模块 0 环，但三个 Crate 的父子/兄弟模块之间仍残留多处内部循环（如 `settings`、`text`、`office`、`discovery`、`pdf_worker/excerpt`、`scan/{mod,cache,allocation}`、`config`、`store`、`run`、`reports/personal`）。
+- **决策**：为共享纯数据结构、常量和无状态规则提取精简叶模块（`settings/base`、`text/common`、`office/common`、`office/spreadsheet/model`、`discovery/filter`、`pdf_worker/src/excerpt/text`、`scan/snapshot`、`scan/cache/types`、`scan/allocation/types`、`config/schema`、`store/core`、`run/app`、`reports/personal/types`），将 `scan/cache.rs` 剩余 SQL 移入 `storage.rs` 并由 `ScanCache::check_existing` 承接健康检查读取，同步将 `daily_report/src/run/app.rs` 纳入 `rust/parser-inputs.json`。
+- **结果**：`daily_parsers`（40 节点）、`pdf_worker`（13 节点）、`daily_report` 库（94 节点）与二进制入口（9 节点）共 156 个节点全部收敛为 **0 环**。
+
+### ADR-024　收敛 Windows 发布脚本、历史维护工具与 Rust 测试基础设施（`f004a545`）
+
+- **背景**：14 份 PowerShell 发布/运维脚本重复定义文档清单、版本号校验、SHA-256 与构建身份断言；`scripts/prepare_rust_dependencies.ps1` 缺少严格模式与临时校验落盘；两份历史维护 Python 脚本存在全局模块状态污染、10 处私有符号导入与句柄泄漏；Rust 测试存在 4 份重复本机 HTTP 替身、已退役的 `schema_version: 3` 测试分支及仅剩 1 行转发的 `store/locking.rs`。
+- **决策**：在 [`scripts/release_common.ps1`](../../scripts/release_common.ps1) 统一 `$ReleaseDocs`、`Test-ReleaseVersion`、`Get-LowerSha256`、`Assert-ReleaseBuildIdentity` 与带 `finally` 清理的 `Write-ReleaseJson`（全部 14 份脚本保持纯 ASCII 无 BOM 且不破坏历史回滚包）；加固 `scripts/prepare_rust_dependencies.ps1` 并修正 `scripts/README.md` 漂移；提取仅依赖标准库的 [`scripts/_historical_artifact_common.py`](../../scripts/_historical_artifact_common.py) 并统一 `scripts/verify_rich_facts.py` 只读 SQLite URI；Rust 侧提取 [`tests/support/http_stub.rs`](../../rust/daily_report/tests/support/http_stub.rs)，清理退役模型分支，修复 `cargo test --examples` 重复声明，并在迁移测试调用方后删除 `rust/daily_report/src/store/locking.rs`。
+
+### ADR-025　固化子模块零环、跨工具链单一真相与 Windows CI 门禁（`91aa3bfc`）
+
+- **背景**：仅有顶层模块检查无法阻止子模块再次成环，也无法自动发现活动模板、发布清单、`build-inputs.json`、`Cargo.toml`、示例配置与 PowerShell 编码之间的漂移。
+- **决策**：扩展 [`rust/daily_report/tests/architecture_contracts.rs`](../../rust/daily_report/tests/architecture_contracts.rs)（含 [`namespace.rs`](../../rust/daily_report/tests/architecture_contracts/namespace.rs)）至 23 项测试：新增四入口 156 节点子模块 Tarjan 无环检查及正反回归样例；收紧分层边界（`reports` 禁依赖 `scan`、`publish` 禁依赖 `processing_cache`、`snapshots` 仅允许 `{infra, processing_cache, types, ReportError}`）；将生产源码上限从 `31,906` 收紧至 **`31,800`** 行；新增跨三包 `\\?\UNC\`、`Connection::open(`、`.cache-ledger.json`、锁名前后缀、`personal_run:`、活动模板单点嵌入与发布清单字节同步、`build-inputs.json` vs `Cargo.toml` 8 项依赖与 `pdfium_7881` 同步、`config/settings.example.yaml` 校验及 14 份 PowerShell 纯 ASCII 无 BOM 检查；在 [`.github/workflows/rust-gates.yml`](../../.github/workflows/rust-gates.yml) 补充 OCR 编译、`cargo test --workspace --examples --locked` 与 5 套隔离 Windows PowerShell 回归；在 [`docs/contracts/scanner-context-v1.md`](../contracts/scanner-context-v1.md) 订正 PDF 协议为 `v1` 并显式标注历史 PyO3/v1 Schema 适用边界。
+
+### 三轮待确认事项（Deferred / Product & Authorization Required）
+
+以下事项涉及产品默认值兼容指纹、历史资产退场授权或生产发布切换，在本隔离治理分支中仅登记、不擅自执行：
+
+| 事项 | 现状与架构影响 | 建议动作与前置条件 |
+| --- | --- | --- |
+| 配置默认值与 `DEFAULT_IGNORED_PATTERNS` 对齐 | `config/settings.example.yaml` 与 `config.defaults.json` / `scan/config.rs` 存在已知漂移（默认忽略模式缺少 `.env*`/`*.key`/`*.pem`；`llm.max_tokens` 8192 vs 2048；`max_request_utf8_bytes` 1.6M vs 160K；`snapshot_max_mib` 8 vs 512；`ScannerSettings` 保留 11 个无操作 `summary_*` 字段）。改动会影响 `AppConfig::fingerprint` 与 `SnapshotRules` 摘要。 | 由产品确认是否接受指纹/缓存键变更，并在显式迁移窗口统一默认值及清理无操作字段。 |
+| 历史与孤立资产退场 | `scripts/archive_scanner_database.ps1` 调用已退役命令（已在 `scripts/README.md` 标明历史）；`rust/daily_report/tests/fixtures/` 有 7 份未引用夹具；`tests/fixtures/` 下 `scanner_contract/v1`、`scanner_golden`、`pdf_benchmark` 3 组树无活跃引用；主工作区磁盘残留 5 个未跟踪旧目录（`rust/{discovery,office_parser,pdf_extract_bench,report_app,scanner_cli}`）；3 份仅测试使用的历史渲染模板（`personal_daily_*template_v{5,6}.md`）仍参与 `AI_DAILY_REPORT_BUILD`。 | 按 `AGENTS.md` 取得显式退场授权后，先哈希归档再清理，避免影响历史恢复基线。 |
+| `rust/parser-inputs.json` 与 `daily_report/build.rs` 对齐 | `parser-inputs.json` 包含测试文件 `scan/tests.rs`、`scan/cache/tests.rs` 且未列入被 `run/personal_scan.rs` 引用的 `run/input.rs`；`daily_report/build.rs` 尚未对齐 `daily_parsers/build.rs` 的重解析点拦截与定长帧哈希。 | 调整会变更解析器与应用构建身份，建议在下一次计划发布包迭代中一并更新。 |
+| 分支合并、Windows 发布包构建与计划任务切换 | 全部治理变更位于隔离工作树分支 `Aspirin86942/arch-deentropy-20261205`，本地 `main`（`8e1ae9cc`）、`config-rust/`、`data/`、`.releases/`、`.artifacts/` 与正式计划任务均为 0 改动。 | 经评审与运维授权后，合并入 `main`、执行 `scripts/build_windows_release.ps1` 与 `accept_windows_bundle.ps1` 并按受控流程切换任务。 |
+
+---
+
 ## 续轮决策
 
 判断一个抽象是否值得保留时，检查移除它后，调用方是否还要分别处理相同的状态、顺序或错误。附件渲染与冻结输入恢复都用这个问题划分责任。[John Ousterhout 的软件设计课程讲义](https://web.stanford.edu/~ouster/cgi-bin/cs190-winter18/lecture.php?topic=modularDesign)

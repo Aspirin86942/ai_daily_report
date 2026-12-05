@@ -1,6 +1,41 @@
 # 架构降熵优化进度与度量台账
 
-## 本轮治理与任务池
+## 三轮系统治理与度量台账（2026-12-05）
+
+本轮隔离工作树分支为 `Aspirin86942/arch-deentropy-20261205`，基于本地 `main` 提交 `8e1ae9cc`（完整保留 `75d4cfd0`–`8e1ae9cc` 运维加固），未改动本地 `main`、运行配置、数据目录、历史恢复包或正式 Windows 计划任务。
+
+### 批次执行与提交清单
+
+| 批次 | 提交 | 主题 | 变更规模 | 关键治理成果 |
+| --- | --- | --- | --- | --- |
+| Batch 1 | `328f7f7e` | 个人存储契约与保留期边界 | 26 文件（+789 / -413） | 封装 `processing_cache` 布局/锁与 `snapshots` 文件名语法；修复 `store/personal` UTC 比较与微秒边界、UNC 路径前缀及 `BACKUP_PATH_REDIRECTED`；打破 `store/periods <-> store/reports` 环并统一 `PERSONAL_RUN_MARKER` |
+| Batch 2 | `f6836adb` | 冻结个人日报规划、执行与渲染解耦 | 38 文件（+2908 / -2664） | 解除 `model/` 三向环；拆分 `run/personal/{mod,input,legacy,transport}` 与 `InputFormat`；`active_template!` 单点嵌入；统一附件/传输/URL/范围规则；删除 6 组核实死代码 |
+| Batch 4 | `9af319d4` | 解析审计、路由与来源校验统一 | 47 文件（+935 / -826） | 删除平行 `TextOutput` 并统一至 `AuditTextBuilder`；规范 `ErrorCode`/`DiagnosticStage`/`ParserBackend`；跨三包收口 `strip_verbatim_prefix`/`file_identity_sha256`/`valid_sha256`；删除 `ReportSource::from_scan` 切断 `reports -> scan`；净减 99 行 |
+| Batch 3 | `13f8d08f` | 检索、发布与命令分发解耦 | 21 文件（+881 / -820） | 拆分 `search/{types,extract,render}` 消除子模块环；`infra::fs::write_immutable_file` 切断 `publish -> processing_cache`；强化 RO/RW SQLite 重定向拦截；统一锁获取与 `main.rs` 分派；净减 6 行 |
+| Batch 5 | `8d6c983a` | 三包内部子模块全量消环 | 82 文件（+5042 / -4810） | 提取 13 个薄叶模块，三个 Rust Crate 四个编译入口共 156 节点全部降至 **0 环**；`ScanCache::check_existing` 收口扫描索引健康检查；更新 `rust/parser-inputs.json` 纳入 `run/app.rs` |
+| Batch 6 | `f004a545` | Windows 发布、历史维护与测试工具收敛 | 32 文件（+843 / -869） | 统一 `scripts/release_common.ps1`（14 份脚本纯 ASCII 无 BOM）与 `prepare_rust_dependencies.ps1`；提取标准库 `scripts/_historical_artifact_common.py`；提取 Rust `tests/support/http_stub.rs`，修复 `--examples` 并删除 `store/locking.rs`；净减 26 行 |
+| Batch 7 | `91aa3bfc` | 子模块零环、跨工具链 SSOT 与 Windows CI 门禁 | 7 文件（+1093 / -360） | `architecture_contracts` 扩至 23 项（156 节点子模块无环、分层收紧、`31,800` 行上限、模板/依赖/示例配置/ASCII 同步检查）；补全 `.github/workflows/rust-gates.yml`；修正 `docs/contracts/scanner-context-v1.md` |
+| Batch 8 | `HEAD` | 架构活文档更新与全链路独立终验 | 3 文件 | 更新 `deentropy-map.md`、`deentropy-adr.md`（ADR-019..025 + 4 项待确认）与本台账，完成全量 Rust / OCR / Python / 合成事实 / Windows PowerShell 独立复验 |
+
+### 三轮基线 vs 最终独立验收度量
+
+| 门禁 / 指标 | 基线（`main` `8e1ae9cc`） | 最终分支（`Aspirin86942/arch-deentropy-20261205`） |
+| --- | --- | --- |
+| 顶层模块环（4 编译入口） | 0 环（仅顶层检查） | **0 环**，且收紧 `reports ↛ scan`、`publish ↛ processing_cache`、`snapshots` 白名单 |
+| 子模块及根定义环（Tarjan AST） | 未受门禁保护（三包存在多处内部环） | **0 环**（4 入口共 **156 节点**：`daily_parsers` 40、`daily_report` 库 94、入口 9、`pdf_worker` 13） |
+| 生产源码行数 / 门禁上限 | 31,365 行 / 111 文件（上限 31,906） | **31,780 行 / 134 文件（上限收紧至 31,800）** |
+| `architecture_contracts` 架构契约测试 | 14 通过、0 失败 | **23 通过、0 失败** |
+| Rust 工作区测试（`--workspace --locked`） | — | **433 通过、0 失败、8 按仓库规则忽略**（另含 `--examples` **2/2**、历史保留包 `v2_frozen_replay` **3/3** 逐字节一致） |
+| Rust 格式、严格 Clippy、OCR 编译、双程序构建 | 均通过 | **`fmt --check`、`clippy -D warnings`、`pdf_worker --features ocr --all-targets`、`--bins --examples` 全部通过** |
+| Python 标准库回归（4 组 unittest） | 104 项 | **109 通过、0 失败** |
+| 合成事实端到端验收（`verify_rich_facts.py --require`） | 9/9 | **9/9 原文位置全命中，远程请求 = 0** |
+| Windows PowerShell 5.1 隔离回归（5 套） | 37 + 124 + 6 项 | **`windows_operations` 46/46、`windows_health_notify` 133/133、`windows_daily_scan` 6/6、`personal_operations` 7/7、`windows_kernel_rollback` 10/10（合计 202/202，另有 Batch 6 临时发布包验证 `windows_release` 8/8）；实际计划任务变更 = 0；14/14 脚本纯 ASCII 无 BOM** |
+
+需要产品确认或运维授权的 4 项延后议题见 [三轮待确认事项](deentropy-adr.md#三轮待确认事项deferred--product--authorization-required)。
+
+---
+
+## 二轮治理与任务池（2026-11-30）
 
 分支 `codex/architecture-governance` 从 `b6317659` 创建。基线使用该提交的 Git 导出副本，在 Windows x64 上构建配套的两个程序和示例。固定哈希的 PDFium 参与本地测试。Rust 工作区基线为 **377 项通过，8 项按项目规则忽略**。
 
