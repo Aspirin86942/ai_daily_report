@@ -59,7 +59,7 @@ pub(crate) use super::super::{first::apply};
 "#,
         ),
     ]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "first"), ["base", "second"]);
     assert_eq!(dependencies(&graph, "second"), ["first"]);
     assert_eq!(dependencies(&graph, "reports"), ["base", "second"]);
@@ -126,7 +126,7 @@ impl Local {
             "#![cfg(test)]\nmod test_only_support;\n",
         ),
     ]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "infra"), ["live", "windows_code"]);
     assert!(!graph.edges.contains_key("only_test_file"));
     assert!(!graph.non_test_files.contains_key("only_test_file.rs"));
@@ -196,8 +196,8 @@ fn main() { run(); }
         ),
         ("runtime.rs", "pub fn run() {}\n"),
     ]);
-    let library = build_crate_graph(&root.path().join("lib.rs"));
-    let binary = build_crate_graph(&root.path().join("main.rs"));
+    let library = build_crate_graph(&root.path().join("lib.rs"), false);
+    let binary = build_crate_graph(&root.path().join("main.rs"), true);
     assert_eq!(
         dependencies(&library, "infra"),
         ["crate::ReportError", "macro_group", "macro_input", "tests"]
@@ -236,7 +236,7 @@ fn documented_layers_require_ownership_and_reject_upward_dependencies() {
         ),
         ("unassigned.rs", ""),
     ]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(
         super::layer_violations(
             &graph,
@@ -292,7 +292,7 @@ mod from_root_definition {
 }
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, super::ROOT), ["upper"]);
     assert_eq!(dependencies(&graph, "crate::hash"), ["crate::hex"]);
     assert!(dependencies(&graph, "crate::hex").is_empty());
@@ -321,7 +321,7 @@ mod from_root_definition {
 #[test]
 fn binary_root_helpers_belong_to_the_entry_layer_without_fabricating_cycles() {
     let root = fixture(&[(
-        "main.rs",
+        "src/bin/tool.rs",
         r#"
 mod reader {
     pub(super) fn start() { super::helper(); }
@@ -330,13 +330,13 @@ fn helper() {}
 fn main() { reader::start(); }
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("main.rs"));
+    let graph = build_crate_graph(&root.path().join("src/bin/tool.rs"), true);
     assert_eq!(dependencies(&graph, super::ROOT), ["reader"]);
     assert_eq!(dependencies(&graph, "reader"), ["crate::helper"]);
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
     assert_eq!(
         super::layer_violations(&graph, &[&["reader"], &[super::ROOT]]),
-        ["reader (L0) -> crate::helper (L1) (main.rs:2)"]
+        ["reader (L0) -> crate::helper (L1) (tool.rs:2)"]
     );
 }
 
@@ -346,8 +346,8 @@ fn workspace_package_policy_rejects_reverse_imports_and_accepts_entry_dependenci
         ("main.rs", "extern crate ai_daily_report as report;\nuse daily_parsers::read;\nfn main() { report::run(); read(); }\n"),
         ("lib.rs", "pub fn wrong() { pdf_worker::run(); }\n"),
     ]);
-    let entry = build_crate_graph(&root.path().join("main.rs"));
-    let parser = build_crate_graph(&root.path().join("lib.rs"));
+    let entry = build_crate_graph(&root.path().join("main.rs"), true);
+    let parser = build_crate_graph(&root.path().join("lib.rs"), false);
     assert!(super::workspace_dependency_violations("daily_report/src/main.rs", &entry).is_empty());
     assert_eq!(
         super::workspace_dependency_violations("pdf_worker/src/main.rs", &entry),
@@ -383,7 +383,7 @@ mod infra {
 }
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "infra"), ["types"]);
     assert_eq!(
         forbidden_dependencies(&graph, "infra", &[]),
@@ -423,7 +423,7 @@ mod lower {
 }
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "lower"), ["format_args", "json_data"]);
     assert!(!graph.non_test_files["lib.rs"].contains("crate::upper::test_only"));
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
@@ -440,7 +440,7 @@ fn sibling_cycle_is_visible_beneath_an_acyclic_top_level() {
         ),
         ("a/y.rs", "pub fn right() { crate::a::x::left(); }"),
     ]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
     assert_eq!(
         Tarjan::find_cycles(&graph.submodule_edges),
@@ -472,7 +472,7 @@ mod a {
 
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     let edges = &graph.submodule_edges;
     assert_eq!(
         edges["a::consumer"].keys().collect::<Vec<_>>(),
@@ -504,7 +504,7 @@ mod a {
 }
 "#,
     )]);
-    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     let edges = &graph.submodule_edges;
     assert_eq!(
         edges["a::y"].keys().collect::<Vec<_>>(),

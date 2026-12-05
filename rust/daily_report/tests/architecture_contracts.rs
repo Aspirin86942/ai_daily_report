@@ -13,22 +13,25 @@ mod source;
 
 use source::{build_crate_graph, CrateGraph, Edges, ROOT};
 
-const CRATE_ROOTS: [&str; 4] = [
+const APPROVED_ROOTS: [&str; 4] = [
     "daily_report/src/lib.rs",
     "daily_report/src/main.rs",
     "daily_parsers/src/lib.rs",
     "pdf_worker/src/main.rs",
 ];
 
-fn workspace_graphs() -> &'static BTreeMap<&'static str, CrateGraph> {
-    static GRAPHS: OnceLock<BTreeMap<&str, CrateGraph>> = OnceLock::new();
+fn workspace_graphs() -> &'static BTreeMap<String, CrateGraph> {
+    static GRAPHS: OnceLock<BTreeMap<String, CrateGraph>> = OnceLock::new();
     GRAPHS.get_or_init(|| {
         let rust_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("daily_report lives under rust/");
-        CRATE_ROOTS
+        cargo_product_targets()
             .into_iter()
-            .map(|root| (root, build_crate_graph(&rust_dir.join(root))))
+            .map(|(root, binary)| {
+                let graph = build_crate_graph(&rust_dir.join(&root), binary);
+                (root, graph)
+            })
             .collect()
     })
 }
@@ -279,7 +282,7 @@ fn workspace_dependency_violations(root: &str, graph: &CrateGraph) -> Vec<String
     violations
 }
 
-fn workspace_layer_violations(graphs: &BTreeMap<&str, CrateGraph>) -> Vec<String> {
+fn workspace_layer_violations(graphs: &BTreeMap<String, CrateGraph>) -> Vec<String> {
     let mut violations = Vec::new();
     for (root, graph) in graphs {
         violations.extend(
@@ -401,19 +404,35 @@ fn repo_root() -> &'static Path {
         .unwrap()
 }
 
-fn production_tokens() -> &'static BTreeMap<String, source::ProductionTokens> {
-    static TOKENS: OnceLock<BTreeMap<String, source::ProductionTokens>> = OnceLock::new();
-    TOKENS.get_or_init(|| {
+fn production_sources() -> &'static BTreeMap<String, &'static str> {
+    static FILES: OnceLock<BTreeMap<String, &str>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let rust = repo_root().join("rust").canonicalize().unwrap();
         let mut files = BTreeMap::new();
         for (root, graph) in workspace_graphs() {
-            let (src, _) = root.rsplit_once('/').unwrap();
+            let src = rust.join(Path::new(root).parent().unwrap());
             for (rel, production) in &graph.non_test_files {
-                files
-                    .entry(format!("{src}/{rel}"))
-                    .or_insert_with(|| source::ProductionTokens::parse(production));
+                let path = src.join(rel).canonicalize().unwrap();
+                let relative = path
+                    .strip_prefix(&rust)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                files.insert(relative, production.as_str());
             }
         }
         files
+    })
+}
+
+fn production_tokens() -> &'static BTreeMap<String, source::ProductionTokens> {
+    static TOKENS: OnceLock<BTreeMap<String, source::ProductionTokens>> = OnceLock::new();
+    TOKENS.get_or_init(|| {
+        production_sources()
+            .iter()
+            .map(|(path, text)| (path.clone(), source::ProductionTokens::parse(text)))
+            .collect()
     })
 }
 
@@ -514,33 +533,81 @@ fn single_source_of_truth_invariants() {
     });
 }
 
+fn cargo_metadata() -> &'static serde_json::Value {
+    static METADATA: OnceLock<serde_json::Value> = OnceLock::new();
+    METADATA.get_or_init(|| {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(repo_root().join("rust"))
+            .args([
+                "metadata",
+                "--manifest-path",
+                "Cargo.toml",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--locked",
+                "--offline",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    })
+}
+
+fn cargo_product_targets() -> Vec<(String, bool)> {
+    let metadata = cargo_metadata();
+    let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
+    let mut compiled = Vec::new();
+    for package in metadata["packages"].as_array().unwrap() {
+        for target in package["targets"].as_array().unwrap() {
+            let kinds = target["kind"].as_array().unwrap();
+            if kinds.iter().any(|kind| {
+                matches!(
+                    kind.as_str(),
+                    Some("test" | "bench" | "example" | "custom-build")
+                )
+            }) {
+                continue;
+            }
+            let source = Path::new(target["src_path"].as_str().unwrap());
+            let relative = source
+                .strip_prefix(workspace)
+                .expect("product target source must be inside the workspace")
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            compiled.push((relative, kinds.iter().any(|kind| kind == "bin")));
+        }
+    }
+    compiled
+}
+
+#[test]
+fn architecture_checks_cover_cargo_production_targets() {
+    let mut compiled: Vec<_> = cargo_product_targets()
+        .into_iter()
+        .map(|(root, _)| root)
+        .collect();
+    compiled.sort();
+    let mut checked = APPROVED_ROOTS;
+    checked.sort();
+    assert_eq!(
+        compiled, checked,
+        "each Cargo product target needs an architecture policy"
+    );
+}
+
 #[test]
 fn build_inputs_matches_cargo_manifests() {
     let rust = repo_root().join("rust");
     let inputs: serde_json::Value =
         serde_json::from_slice(&fs::read(rust.join("build-inputs.json")).unwrap()).unwrap();
-    // Cargo parses both manifests and resolves workspace-inherited dependency declarations.
-    let output = Command::new(env!("CARGO"))
-        .current_dir(&rust)
-        .args([
-            "metadata",
-            "--manifest-path",
-            "Cargo.toml",
-            "--format-version",
-            "1",
-            "--no-deps",
-            "--locked",
-            "--offline",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "cargo metadata: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let packages = metadata["packages"].as_array().unwrap();
+    let packages = cargo_metadata()["packages"].as_array().unwrap();
     let declared: Vec<_> = packages
         .iter()
         .flat_map(|package| package["dependencies"].as_array().unwrap())
@@ -756,19 +823,11 @@ fn workspace_non_test_line_ceiling() {
     // Batch 7 measured 31,780 production lines under the AST-based count.
     const CEILING: usize = 31_800;
 
-    let mut counted = BTreeSet::new();
-    let mut total = 0;
-    for (root, graph) in workspace_graphs() {
-        let (package, _) = root.split_once('/').unwrap();
-        for (file, production) in &graph.non_test_files {
-            if counted.insert((package, file)) {
-                total += production.lines().count();
-            }
-        }
-    }
+    let files = production_sources();
+    let total: usize = files.values().map(|source| source.lines().count()).sum();
     println!(
         "Production source: {total} lines across {} files (limit {CEILING})",
-        counted.len()
+        files.len()
     );
     assert!(
         total <= CEILING,

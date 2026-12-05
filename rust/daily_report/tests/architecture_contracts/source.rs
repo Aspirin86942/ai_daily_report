@@ -65,14 +65,14 @@ fn add_edge(edges: &mut Edges, owner: &str, target: &str, location: &str) {
     }
 }
 
-pub(super) fn build_crate_graph(root_file: &Path) -> CrateGraph {
+pub(super) fn build_crate_graph(root_file: &Path, binary_entry: bool) -> CrateGraph {
     let src = root_file
         .parent()
         .expect("crate root has a source directory");
     let mut scan = SourceScan {
         src,
         graph: CrateGraph {
-            binary_entry: root_file.file_name().is_some_and(|name| name == "main.rs"),
+            binary_entry,
             ..CrateGraph::default()
         },
         references: Vec::new(),
