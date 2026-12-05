@@ -3,8 +3,9 @@ mod input;
 mod legacy;
 mod transport;
 
-use super::app::{path_text, repair_run, App, PERSONAL_APP_BUDGET, PERSONAL_WORK_BUDGET};
+use super::app::{path_text, repair_run, App};
 use crate::{
+    config::Recovery,
     evidence::{denied_sources, permission_denied},
     infra::{
         json::{fingerprint, read_frozen_report_json},
@@ -53,7 +54,7 @@ pub fn run(
             "个人日报需要 scan 来源",
         ));
     }
-    let deadline = started + PERSONAL_WORK_BUDGET;
+    let deadline = started + Recovery::PERSONAL_WORK_BUDGET;
     check_deadline(deadline)?;
     let lock = lock_until(app, deadline)?;
     app.store
@@ -172,7 +173,7 @@ pub fn resume_pending(
             app,
             &pending.run_id,
             started,
-            started + PERSONAL_WORK_BUDGET,
+            started + Recovery::PERSONAL_WORK_BUDGET,
             &store,
             None,
         )
@@ -187,7 +188,7 @@ fn lock_until(app: &App, deadline: Instant) -> Result<ReportLock, ReportError> {
     ReportLock::acquire(
         &app.store.path,
         &app.config.report.scope_id,
-        Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now())),
+        Recovery::personal_lock_wait_until(deadline),
     )
 }
 
@@ -287,7 +288,7 @@ fn finish_frozen(
         }
     }
     let markdown = input.render_with_attachment(&mut report, attachment)?;
-    check_deadline(started + PERSONAL_APP_BUDGET)?;
+    check_deadline(started + Recovery::PERSONAL_APP_BUDGET)?;
     let value = serde_json::to_value(&report)?;
     let now = Utc::now();
     let (output_path, action, markdown) = if run.run_kind == "preview" {
@@ -315,7 +316,7 @@ fn finish_frozen(
     app.store.compact_personal_until(
         now,
         &snapshots.root,
-        (started + PERSONAL_APP_BUDGET).min(Instant::now() + Duration::from_secs(2)),
+        (started + Recovery::PERSONAL_APP_BUDGET).min(Instant::now() + Duration::from_secs(2)),
     )?;
     Ok(ReportOutcome {
         run_id: id.into(),

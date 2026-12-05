@@ -57,6 +57,22 @@ fn v2_maps_known_legacy_paths_and_preserves_explicit_parallelism() {
 }
 
 #[test]
+fn personal_time_and_worker_limits_preserve_historical_profile_settings() {
+    for (profile, budget, lock_wait, workers) in
+        [("personal", 300, 5.0, 1), ("evidence", 900, 17.0, 4)]
+    {
+        let (_, config) = test_config(&format!(
+            "report:\n  profile: {profile}\nrecovery:\n  run_budget_seconds: 900\n  lock_wait_seconds: 17\n  model_workers: 4\n"
+        ));
+        assert_eq!(config.recovery.run_budget_seconds, budget);
+        assert_eq!(config.recovery.lock_wait_seconds, lock_wait);
+        assert_eq!(config.recovery.model_workers, workers);
+    }
+    let (_, config) = test_config("recovery:\n  lock_wait_seconds: 0.25\n");
+    assert_eq!(config.recovery.lock_wait_seconds, 0.25);
+}
+
+#[test]
 fn command_tree_and_existing_daily_constraints() {
     Cli::command().debug_assert();
     for args in [

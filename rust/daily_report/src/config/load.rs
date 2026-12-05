@@ -1,4 +1,4 @@
-use super::schema::{invalid, AppConfig, Paths, ReportProfile, ReportSettings};
+use super::schema::{invalid, AppConfig, Paths, ReportSettings};
 use crate::{
     scan::{config::apply_personal_limits, pdf::PDF_WORKER_FILENAME},
     types::SCAN_CACHE_FILENAME,
@@ -274,12 +274,10 @@ impl AppConfig {
         {
             *path = self.program_dir.join(&*path);
         }
-        if self.report.profile == ReportProfile::Personal {
+        if self.personal_scan() {
             self.archive.max_input_mib = self.archive.max_input_mib.min(50);
             self.archive.max_output_mib = self.archive.max_output_mib.min(16);
-            self.recovery.run_budget_seconds = 300;
-            self.recovery.lock_wait_seconds = self.recovery.lock_wait_seconds.min(5.0);
-            self.recovery.model_workers = 1;
+            self.recovery.apply_personal_limits();
             apply_personal_limits(&mut self.scanner);
         }
     }

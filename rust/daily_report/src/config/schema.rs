@@ -2,7 +2,11 @@ use crate::ReportError;
 use chrono::NaiveTime;
 use daily_parsers::settings::ScannerSettings;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +83,25 @@ pub struct Recovery {
     pub missed_days_policy: String,
     pub run_budget_seconds: u64,
     pub lock_wait_seconds: f64,
+}
+
+impl Recovery {
+    pub(crate) const PERSONAL_APP_BUDGET: Duration = Duration::from_secs(300);
+    // The remaining 30 seconds are available for publication and status writes.
+    pub(crate) const PERSONAL_WORK_BUDGET: Duration = Duration::from_secs(270);
+    const PERSONAL_LOCK_LIMIT: Duration = Duration::from_secs(5);
+
+    pub(super) fn apply_personal_limits(&mut self) {
+        self.run_budget_seconds = Self::PERSONAL_APP_BUDGET.as_secs();
+        self.lock_wait_seconds = self
+            .lock_wait_seconds
+            .min(Self::PERSONAL_LOCK_LIMIT.as_secs_f64());
+        self.model_workers = 1;
+    }
+
+    pub(crate) fn personal_lock_wait_until(deadline: Instant) -> Duration {
+        Self::PERSONAL_LOCK_LIMIT.min(deadline.saturating_duration_since(Instant::now()))
+    }
 }
 
 fn default_model_workers() -> u8 {

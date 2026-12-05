@@ -86,7 +86,7 @@ fn scheduled_results_keep_execution_material_and_publication_separate() {
 fn daily_task_limit_includes_time_to_save_status() {
     let (dir, mut config) = fixture();
     fs::write(dir.path().join("ai-daily-report.exe"), b"task fixture").unwrap();
-    config.recovery.run_budget_seconds = 300;
+    assert_eq!(config.recovery.run_budget_seconds, 300);
     config.schedule.execution_limit_minutes = 5;
     assert_eq!(
         operations::task_plan(&config, "S-1-5-21-123", Utc::now())

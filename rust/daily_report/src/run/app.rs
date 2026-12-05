@@ -1,6 +1,6 @@
 use crate::scan::{ScanRequest, ScanResult, Scanner};
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, Recovery},
     infra::locking::ReportLock,
     model::transport::{HttpTransport, ModelTransport},
     publish::Publisher,
@@ -15,8 +15,6 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-pub(crate) const PERSONAL_WORK_BUDGET: Duration = Duration::from_secs(270);
-pub(crate) const PERSONAL_APP_BUDGET: Duration = Duration::from_secs(300);
 pub struct App {
     pub processing: Option<crate::processing_cache::ProcessingSession>,
     pub started: Instant,
@@ -59,23 +57,21 @@ impl App {
         started: Instant,
         maintain: bool,
     ) -> Result<Self, ReportError> {
-        let processing =
-            if maintain && config.report.profile == crate::config::ReportProfile::Personal {
-                Some(crate::processing_cache::ProcessingSession::acquire(
-                    &config.paths.data_dir,
-                    now,
-                    started + PERSONAL_APP_BUDGET,
-                )?)
-            } else {
-                None
-            };
+        let processing = if maintain && config.personal_scan() {
+            Some(crate::processing_cache::ProcessingSession::acquire(
+                &config.paths.data_dir,
+                now,
+                started + Recovery::PERSONAL_APP_BUDGET,
+            )?)
+        } else {
+            None
+        };
         let path = config.reports_db_path();
         let lock = ReportLock::acquire(
             &path,
             &config.report.scope_id,
             if processing.is_some() {
-                Duration::from_secs(5)
-                    .min((started + PERSONAL_WORK_BUDGET).saturating_duration_since(Instant::now()))
+                Recovery::personal_lock_wait_until(started + Recovery::PERSONAL_WORK_BUDGET)
             } else {
                 Duration::from_secs_f64(config.recovery.lock_wait_seconds)
             },
@@ -86,7 +82,8 @@ impl App {
             store.compact_personal_until(
                 now,
                 &session.snapshots_dir(),
-                (started + PERSONAL_WORK_BUDGET).min(Instant::now() + Duration::from_secs(2)),
+                (started + Recovery::PERSONAL_WORK_BUDGET)
+                    .min(Instant::now() + Duration::from_secs(2)),
             )?;
         }
         let open_snapshots = if maintain {
