@@ -79,7 +79,8 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
             sha256: run.snapshot_sha256.clone().unwrap(),
         };
         assert_eq!(snapshot_ref.sha256, golden["input_sha256"]);
-        let source = fixture.join("data/daily_cache/snapshots").join(id);
+        let source =
+            ai_daily_report::processing_cache::snapshots_dir(&fixture.join("data")).join(id);
         let snapshots = SnapshotStore::new(root.join("snapshots"), 16 * 1024 * 1024).unwrap();
         let isolated_run = snapshots.root.join(id);
         fs::create_dir(&isolated_run).unwrap();

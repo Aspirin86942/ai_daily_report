@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn comparable(path: &Path) -> String {
-    path.to_string_lossy()
+    crate::infra::fs::strip_verbatim_prefix(&path.to_string_lossy())
         .replace('\\', "/")
-        .trim_start_matches("//?/")
         .trim_end_matches('/')
         .to_lowercase()
 }
@@ -19,6 +18,7 @@ fn within(path: &Path, root: &Path) -> bool {
             .strip_prefix(&root)
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
+
 pub fn permitted(config: &AppConfig, path: &Path) -> bool {
     EvidencePermissions::new(config).is_some_and(|policy| policy.permits(path))
 }
@@ -105,4 +105,38 @@ pub(crate) fn denied_sources<'a>(
         }
     }
     Ok(denied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_drive_and_unc_paths_match_their_regular_spelling() {
+        for (verbatim, plain, root, verbatim_root) in [
+            (
+                r"\\?\C:\work\a.txt",
+                r"C:\work\a.txt",
+                r"c:\WORK",
+                r"\\?\C:\work\",
+            ),
+            (
+                r"\\?\UNC\server\share\a.txt",
+                r"\\server\share\a.txt",
+                r"\\server\share",
+                r"\\?\UNC\SERVER\SHARE\",
+            ),
+        ] {
+            assert_eq!(
+                comparable(Path::new(verbatim)),
+                comparable(Path::new(plain))
+            );
+            assert!(within(Path::new(verbatim), Path::new(root)));
+            assert!(within(Path::new(plain), Path::new(verbatim_root)));
+        }
+        assert!(!within(
+            Path::new(r"\\?\UNC\server\share-other\a.txt"),
+            Path::new(r"\\server\share")
+        ));
+    }
 }

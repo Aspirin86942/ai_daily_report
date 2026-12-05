@@ -1,230 +1,288 @@
 //! Personal run accounting and bounded diagnostic retention.
 use super::{
     metadata,
-    queries::{personal_calls_key, personal_run_key, personal_summary_key},
-    reports::read_run,
-    Store, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_PREFIX,
+    queries::{
+        clear_snapshot_refs, personal_calls_key, personal_run_key, personal_summary_key, read_run,
+    },
+    timestamp, RunRecord, RunStatus, Store, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER,
+    PERSONAL_RUN_PREFIX,
 };
-use crate::ReportError;
-use rusqlite::{params, Connection};
+use crate::{processing_cache::RETENTION_DAYS, types::RunPhase, ReportError};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
 use serde_json::{json, Value};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 impl Store {
     /// Called with the report lock held. Final report bytes and call counts are
     /// permanent; personal processing references and repeat-run detail are bounded.
-    pub fn compact_personal(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-        root: &std::path::Path,
-    ) -> Result<(), ReportError> {
-        self.compact_personal_until(
-            now,
-            root,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
+    pub fn compact_personal(&self, now: DateTime<Utc>, root: &Path) -> Result<(), ReportError> {
+        self.compact_personal_until(now, root, Instant::now() + Duration::from_secs(2))
     }
 
     pub fn compact_personal_until(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
-        root: &std::path::Path,
-        deadline: std::time::Instant,
+        now: DateTime<Utc>,
+        root: &Path,
+        deadline: Instant,
     ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         conn.busy_timeout(
             deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(std::time::Duration::from_secs(2)),
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2)),
         )?;
-        let detail_sql = format!(
-            "SELECT
-             (SELECT COALESCE(sum(length(CAST(c.usage_json AS BLOB))+1024),0) FROM report_model_calls c
-              JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||c.run_id WHERE m.value='5') +
-             (SELECT COALESCE(sum(length(CAST(s.metadata_json AS BLOB))),0) FROM report_run_sources s
-              JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||s.run_id WHERE m.value='5') +
-             (SELECT COALESCE(sum(COALESCE(length(CAST(r.report_json AS BLOB)),0)+COALESCE(length(CAST(r.markdown AS BLOB)),0)+2048),0)
-              FROM report_runs r JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||r.run_id
-              WHERE m.value='5' AND r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))"
-        );
-        let mut detail_bytes: i64 = conn.query_row(&detail_sql, [], |r| r.get(0))?;
-        let cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
-        let input_cutoff = (now - chrono::Duration::days(7)).to_rfc3339();
+        let mut detail_bytes = measure_personal_detail_bytes(&conn, None)?;
+        let detail_cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
+        let input_cutoff = (now - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339();
         let mut cursor = (String::new(), String::new());
-        loop {
-            if std::time::Instant::now() >= deadline {
+        while Instant::now() < deadline {
+            let batch = next_compaction_batch(&conn, &cursor)?;
+            if batch.is_empty() {
                 break;
             }
-            let ids = {
-                let batch_sql = format!(
-                    "SELECT r.run_id,r.created_at FROM report_runs r JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||r.run_id
-                     WHERE m.value='5' AND (r.created_at,r.run_id)>(?1,?2)
-                     AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
-                          OR r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))
-                     ORDER BY r.created_at,r.run_id LIMIT 128"
-                );
-                let mut statement = conn.prepare(&batch_sql)?;
-                let rows = statement
-                    .query_map(params![cursor.0, cursor.1], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
-            if ids.is_empty() {
-                break;
-            }
-            for (id, created) in ids {
-                if std::time::Instant::now() >= deadline {
+            for (created, id) in batch {
+                if Instant::now() >= deadline {
                     return Ok(());
                 }
-                cursor = (created, id.clone());
                 let mut run = read_run(&conn, &id)?;
-                let referenced = run
+                cursor = (created, id);
+                let snapshot_exists = run
                     .snapshot_path
                     .as_ref()
-                    .is_some_and(|p| root.join(p).is_file());
-                if run.created_at < input_cutoff || run.snapshot_path.is_some() && !referenced {
-                    conn.execute("UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL WHERE run_id=?", [&id])?;
-                    conn.execute("UPDATE report_model_calls SET request_path=NULL,request_sha256=NULL,response_path=NULL,response_sha256=NULL WHERE run_id=?", [&id])?;
-                    if matches!(run.status, super::RunStatus::Running)
-                        && !matches!(
-                            run.phase,
-                            crate::types::RunPhase::Published
-                                | crate::types::RunPhase::Preview
-                                | crate::types::RunPhase::DbCommitted
-                        )
-                    {
-                        conn.execute("UPDATE report_runs SET status='failed',error_code='PERSONAL_INPUT_EXPIRED',finished_at=? WHERE run_id=?",params![now.to_rfc3339(),id])?;
-                        run = read_run(&conn, &id)?;
-                    }
-                }
-                if run.created_at >= cutoff && detail_bytes <= 8 * 1024 * 1024 {
-                    continue;
-                }
-                if matches!(run.status, super::RunStatus::Running)
-                    || run.phase == crate::types::RunPhase::DbCommitted
-                {
-                    continue;
-                }
-                let resumable_unpublished = run.run_kind == "report"
-                    && matches!(
-                        run.phase,
-                        crate::types::RunPhase::Prepared | crate::types::RunPhase::Generating
-                    )
-                    && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
-                    && run.created_at >= input_cutoff
-                    && referenced
-                    && !conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE date=?)",
-                        [&run.target_date],
-                        |r| r.get::<_, bool>(0),
-                    )?;
-                if resumable_unpublished {
-                    continue;
-                }
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let current: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE current_run_id=?)",
-                    [&id],
-                    |r| r.get(0),
+                    .is_some_and(|path| root.join(path).is_file());
+                expire_stale_snapshot_refs(
+                    &mut conn,
+                    &mut run,
+                    snapshot_exists,
+                    &input_cutoff,
+                    now,
                 )?;
-                let compacted: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key=?)",
-                    [format!("{PERSONAL_COMPACTED_PREFIX}{id}")],
-                    |r| r.get(0),
-                )?;
-                let key = personal_summary_key(&run.scope_id, &run.target_date);
-                let calls = used(&tx, &personal_calls_key(&run.scope_id, &run.target_date))?;
-                let mut summary = metadata(&tx, &key)?
-                    .map(|v| serde_json::from_str::<Value>(&v))
-                    .transpose()?
-                    .unwrap_or_else(|| json!({}));
-                summary["calls"] = json!(calls);
-                summary["target_date"] = json!(run.target_date);
-                // This is the persisted run lifetime, including time between resumptions.
-                let elapsed_ms = run.finished_at.as_deref().and_then(|finished| {
-                    let start = chrono::DateTime::parse_from_rfc3339(&run.created_at).ok()?;
-                    let end = chrono::DateTime::parse_from_rfc3339(finished).ok()?;
-                    u64::try_from((end - start).num_milliseconds()).ok()
-                });
-                if !compacted {
-                    summary["runs"] = json!(summary["runs"].as_u64().unwrap_or(0) + 1);
-                    summary["elapsed_ms_total"] = json!(summary["elapsed_ms_total"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .saturating_add(elapsed_ms.unwrap_or(0)));
-                }
-                if !compacted && run.error_code.is_some() {
-                    summary["failures"] = json!(summary["failures"].as_u64().unwrap_or(0) + 1);
-                    if summary["last_failure_at"]
-                        .as_str()
-                        .is_none_or(|at| run.created_at.as_str() >= at)
-                    {
-                        summary["last_failure_at"] = json!(run.created_at);
-                        summary["last_failure"] = json!({"run_id":id,"error_code":run.error_code});
-                    }
-                }
-                if summary["last_created_at"]
-                    .as_str()
-                    .is_none_or(|at| run.created_at.as_str() >= at)
+                if (detail_bytes > 8 * 1024 * 1024
+                    || timestamp_before(&run.created_at, &detail_cutoff))
+                    && !matches!(run.status, RunStatus::Running)
+                    && run.phase != RunPhase::DbCommitted
+                    && !is_resumable_unpublished_run(&conn, &run, &input_cutoff, snapshot_exists)?
                 {
-                    summary["last_created_at"] = json!(run.created_at);
-                    summary["last_run"] = json!({"run_id":id,"status":run.status,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
+                    detail_bytes =
+                        detail_bytes.saturating_sub(compact_run_details(&mut conn, &run)?);
                 }
-                if current {
-                    summary["published"] = json!({"run_id":id,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
-                }
-                tx.execute("INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key,summary.to_string()])?;
-                let removed: i64 = tx.query_row(
-                "SELECT (SELECT COALESCE(sum(length(CAST(usage_json AS BLOB))+1024),0) FROM report_model_calls WHERE run_id=?1)
-                 +(SELECT COALESCE(sum(length(CAST(metadata_json AS BLOB))),0) FROM report_run_sources WHERE run_id=?1)
-                 +CASE WHEN ?2 THEN 0 ELSE (SELECT COALESCE(length(CAST(report_json AS BLOB)),0)+COALESCE(length(CAST(markdown AS BLOB)),0)+2048 FROM report_runs WHERE run_id=?1) END",
-                params![id,current], |r|r.get(0))?;
-                tx.execute("DELETE FROM report_model_calls WHERE run_id=?", [&id])?;
-                tx.execute("DELETE FROM report_run_sources WHERE run_id=?", [&id])?;
-                if !current {
-                    tx.execute("DELETE FROM report_runs WHERE run_id=?", [&id])?;
-                    tx.execute(
-                        "DELETE FROM report_metadata WHERE key=?",
-                        [personal_run_key(&id)],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM report_metadata WHERE key=?",
-                        [format!("{PERSONAL_COMPACTED_PREFIX}{id}")],
-                    )?;
-                } else {
-                    tx.execute("UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL WHERE run_id=?", [&id])?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO report_metadata(key,value) VALUES(?,'1')",
-                        [format!("{PERSONAL_COMPACTED_PREFIX}{id}")],
-                    )?;
-                }
-                tx.commit()?;
-                detail_bytes = detail_bytes.saturating_sub(removed);
             }
         }
         Ok(())
     }
+
     pub fn register_personal_run(&self, id: &str) -> Result<(), ReportError> {
         self.get(id)?;
         self.connection()?.execute(
-            "INSERT OR IGNORE INTO report_metadata(key,value) VALUES(?,'5')",
-            [personal_run_key(id)],
+            "INSERT OR IGNORE INTO report_metadata(key,value) VALUES(?,?)",
+            params![personal_run_key(id), PERSONAL_RUN_MARKER],
         )?;
         Ok(())
     }
+
     pub fn is_personal_run(&self, id: &str) -> Result<bool, ReportError> {
-        Ok(self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key=? AND value='5')",
-            [personal_run_key(id)],
-            |r| r.get(0),
-        )?)
+        is_personal_run(&self.connection()?, id)
     }
+
     pub fn personal_calls(&self, scope: &str, date: &str) -> Result<u64, ReportError> {
         used(&self.connection()?, &personal_calls_key(scope, date))
     }
+}
+
+fn is_personal_run(conn: &Connection, id: &str) -> Result<bool, ReportError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key=? AND value=?)",
+        params![personal_run_key(id), PERSONAL_RUN_MARKER],
+        |row| row.get(0),
+    )?)
+}
+
+fn next_compaction_batch(
+    conn: &Connection,
+    cursor: &(String, String),
+) -> Result<Vec<(String, String)>, ReportError> {
+    let sql = format!(
+        "SELECT r.created_at,r.run_id FROM report_runs r JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||r.run_id
+         WHERE m.value='{PERSONAL_RUN_MARKER}' AND (r.created_at,r.run_id)>(?1,?2)
+         AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
+              OR r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))
+         ORDER BY r.created_at,r.run_id LIMIT 128"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params![cursor.0, cursor.1], |row| row.try_into())?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn measure_personal_detail_bytes(
+    conn: &Connection,
+    run_id: Option<&str>,
+) -> Result<i64, ReportError> {
+    let selected = match run_id {
+        Some(_) => "SELECT ?1".to_owned(),
+        None => format!(
+            "SELECT substr(key,length('{PERSONAL_RUN_PREFIX}')+1) FROM report_metadata
+                         WHERE key GLOB '{PERSONAL_RUN_PREFIX}*' AND value='{PERSONAL_RUN_MARKER}'"
+        ),
+    };
+    let sql = format!(
+        "WITH selected(run_id) AS ({selected}) SELECT
+         (SELECT COALESCE(sum(length(CAST(usage_json AS BLOB))+1024),0) FROM report_model_calls WHERE run_id IN selected) +
+         (SELECT COALESCE(sum(length(CAST(metadata_json AS BLOB))),0) FROM report_run_sources WHERE run_id IN selected) +
+         (SELECT COALESCE(sum(COALESCE(length(CAST(report_json AS BLOB)),0)+COALESCE(length(CAST(markdown AS BLOB)),0)+2048),0)
+          FROM report_runs WHERE run_id IN selected AND run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))"
+    );
+    Ok(conn.query_row(&sql, params_from_iter(run_id), |row| row.get(0))?)
+}
+
+fn parse_utc(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn timestamp_before(left: &str, right: &str) -> bool {
+    match (parse_utc(left), parse_utc(right)) {
+        (Some(left), Some(right)) => left < right,
+        _ => left < right, // Keep the historical ordering for malformed timestamps.
+    }
+}
+
+fn expire_stale_snapshot_refs(
+    conn: &mut Connection,
+    run: &mut RunRecord,
+    snapshot_exists: bool,
+    cutoff: &str,
+    now: DateTime<Utc>,
+) -> Result<(), ReportError> {
+    let missing = run.snapshot_path.is_some() && !snapshot_exists;
+    if !missing && !timestamp_before(&run.created_at, cutoff) {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    clear_snapshot_refs(&tx, &run.run_id)?;
+    if matches!(run.status, RunStatus::Running)
+        && !matches!(
+            run.phase,
+            RunPhase::Published | RunPhase::Preview | RunPhase::DbCommitted
+        )
+    {
+        tx.execute(
+            "UPDATE report_runs SET status='failed',error_code='PERSONAL_INPUT_EXPIRED',finished_at=? WHERE run_id=?",
+            params![timestamp(now), run.run_id],
+        )?;
+        *run = read_run(&tx, &run.run_id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn is_resumable_unpublished_run(
+    conn: &Connection,
+    run: &RunRecord,
+    input_cutoff: &str,
+    snapshot_exists: bool,
+) -> Result<bool, ReportError> {
+    Ok(run.run_kind == "report"
+        && matches!(run.phase, RunPhase::Prepared | RunPhase::Generating)
+        && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
+        && !timestamp_before(&run.created_at, input_cutoff)
+        && snapshot_exists
+        && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE date=?)",
+            [&run.target_date],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
+fn compact_run_details(conn: &mut Connection, run: &RunRecord) -> Result<i64, ReportError> {
+    let id = &run.run_id;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE current_run_id=?)",
+        [id],
+        |row| row.get(0),
+    )?;
+    let compacted_key = format!("{PERSONAL_COMPACTED_PREFIX}{id}");
+    let compacted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key=?)",
+        [&compacted_key],
+        |row| row.get(0),
+    )?;
+    update_personal_summary(&tx, run, current, compacted)?;
+    let removed = measure_personal_detail_bytes(&tx, Some(id))?;
+    tx.execute("DELETE FROM report_model_calls WHERE run_id=?", [id])?;
+    tx.execute("DELETE FROM report_run_sources WHERE run_id=?", [id])?;
+    if current {
+        tx.execute(
+            "UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL WHERE run_id=?",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO report_metadata(key,value) VALUES(?,'1')",
+            [compacted_key],
+        )?;
+    } else {
+        tx.execute("DELETE FROM report_runs WHERE run_id=?", [id])?;
+        tx.execute(
+            "DELETE FROM report_metadata WHERE key IN (?,?)",
+            params![personal_run_key(id), compacted_key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+fn update_personal_summary(
+    conn: &Connection,
+    run: &RunRecord,
+    current: bool,
+    compacted: bool,
+) -> Result<(), ReportError> {
+    let id = &run.run_id;
+    let key = personal_summary_key(&run.scope_id, &run.target_date);
+    let calls = used(conn, &personal_calls_key(&run.scope_id, &run.target_date))?;
+    let mut summary = metadata(conn, &key)?
+        .map(|v| serde_json::from_str::<Value>(&v))
+        .transpose()?
+        .unwrap_or_else(|| json!({}));
+    summary["calls"] = json!(calls);
+    summary["target_date"] = json!(run.target_date);
+    // This is the persisted run lifetime, including time between resumptions.
+    let elapsed_ms = run.finished_at.as_deref().and_then(|finished| {
+        u64::try_from((parse_utc(finished)? - parse_utc(&run.created_at)?).num_milliseconds()).ok()
+    });
+    let latest = |at: &Value| {
+        at.as_str()
+            .is_none_or(|at| !timestamp_before(&run.created_at, at))
+    };
+    if !compacted {
+        summary["runs"] = json!(summary["runs"].as_u64().unwrap_or(0) + 1);
+        summary["elapsed_ms_total"] = json!(summary["elapsed_ms_total"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(elapsed_ms.unwrap_or(0)));
+        if run.error_code.is_some() {
+            summary["failures"] = json!(summary["failures"].as_u64().unwrap_or(0) + 1);
+            if latest(&summary["last_failure_at"]) {
+                summary["last_failure_at"] = json!(run.created_at);
+                summary["last_failure"] = json!({"run_id":id,"error_code":run.error_code});
+            }
+        }
+    }
+    if latest(&summary["last_created_at"]) {
+        summary["last_created_at"] = json!(run.created_at);
+        summary["last_run"] = json!({"run_id":id,"status":run.status,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
+    }
+    if current {
+        summary["published"] = json!({"run_id":id,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
+    }
+    conn.execute("INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key,summary.to_string()])?;
+    Ok(())
 }
 
 fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
@@ -237,12 +295,7 @@ fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
 }
 
 pub(super) fn record_call(conn: &Connection, run: &Value) -> Result<(), ReportError> {
-    let personal: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key=? AND value='5')",
-        [personal_run_key(run["run_id"].as_str().unwrap_or(""))],
-        |r| r.get(0),
-    )?;
-    if !personal {
+    if !is_personal_run(conn, run["run_id"].as_str().unwrap_or(""))? {
         return Ok(());
     }
     let key = personal_calls_key(
@@ -255,4 +308,194 @@ pub(super) fn record_call(conn: &Connection, run: &Value) -> Result<(), ReportEr
         params![key, json!({"used":count.saturating_add(1),"last_run_id":run["run_id"]}).to_string()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        snapshots::SnapshotStore,
+        types::{new_run_id, RunContext, DEFAULT_SCOPE_ID},
+    };
+
+    fn historical_run(store: &Store, now: DateTime<Utc>, created_at: &str) -> String {
+        let id = new_run_id();
+        let created = parse_utc(created_at).unwrap();
+        let context =
+            RunContext::new(id.clone(), created, now.date_naive(), String::new()).unwrap();
+        store
+            .create_personal(&context, "report", &id, None, created)
+            .unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE report_runs SET created_at=? WHERE run_id=?",
+                params![created_at, id],
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn snapshot_expiry_uses_absolute_microsecond_boundary_and_fixed_finish_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let snapshots = SnapshotStore::new(dir.path().join("inputs"), 1024).unwrap();
+        let runs = [
+            ("2026-11-24T07:59:59.999999+08:00", true),
+            ("2026-11-24T00:00:00.000000+00:00", false),
+            ("2026-11-23T19:00:00.000001-05:00", false),
+        ]
+        .map(|(created, expired)| {
+            let id = historical_run(&store, now, created);
+            let reference = snapshots.put(&id, "personal-input", &json!({})).unwrap();
+            store
+                .prepare(
+                    &id,
+                    &reference,
+                    &reference.sha256,
+                    &[],
+                    parse_utc(created).unwrap(),
+                )
+                .unwrap();
+            (id, expired)
+        });
+        store.compact_personal(now, &snapshots.root).unwrap();
+        for (id, expired) in runs {
+            let run = store.get(&id).unwrap();
+            assert_eq!(run.snapshot_path.is_none(), expired);
+            assert_eq!(
+                run.error_code.as_deref(),
+                expired.then_some("PERSONAL_INPUT_EXPIRED")
+            );
+            assert_eq!(
+                run.finished_at.as_deref(),
+                expired.then_some("2026-12-01T00:00:00.000000+00:00")
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_protects_a_resumable_failure_at_the_absolute_input_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let snapshots = SnapshotStore::new(dir.path().join("inputs"), 1024).unwrap();
+        let id = historical_run(&store, now, "2026-11-23T19:00:00.000000-05:00");
+        let snapshot = snapshots.put(&id, "personal-input", &json!({})).unwrap();
+        let source = json!({"source_id": "S001", "note": "x".repeat(8 * 1024 * 1024)});
+        store
+            .prepare(&id, &snapshot, &snapshot.sha256, &[source], now)
+            .unwrap();
+        store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+
+        store.compact_personal(now, &snapshots.root).unwrap();
+        let protected = store.get(&id).unwrap();
+        assert_eq!(
+            protected.snapshot_path.as_deref(),
+            Some(snapshot.path.as_str())
+        );
+        assert_eq!(protected.error_code.as_deref(), Some("MODEL_TIMEOUT"));
+
+        store
+            .compact_personal(now + chrono::Duration::microseconds(1), &snapshots.root)
+            .unwrap();
+        assert_eq!(store.get(&id).unwrap_err().code, "RUN_NOT_FOUND");
+    }
+
+    #[test]
+    fn detail_expiry_and_latest_failure_compare_instants_across_encodings() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let older = historical_run(&store, now, "2026-10-31T23:59:59Z");
+        let newer = historical_run(&store, now, "2026-10-31T23:59:59.000001+00:00");
+        let boundary = historical_run(&store, now, "2026-10-31T20:00:00.000000-04:00");
+        for id in [&older, &newer, &boundary] {
+            store.fail(id, "MODEL_TIMEOUT", false, now).unwrap();
+        }
+        store.compact_personal(now, dir.path()).unwrap();
+        assert!(store.get(&boundary).is_ok());
+        let summary = metadata(
+            &store.connection().unwrap(),
+            &personal_summary_key(DEFAULT_SCOPE_ID, &now.date_naive().to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        let summary: Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(summary["runs"], 2);
+        assert_eq!(summary["last_failure"]["run_id"], newer);
+        assert_eq!(summary["last_run"]["run_id"], newer);
+    }
+
+    #[test]
+    fn detail_bytes_count_published_and_unpublished_material_at_the_same_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let [published, other, historical] =
+            [(); 3].map(|_| historical_run(&store, now, &timestamp(now)));
+        let conn = store.connection().unwrap();
+        let usage = r#"{"tokens":1}"#;
+        let source = r#"{"name":"文"}"#;
+        let body = "正文";
+        for id in [&published, &other, &historical] {
+            conn.execute(
+                "INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at,usage_json)
+                 VALUES(?1,?1,'request','summary',1,'2026-11-01','succeeded',?2,?3)", params![id,timestamp(now),usage],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES(?,'S001',?)",
+                params![id, source],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE report_runs SET report_json='{}',markdown=? WHERE run_id=?",
+                params![body, id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE report_metadata SET value='4' WHERE key=?",
+            [personal_run_key(&historical)],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id) VALUES(?,'','','','{}',?)",
+            params![now.date_naive().to_string(),published]).unwrap();
+        let calls_and_sources = (usage.len() + 1024 + source.len()) as i64;
+        let unpublished = calls_and_sources + 2048 + 2 + body.len() as i64;
+        assert_eq!(
+            measure_personal_detail_bytes(&conn, Some(&published)).unwrap(),
+            calls_and_sources
+        );
+        assert_eq!(
+            measure_personal_detail_bytes(&conn, Some(&other)).unwrap(),
+            unpublished
+        );
+        assert_eq!(
+            measure_personal_detail_bytes(&conn, None).unwrap(),
+            calls_and_sources + unpublished
+        );
+    }
+
+    #[test]
+    fn recovery_candidates_require_the_supported_personal_marker() {
+        use crate::store::queries::personal_recovery_candidates;
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, &timestamp(now));
+        let conn = store.connection().unwrap();
+        let candidates = || personal_recovery_candidates(&conn, DEFAULT_SCOPE_ID).unwrap();
+        assert_eq!(candidates()[0].run_id, id);
+        conn.execute(
+            "UPDATE report_metadata SET value='4' WHERE key=?",
+            [personal_run_key(&id)],
+        )
+        .unwrap();
+        assert!(!store.is_personal_run(&id).unwrap());
+        assert!(candidates().is_empty());
+    }
 }

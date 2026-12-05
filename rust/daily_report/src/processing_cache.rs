@@ -2,7 +2,7 @@
 use crate::{
     infra::{
         fs::{normalized_path, reject_redirects, write_synced},
-        locking::ReportLock,
+        locking::{is_lock_filename, ReportLock},
     },
     types::DAILY_CACHE_DIR,
     ReportError,
@@ -22,6 +22,15 @@ pub const CONTROL_BYTES: u64 = 72 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const RETENTION_DAYS: i64 = 7;
+pub const SNAPSHOTS_SUBDIR: &str = "snapshots";
+
+pub fn snapshots_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(DAILY_CACHE_DIR).join(SNAPSHOTS_SUBDIR)
+}
+
+pub fn acquire_lock(daily_cache_root: &Path, wait: Duration) -> Result<ReportLock, ReportError> {
+    ReportLock::acquire(&daily_cache_root.join("processing"), "personal", wait)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +88,8 @@ impl ProcessingSession {
     ) -> Result<Self, ReportError> {
         check_deadline(deadline)?;
         reject_redirects(root, "PROCESSING_PATH_REDIRECTED")?;
-        let lock = ReportLock::acquire(
-            &root.join("processing"),
-            "personal",
+        let lock = acquire_lock(
+            root,
             wait.min(deadline.saturating_duration_since(Instant::now())),
         )?;
         let quota = CacheQuota::open(root, now, deadline, max_bytes, control_bytes)?;
@@ -91,8 +99,12 @@ impl ProcessingSession {
         })
     }
 
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.quota.root.join(SNAPSHOTS_SUBDIR)
+    }
+
     pub fn prune_snapshots(&self) -> Result<(), ReportError> {
-        let snapshots = self.quota.root.join("snapshots");
+        let snapshots = self.snapshots_dir();
         for path in self.quota.expired()? {
             check_deadline(self.quota.deadline)?;
             // Legacy archive objects are retired explicitly, never by this scanner.
@@ -121,7 +133,7 @@ fn control(path: &str) -> bool {
             | ".cache-ledger.next"
             | "archive/index.sqlite3"
             | "archive/index.sqlite3-journal"
-    ) || !path.contains('/') && path.starts_with(".report-") && path.ends_with(".lock")
+    ) || !path.contains('/') && is_lock_filename(path)
 }
 
 impl CacheQuota {
@@ -588,6 +600,36 @@ mod tests {
     use super::*;
 
     const CONTENT: &[u8] = b"model snapshot\0\xff";
+
+    #[test]
+    fn session_uses_historical_snapshot_root_and_personal_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("daily_cache");
+        let session = ProcessingSession::acquire(
+            dir.path(),
+            Utc::now(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            session.snapshots_dir(),
+            normalized_path(&root.join("snapshots"))
+        );
+        assert_eq!(snapshots_dir(dir.path()), root.join("snapshots"));
+        assert!(ReportLock::is_held(&root.join("processing"), "personal"));
+        let target = normalized_path(&root.canonicalize().unwrap().join("processing"));
+        let identity = target.to_string_lossy();
+        #[cfg(windows)]
+        let identity = identity.replace('/', "\\").to_lowercase();
+        let hash = crate::infra::json::digest(format!("{identity}\0personal").as_bytes());
+        assert!(root.join(format!(".report-{}.lock", &hash[..24])).is_file());
+        assert_eq!(
+            acquire_lock(&root, Duration::ZERO).err().unwrap().code,
+            "REPORT_ALREADY_RUNNING"
+        );
+        drop(session);
+        assert!(acquire_lock(&root, Duration::ZERO).is_ok());
+    }
 
     fn open(root: &Path) -> Arc<CacheQuota> {
         Arc::new(

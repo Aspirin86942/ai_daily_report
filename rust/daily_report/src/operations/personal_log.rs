@@ -14,6 +14,13 @@ use std::{
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+fn check_deadline(deadline: Instant) -> Result<(), ReportError> {
+    if Instant::now() >= deadline {
+        return Err(ReportError::new("LOG_DEADLINE", "运行日志写入超时"));
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     log_dir: &Path,
     mut event: Value,
@@ -45,7 +52,7 @@ pub(super) fn append(
     let mut files = Vec::new();
     let mut total = 0u64;
     for entry in fs::read_dir(&root)? {
-        crate::processing_cache::check_deadline(deadline)?;
+        check_deadline(deadline)?;
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(day) = name
@@ -74,7 +81,7 @@ pub(super) fn append(
         if total + line.len() as u64 <= MAX_BYTES {
             break;
         }
-        crate::processing_cache::check_deadline(deadline)?;
+        check_deadline(deadline)?;
         fs::remove_file(path)?;
         total = total.saturating_sub(size);
     }

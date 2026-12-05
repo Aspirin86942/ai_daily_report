@@ -1,6 +1,7 @@
 use super::{
     query, search_revision_triggers, ReportTable, RunRecord, CURRENT_PERIOD_PREFIX,
-    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS,
+    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX,
+    SEARCH_REVISION_KEYS,
 };
 use crate::ReportError;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -57,7 +58,7 @@ pub(crate) fn personal_summary_key(scope: &str, date: &str) -> String {
 pub(crate) fn is_personal_run_meta(metadata: &BTreeMap<String, String>, run_id: &str) -> bool {
     metadata
         .get(&personal_run_key(run_id))
-        .is_some_and(|value| value == "5")
+        .is_some_and(|value| value == PERSONAL_RUN_MARKER)
 }
 
 pub(crate) fn schema_migrations_present(conn: &Connection) -> bool {
@@ -229,13 +230,11 @@ pub(crate) fn personal_recovery_candidates(
     conn: &Connection,
     scope: &str,
 ) -> Result<Vec<PersonalRecoveryCandidateRow>, ReportError> {
-    let calls_prefix = PERSONAL_CALLS_PREFIX;
-    let run_prefix = PERSONAL_RUN_PREFIX;
     let sql = format!(
         "SELECT r.target_date,r.run_id,r.report_json,r.error_code,
-         (SELECT value FROM report_metadata WHERE key='{calls_prefix}'||r.scope_id||':'||r.target_date)
+         (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date)
          FROM report_runs r WHERE r.scope_id=?1 AND r.run_kind='report'
-         AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{run_prefix}'||r.run_id)
+         AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')
          AND (EXISTS(SELECT 1 FROM daily_reports d WHERE d.current_run_id=r.run_id)
            OR (NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date)
              AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED'
@@ -270,6 +269,26 @@ pub(crate) fn personal_failure_summaries(
         r.get(0)
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(super) fn read_run(conn: &Connection, id: &str) -> Result<RunRecord, ReportError> {
+    let value = query(conn, "SELECT * FROM report_runs WHERE run_id=?", [id])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ReportError::new("RUN_NOT_FOUND", "运行记录不存在"))?;
+    serde_json::from_value(value)
+        .map_err(|_| ReportError::new("RUN_RECORD_INVALID", "运行记录结构无效"))
+}
+
+pub(super) fn daily_pointer(conn: &Connection, date: &str) -> Result<Option<String>, ReportError> {
+    Ok(conn
+        .query_row(
+            "SELECT current_run_id FROM daily_reports WHERE date=?",
+            [date],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 pub(crate) fn all_run_records(conn: &Connection) -> Result<Vec<RunRecord>, ReportError> {
@@ -332,6 +351,15 @@ pub(crate) fn clear_run_snapshot_and_calls(
     delete_run: bool,
 ) -> Result<bool, ReportError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    clear_snapshot_refs(&tx, run_id)?;
+    if delete_run {
+        tx.execute("DELETE FROM report_runs WHERE run_id=?", [run_id])?;
+    }
+    tx.commit()?;
+    Ok(delete_run)
+}
+
+pub(super) fn clear_snapshot_refs(tx: &Transaction<'_>, run_id: &str) -> Result<(), ReportError> {
     tx.execute(
         "UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL WHERE run_id=?",
         [run_id],
@@ -340,11 +368,7 @@ pub(crate) fn clear_run_snapshot_and_calls(
         "UPDATE report_model_calls SET request_path=NULL,request_sha256=NULL,response_path=NULL,response_sha256=NULL WHERE run_id=?",
         [run_id],
     )?;
-    if delete_run {
-        tx.execute("DELETE FROM report_runs WHERE run_id=?", [run_id])?;
-    }
-    tx.commit()?;
-    Ok(delete_run)
+    Ok(())
 }
 
 pub(crate) fn pending_personal_runs_with_unresolved_calls(
@@ -358,7 +382,7 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
            AND r.phase IN ('prepared','generating') AND r.status!='succeeded'
            AND coalesce(r.error_code,'')!='RUN_SUPERSEDED'
            AND coalesce(r.regeneration_reason,'') NOT LIKE 'coverage_publish:%'
-           AND EXISTS (SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='5')
+           AND EXISTS (SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')
            AND NOT EXISTS (
                SELECT 1 FROM daily_reports d JOIN report_runs published ON published.run_id=d.current_run_id
                WHERE d.date=r.target_date AND published.target_date=r.target_date

@@ -1,12 +1,12 @@
 use crate::{
     config::Retention,
     infra::{
-        fs::{read_bounded_bytes, reject_redirects},
-        json::{digest, valid_hash, valid_run_id},
+        fs::{file_sha256, read_bounded_bytes, reject_redirects},
+        json::{digest, valid_run_id},
         locking::ReportLock,
     },
     processing_cache::ProcessingSession,
-    snapshots::{SnapshotRef, SnapshotStore},
+    snapshots::{parse_snapshot_filename, SnapshotRef, SnapshotStore},
     store::{
         queries::{
             all_metadata, all_run_records, clear_run_snapshot_and_calls,
@@ -204,21 +204,7 @@ fn collect_candidates(
                     break;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let expected = name
-                    .strip_suffix(".json")
-                    .and_then(|s| s.rsplit_once('-'))
-                    .filter(|(kind, hash)| {
-                        !kind.is_empty()
-                            && kind.bytes().all(|b| {
-                                b.is_ascii_lowercase()
-                                    || b.is_ascii_digit()
-                                    || b == b'_'
-                                    || b == b'-'
-                            })
-                            && valid_hash(hash)
-                    })
-                    .map(|(_, hash)| hash.to_owned());
-                let Some(expected) = expected else {
+                let Some((_, expected)) = parse_snapshot_filename(&name) else {
                     preserve = true;
                     break;
                 };
@@ -232,7 +218,7 @@ fn collect_candidates(
                     preserve = true;
                     break;
                 }
-                files.push((path, bytes.len() as u64, expected));
+                files.push((path, bytes.len() as u64, expected.to_owned()));
             }
         }
         if preserve {
@@ -259,12 +245,11 @@ fn execute_candidates(
         session.prune_snapshots()?;
         inputs
             .store
-            .compact_personal(now, &session.quota.root.join("snapshots"))?;
+            .compact_personal(now, &session.snapshots_dir())?;
     }
     for candidate in candidates {
         for (path, size, hash) in &candidate.files {
-            reject_redirects(path, "RETENTION_PATH_REDIRECTED")?;
-            if crate::store::file_sha(path)? != *hash {
+            if file_sha256(path, "RETENTION_PATH_REDIRECTED")? != *hash {
                 return Err(ReportError::new(
                     "RETENTION_FILE_CHANGED",
                     "清理前文件已被修改",

@@ -421,9 +421,7 @@ fn selected_template_override_bytes_and_request_survive_recovery() {
         .processing
         .as_ref()
         .unwrap()
-        .quota
-        .root
-        .join("snapshots")
+        .snapshots_dir()
         .join(reference.path);
     let input: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(input["version"], 7);

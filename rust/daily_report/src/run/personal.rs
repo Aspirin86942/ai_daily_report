@@ -288,7 +288,7 @@ pub(crate) fn snapshots(app: &App) -> Result<SnapshotStore, ReportError> {
         ReportError::new("RECOVERY_CONFIG_CHANGED", "个人日报恢复需要 personal 配置")
     })?;
     SnapshotStore::with_quota(
-        session.quota.root.join("snapshots"),
+        session.snapshots_dir(),
         crate::processing_cache::MAX_BYTES,
         Arc::clone(&session.quota),
     )
@@ -524,12 +524,7 @@ impl FrozenPersonalInput {
         } else {
             (None, None)
         };
-        if reference.path
-            == format!(
-                "{}/personal-materials-{}.json",
-                input.context.run_id, reference.sha256
-            )
-        {
+        if reference.matches_kind(&input.context.run_id, "personal-materials") {
             if input.version < 6
                 || input.plan.is_some()
                 || run.phase != RunPhase::Prepared

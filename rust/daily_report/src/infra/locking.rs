@@ -10,6 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+const LOCK_PREFIX: &str = ".report-";
+const LOCK_SUFFIX: &str = ".lock";
+
+pub(crate) fn is_lock_filename(name: &str) -> bool {
+    name.starts_with(LOCK_PREFIX) && name.ends_with(LOCK_SUFFIX)
+}
+
 /// Keep the same filename and first-byte OS lock as the old Python process.
 /// A leftover lock file is harmless: the operating system owns the live lock.
 pub struct ReportLock {
@@ -47,7 +54,7 @@ impl ReportLock {
         identity.push('\0');
         identity.push_str(scope);
         let path = parent.join(format!(
-            ".report-{}.lock",
+            "{LOCK_PREFIX}{}{LOCK_SUFFIX}",
             &digest(identity.as_bytes())[..24]
         ));
         reject_redirects(&path, "REPORT_PATH_REDIRECTED")?;

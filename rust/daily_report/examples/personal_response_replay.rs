@@ -2,14 +2,16 @@
 //! The source database and snapshots are read-only. Transport uses saved responses only.
 use ai_daily_report::{
     config::AppConfig,
+    infra::json::fingerprint,
     model::{
         transport::{HttpResponse, ModelTransport, TransportFailure},
         ModelRunner,
     },
+    processing_cache::snapshots_dir,
     publish::Publisher,
     reports::personal::{body_chars, StatementKind},
     run::personal::PersonalInput,
-    snapshots::{digest, fingerprint, SnapshotStore},
+    snapshots::{digest, SnapshotStore},
     store::{StagedReport, Store},
 };
 use chrono::Utc;
@@ -61,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (input_path, input_hash, response_path, response_hash): (String, String, String, String) = database.query_row(
         "SELECT r.snapshot_path,r.snapshot_sha256,c.response_path,c.response_sha256 FROM report_model_calls c JOIN report_runs r ON r.run_id=c.run_id WHERE c.call_id=?",
         [args.call_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
-    let snapshots_root = config.paths.data_dir.join("daily_cache/snapshots");
+    let snapshots_root = snapshots_dir(&config.paths.data_dir);
     let input_bytes = fs::read(snapshots_root.join(input_path))?;
     let response_bytes = fs::read(snapshots_root.join(response_path))?;
     if digest(&input_bytes) != input_hash || digest(&response_bytes) != response_hash {
@@ -80,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let now = Utc::now();
     let store = Store::open(&root.join("db/reports.sqlite3"), now)?;
-    let snapshots = SnapshotStore::new(root.join("data/daily_cache/snapshots"), 16 * 1024 * 1024)?;
+    let snapshots = SnapshotStore::new(snapshots_dir(&root.join("data")), 16 * 1024 * 1024)?;
     let id = &input.context.run_id;
     store.create_personal(&input.context, run_kind, id, None, now)?;
     let saved = snapshots.put_bytes(id, "personal-input", &input_bytes)?;

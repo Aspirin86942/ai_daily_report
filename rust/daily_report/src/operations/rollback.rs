@@ -6,12 +6,12 @@ use crate::{
         locking::ReportLock,
         sqlite::open_read_only,
     },
-    processing_cache::MAX_INPUT_BYTES,
-    snapshots::{SnapshotRef, SnapshotStore},
+    processing_cache::{self, MAX_INPUT_BYTES},
+    snapshots::{frozen_version, SnapshotRef, SnapshotStore},
     ReportError,
 };
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -57,7 +57,7 @@ impl Target {
             scope_id: config.report.scope_id.clone(),
             database: database_path(config)?,
             snapshots: directory_path(
-                &config.daily_cache_dir().join("snapshots"),
+                &processing_cache::snapshots_dir(&config.paths.data_dir),
                 "SNAPSHOT_PATH_REDIRECTED",
             )?,
             reports: directory_path(&config.paths.reports_dir, "OUTPUT_PATH_REDIRECTED")?,
@@ -66,13 +66,6 @@ impl Target {
 
     fn identity(&self) -> Result<String, ReportError> {
         Ok(digest(&serde_json::to_vec(&("rollback-target-v1", self))?))
-    }
-
-    fn processing_lock_path(&self) -> PathBuf {
-        self.snapshots
-            .parent()
-            .expect("snapshot parent")
-            .join("processing")
     }
 }
 
@@ -91,7 +84,8 @@ fn checked_lock(
     let target = verified_target(config, previous_config_dir, previous_program_dir)?;
     let target_sha256 = target.identity()?;
     let wait = Duration::from_secs(5);
-    let processing = ReportLock::acquire(&target.processing_lock_path(), "personal", wait)?;
+    let cache = directory_path(&config.daily_cache_dir(), "SNAPSHOT_PATH_REDIRECTED")?;
+    let processing = processing_cache::acquire_lock(&cache, wait)?;
     let report = ReportLock::acquire(&target.database, &target.scope_id, wait)?;
     let connection = open_read_only(
         &target.database,
@@ -243,14 +237,9 @@ fn check_pending(connection: &Connection, target: &Target) -> Result<(), ReportE
 }
 
 fn v2_only(root: &Path, run_id: &str, reference: &SnapshotRef) -> bool {
-    #[derive(Deserialize)]
-    struct FrozenVersion {
-        version: u32,
-    }
-
     if !["personal-input", "personal-materials"]
         .iter()
-        .any(|kind| reference.path == format!("{run_id}/{kind}-{}.json", reference.sha256))
+        .any(|kind| reference.matches_kind(run_id, kind))
     {
         return false;
     }
@@ -260,7 +249,7 @@ fn v2_only(root: &Path, run_id: &str, reference: &SnapshotRef) -> bool {
         return false;
     };
     // Phase 3 accepts frozen inputs 5 and 6. Its decoder rejects input 7 before model work.
-    serde_json::from_slice::<FrozenVersion>(&bytes).is_ok_and(|input| input.version == 7)
+    frozen_version(&bytes) == Some(7)
 }
 
 fn hold(mut input: impl BufRead, mut output: impl Write, target_sha256: &str) -> io::Result<()> {
@@ -368,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn rollback_target_v1_keeps_its_serialized_identity() {
+        let target = Target {
+            scope_id: "personal_work".into(),
+            database: "db".into(),
+            snapshots: "snapshots".into(),
+            reports: "reports".into(),
+        };
+        assert_eq!(
+            target.identity().unwrap(),
+            "98e899c5537687c55443d554874267d01a5b878d87d64395c4740096e986dfd3"
+        );
+    }
+
+    #[test]
     fn checks_later_unknown_runs_until_the_date_has_a_published_current_report() {
         let fixture = Fixture::new();
         let connection = fixture.initialize();
@@ -468,7 +471,7 @@ mod tests {
         let active = run(&connection, 1, "2026-11-20");
         call(&connection, &active, "pending", "unknown");
         let snapshots = SnapshotStore::new(
-            fixture.config.paths.data_dir.join("daily_cache/snapshots"),
+            processing_cache::snapshots_dir(&fixture.config.paths.data_dir),
             MAX_INPUT_BYTES,
         )
         .unwrap();
@@ -559,7 +562,7 @@ mod tests {
             target_identity(&fixture.config, Some(&previous), None).unwrap(),
             identity
         );
-        let snapshots = fixture.config.paths.data_dir.join("daily_cache/snapshots");
+        let snapshots = processing_cache::snapshots_dir(&fixture.config.paths.data_dir);
         assert!(!snapshots.exists() && !fixture.config.paths.reports_dir.exists());
         fs::create_dir_all(snapshots).unwrap();
         fs::create_dir_all(&fixture.config.paths.reports_dir).unwrap();
@@ -576,13 +579,13 @@ mod tests {
         let fixture = Fixture::new();
         let connection = fixture.initialize();
         let identity = fixture.identity();
-        assert!(crate::snapshots::valid_hash(&identity));
+        assert!(crate::infra::json::valid_hash(&identity));
         let active = run(&connection, 1, "2026-11-20");
         call(&connection, &active, "pending", "unknown");
         blocked(&fixture, &active);
         let target = Target::resolve(&fixture.config).unwrap();
         let _processing =
-            ReportLock::acquire(&target.processing_lock_path(), "personal", Duration::ZERO)
+            processing_cache::acquire_lock(&fixture.config.daily_cache_dir(), Duration::ZERO)
                 .unwrap();
         let _report =
             ReportLock::acquire(&target.database, &target.scope_id, Duration::ZERO).unwrap();
@@ -633,7 +636,7 @@ mod tests {
     fn flushes_identity_while_holding_both_locks_then_releases_on_command_or_eof() {
         struct Probe<'a> {
             database: &'a Path,
-            processing: &'a Path,
+            cache: &'a Path,
             identity: &'a str,
             bytes: Vec<u8>,
             flushed: bool,
@@ -650,13 +653,11 @@ mod tests {
                     json!({"ready": true, "target_sha256": self.identity}),
                 );
                 assert_eq!(self.bytes.iter().filter(|&&byte| byte == b'\n').count(), 1);
-                for (path, scope) in [
-                    (self.database, "personal_work"),
-                    (self.processing, "personal"),
+                for result in [
+                    ReportLock::acquire(self.database, "personal_work", Duration::ZERO),
+                    processing_cache::acquire_lock(self.cache, Duration::ZERO),
                 ] {
-                    let error = ReportLock::acquire(path, scope, Duration::ZERO)
-                        .err()
-                        .expect("guard must still own both locks");
+                    let error = result.err().expect("guard must still own both locks");
                     assert_eq!(error.code, "REPORT_ALREADY_RUNNING");
                 }
                 self.flushed = true;
@@ -667,7 +668,7 @@ mod tests {
         let fixture = Fixture::new();
         let _connection = fixture.initialize();
         let before = fs::read(&fixture.database).unwrap();
-        let processing = fixture.config.paths.data_dir.join("daily_cache/processing");
+        let cache = fixture.config.daily_cache_dir();
         let identity = fixture.identity();
         for (bytes, consumed) in [
             (b"ignored\r\nrelease\r\nafter".as_slice(), 18),
@@ -676,7 +677,7 @@ mod tests {
             let mut cursor = Cursor::new(bytes);
             let mut output = Probe {
                 database: &fixture.database,
-                processing: &processing,
+                cache: &cache,
                 identity: &identity,
                 bytes: vec![],
                 flushed: false,
@@ -690,7 +691,7 @@ mod tests {
             assert!(
                 ReportLock::acquire(&fixture.database, "personal_work", Duration::ZERO).is_ok()
             );
-            assert!(ReportLock::acquire(&processing, "personal", Duration::ZERO).is_ok());
+            assert!(processing_cache::acquire_lock(&cache, Duration::ZERO).is_ok());
         }
         assert_eq!(fs::read(&fixture.database).unwrap(), before);
     }

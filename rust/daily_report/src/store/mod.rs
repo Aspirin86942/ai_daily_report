@@ -5,11 +5,11 @@ mod personal;
 pub mod queries;
 pub use calls::{CallCompletion, CallReservation};
 mod maintenance;
-pub(crate) use maintenance::file_sha;
 mod reports;
 pub use reports::StagedReport;
 
 pub(crate) const PERSONAL_RUN_PREFIX: &str = "personal_run:";
+pub(crate) const PERSONAL_RUN_MARKER: &str = "5";
 pub(crate) const PERSONAL_CALLS_PREFIX: &str = "personal_calls:";
 pub(crate) const PERSONAL_SUMMARY_PREFIX: &str = "personal_summary:";
 pub(crate) const PERSONAL_COMPACTED_PREFIX: &str = "personal_compacted:";
@@ -18,7 +18,7 @@ pub(crate) const FIRST_TARGET_DATE_KEY: &str = "first_target_date";
 
 use crate::{
     infra::{fs::reject_redirects, json::canonical_json, locking::ReportLock},
-    snapshots::SnapshotRef,
+    snapshots::{relative_path, SnapshotRef},
     types::{RunContext, RunPhase, DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE},
     ReportError,
 };
@@ -308,6 +308,10 @@ impl Store {
         Ok(conn)
     }
 
+    pub fn quick_check(&self) -> Result<bool, ReportError> {
+        Ok(crate::infra::sqlite::quick_check(&self.connection()?))
+    }
+
     pub fn create(
         &self,
         context: &RunContext,
@@ -353,8 +357,11 @@ impl Store {
                 String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),context.config_fingerprint,generation_id,reason,timestamp(now),timestamp(now)])?;
         if personal {
             transaction.execute(
-                "INSERT INTO report_metadata(key,value) VALUES(?,'5')",
-                [queries::personal_run_key(&context.run_id)],
+                "INSERT INTO report_metadata(key,value) VALUES(?,?)",
+                params![
+                    queries::personal_run_key(&context.run_id),
+                    PERSONAL_RUN_MARKER
+                ],
             )?;
         }
         transaction.commit()?;
@@ -362,7 +369,7 @@ impl Store {
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord, ReportError> {
-        reports::read_run(&self.connection()?, id)
+        queries::read_run(&self.connection()?, id)
     }
 
     pub fn list_runs(&self, date: Option<&str>, limit: u32) -> Result<Vec<Value>, ReportError> {
@@ -406,11 +413,11 @@ impl Store {
         let changed = self.connection()?.execute(
             "UPDATE report_runs SET snapshot_path=?1,snapshot_sha256=?2,input_fingerprint=?3,updated_at=?4
              WHERE run_id=?5 AND phase='prepared' AND status='running'
-               AND snapshot_path=run_id||'/personal-materials-'||?6||'.json'
-               AND snapshot_sha256=?6 AND input_fingerprint=?7
-               AND generation_id=?8 AND config_fingerprint=?9
+               AND snapshot_path=?6 AND snapshot_sha256=?7 AND input_fingerprint=?8
+               AND generation_id=?9 AND config_fingerprint=?10
                AND NOT EXISTS (SELECT 1 FROM report_model_calls WHERE generation_id=report_runs.generation_id)",
             params![planned.path, planned.sha256, fingerprint, timestamp(now), materials.run_id,
+                    materials.snapshot_sha256.as_deref().map(|sha| relative_path(&materials.run_id, "personal-materials", sha)),
                     materials.snapshot_sha256, materials.input_fingerprint,
                     materials.generation_id, materials.config_fingerprint],
         )?;
@@ -448,14 +455,14 @@ impl Store {
         tx.execute(
             &format!(
                 "UPDATE report_model_calls SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=?
-                 WHERE status='reserved' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_model_calls.run_id AND m.value='5')"
+                 WHERE status='reserved' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_model_calls.run_id AND m.value='{PERSONAL_RUN_MARKER}')"
             ),
             [timestamp(now)],
         )?;
         tx.execute(
             &format!(
                 "UPDATE report_runs SET status='failed',error_code='RUN_INTERRUPTED',updated_at=?,finished_at=?
-                 WHERE status='running' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_runs.run_id AND m.value='5') AND (phase IN ('created','scanning') OR run_kind!='report')"
+                 WHERE status='running' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_runs.run_id AND m.value='{PERSONAL_RUN_MARKER}') AND (phase IN ('created','scanning') OR run_kind!='report')"
             ),
             params![timestamp(now), timestamp(now)],
         )?;

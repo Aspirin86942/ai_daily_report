@@ -58,7 +58,7 @@ pub fn task_plan(config: &AppConfig, sid: &str, now: DateTime<Utc>) -> Result<Va
     task_definition(config, sid, now, TaskKind::Daily)
 }
 
-pub fn task_plan_health(
+fn task_plan_health(
     config: &AppConfig,
     sid: &str,
     now: DateTime<Utc>,

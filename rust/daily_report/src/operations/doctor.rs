@@ -66,11 +66,7 @@ pub fn doctor(app: &App, check_model: bool, now: DateTime<Utc>) -> Result<Value,
             ));
         }
     }
-    let integrity: String = app
-        .store
-        .connection()?
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-    if integrity != "ok" {
+    if !app.store.quick_check()? {
         return Err(ReportError::new(
             "DATABASE_INTEGRITY_FAILED",
             "报告数据库完整性检查失败",

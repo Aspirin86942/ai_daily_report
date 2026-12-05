@@ -3,6 +3,7 @@ mod worker_path;
 use ai_daily_report::{
     config::AppConfig,
     evidence::EvidenceRef,
+    infra::json::fingerprint,
     model::transport::{HttpResponse, ModelTransport, TransportFailure},
     reports::personal::{
         EvidenceAttachment, Material, Selection, MAX_FILE_CHARS, MAX_REPORT_BYTES, MAX_USER_CHARS,
@@ -11,7 +12,7 @@ use ai_daily_report::{
         personal::{finish, PersonalInput},
         run_daily, App,
     },
-    snapshots::{digest, fingerprint, SnapshotStore},
+    snapshots::{digest, SnapshotStore},
     types::{
         new_run_id, Period, ReportMode, ReportOutcome, ReportRequest, ReportSource, RunContext,
     },
@@ -110,11 +111,11 @@ fn finish_frozen_v5(app: &App, request: ReportRequest) -> Result<ReportOutcome, 
         now,
     )?;
     app.store.set_scanning(id, now)?;
-    let cache = &app.processing.as_ref().unwrap().quota;
+    let session = app.processing.as_ref().unwrap();
     let snapshots = SnapshotStore::with_quota(
-        cache.root.join("snapshots"),
+        session.snapshots_dir(),
         ai_daily_report::processing_cache::MAX_BYTES,
-        Arc::clone(cache),
+        Arc::clone(&session.quota),
     )?;
     let saved = snapshots.put(id, "personal-input", &json!(input))?;
     app.store.prepare(
@@ -315,9 +316,7 @@ fn recovery_alert_survives_material_expiry_without_extending_retention() {
         .processing
         .as_ref()
         .unwrap()
-        .quota
-        .root
-        .join("snapshots")
+        .snapshots_dir()
         .join(snapshot);
     assert!(snapshot.is_file());
     let calls = app.store.calls(&id).unwrap();
@@ -395,15 +394,7 @@ fn unpublished_failure_alert_survives_diagnostic_compaction() {
         .fail(&context.run_id, "MODEL_TIMEOUT", false, past)
         .unwrap();
     app.store
-        .compact_personal(
-            now,
-            &app.processing
-                .as_ref()
-                .unwrap()
-                .quota
-                .root
-                .join("snapshots"),
-        )
+        .compact_personal(now, &app.processing.as_ref().unwrap().snapshots_dir())
         .unwrap();
     assert!(app.store.get(&context.run_id).is_err());
     let issues =
@@ -619,12 +610,11 @@ fn report_waits_for_processing_lock_beyond_five_seconds_without_resetting_its_bu
 
 #[test]
 fn processing_lock_wait_respects_the_remaining_deadline() {
-    use ai_daily_report::processing_cache::ProcessingSession;
-    use ai_daily_report::store::locking::ReportLock;
+    use ai_daily_report::processing_cache::{acquire_lock, ProcessingSession};
 
     let (_dir, config) = setup();
-    let root = config.paths.data_dir.join("daily_cache");
-    let _held = ReportLock::acquire(&root.join("processing"), "personal", Duration::ZERO).unwrap();
+    let root = config.daily_cache_dir();
+    let _held = acquire_lock(&root, Duration::ZERO).unwrap();
     let started = Instant::now();
     let error = ProcessingSession::acquire(
         &config.paths.data_dir,
@@ -961,7 +951,7 @@ fn thousand_five_hundred_boundary_compacts_all_items_and_reuses_both_audited_cal
             );
         }
         let snapshots = ai_daily_report::snapshots::SnapshotStore::new(
-            app.config.paths.data_dir.join("daily_cache/snapshots"),
+            app.processing.as_ref().unwrap().snapshots_dir(),
             1024 * 1024 * 1024,
         )
         .unwrap();
@@ -1403,13 +1393,7 @@ fn diagnostic_compaction_protects_unpublished_failed_run_within_snapshot_window(
     .unwrap();
     drop(db);
 
-    let snapshots_root = app
-        .processing
-        .as_ref()
-        .unwrap()
-        .quota
-        .root
-        .join("snapshots");
+    let snapshots_root = app.processing.as_ref().unwrap().snapshots_dir();
     app.store.compact_personal(now, &snapshots_root).unwrap();
 
     let db = app.store.connection().unwrap();

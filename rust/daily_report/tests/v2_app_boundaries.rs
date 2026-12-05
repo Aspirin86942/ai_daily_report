@@ -353,6 +353,35 @@ fn report_backup_includes_wal_and_retains_the_unmarked_v1_schema() {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn backup_rejects_a_redirected_destination_with_its_own_error_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    fs::create_dir(&real).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "isolated junction creation failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let store = Store::open(&dir.path().join("reports.sqlite3"), Utc::now()).unwrap();
+    assert_eq!(
+        store.backup(&link.join("backup.sqlite3")).unwrap_err().code,
+        "BACKUP_PATH_REDIRECTED"
+    );
+    assert!(fs::read_dir(real).unwrap().next().is_none());
+}
+
 #[test]
 fn report_schema_rejects_a_v1_column_constraint_change() {
     let dir = tempfile::tempdir().unwrap();

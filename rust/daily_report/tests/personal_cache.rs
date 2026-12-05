@@ -34,22 +34,19 @@ fn scan_retention_removes_only_expired_snapshots_without_creating_archive() {
         .unwrap()
     };
     let session = acquire(now - chrono::Duration::days(8));
-    let expired = session
-        .quota
-        .root
-        .join("snapshots/expired-run/expired.json");
+    let expired = session.snapshots_dir().join("expired-run/expired.json");
     let historical = session.quota.root.join("history.txt");
     session.quota.write(&expired, b"old input").unwrap();
     session.quota.write(&historical, b"retained").unwrap();
     drop(session);
     let session = acquire(now);
-    let fresh_dir = session.quota.root.join("snapshots/fresh-run");
+    let fresh_dir = session.snapshots_dir().join("fresh-run");
     let fresh = fresh_dir.join("fresh.json");
     session.quota.write(&fresh, b"recoverable").unwrap();
     session.prune_snapshots().unwrap();
     assert!(!expired.exists());
     assert!(!expired.parent().unwrap().exists());
-    assert!(session.quota.root.join("snapshots").is_dir());
+    assert!(session.snapshots_dir().is_dir());
     assert!(fresh_dir.is_dir());
     assert_eq!(fs::read(fresh).unwrap(), b"recoverable");
     assert_eq!(fs::read(historical).unwrap(), b"retained");
@@ -110,12 +107,9 @@ fn unknown_files_and_redirects_fail_closed_without_deleting_data() {
 fn snapshots_reserve_both_paths_and_release_temporary_space() {
     let dir = tempfile::tempdir().unwrap();
     let session = open(dir.path());
-    let store = SnapshotStore::with_quota(
-        session.quota.root.join("snapshots"),
-        24_576,
-        Arc::clone(&session.quota),
-    )
-    .unwrap();
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(&session.quota))
+            .unwrap();
     let id = "a".repeat(32);
     let first = store
         .put_bytes(&id, "request", &vec![b'a'; 10_000])
@@ -147,16 +141,15 @@ fn snapshots_round_trip_from_an_alternate_windows_processing_root() {
     assert_eq!(alias.canonicalize().unwrap(), canonical);
 
     let session = open(&alias);
-    let store = SnapshotStore::with_quota(
-        session.quota.root.join("snapshots"),
-        24_576,
-        Arc::clone(&session.quota),
-    )
-    .unwrap();
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(&session.quota))
+            .unwrap();
     let bytes = br#"{"status":"ready"}"#;
     let snapshot = store.put_bytes(&"a".repeat(32), "request", bytes).unwrap();
     assert_eq!(store.read_bytes(&snapshot).unwrap(), bytes);
-    let configured_path = alias.join("snapshots").join(&snapshot.path);
+    let configured_path = alias
+        .join(ai_daily_report::processing_cache::SNAPSHOTS_SUBDIR)
+        .join(&snapshot.path);
     session.quota.remove(&configured_path).unwrap();
     assert!(!configured_path.exists());
 }

@@ -499,9 +499,7 @@ fn oversized_selected_material_keeps_the_previous_publication_and_frozen_input()
         .processing
         .as_ref()
         .unwrap()
-        .quota
-        .root
-        .join("snapshots")
+        .snapshots_dir()
         .join(snapshot);
     let bytes = fs::read(staged).unwrap();
     assert_eq!(
@@ -1089,10 +1087,11 @@ fn interrupted_scan_resumes_frozen_content_after_source_changes() {
 #[test]
 fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_changes() {
     use ai_daily_report::{
+        infra::json::fingerprint,
         model::{personal::prepare_detailed_scan, ModelRunner},
         reports::personal::{Selection, DETAILED_SCAN_TEMPLATE},
         run::personal::{finish, PersonalInput},
-        snapshots::{fingerprint, SnapshotStore},
+        snapshots::SnapshotStore,
     };
     use std::time::Instant;
 
@@ -1155,7 +1154,7 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
         f.app.store.set_scanning(id, now).unwrap();
         let session = f.app.processing.as_ref().unwrap();
         let snapshots = SnapshotStore::with_quota(
-            session.quota.root.join("snapshots"),
+            session.snapshots_dir(),
             ai_daily_report::processing_cache::MAX_BYTES,
             Arc::clone(&session.quota),
         )
@@ -1315,8 +1314,8 @@ fn personal_scan_plan_has_one_daily_trigger_and_no_background_recovery() {
 #[test]
 fn material_checkpoint_resumes_before_selection_and_replays_the_committed_request() {
     use ai_daily_report::{
+        infra::json::{digest, fingerprint},
         run::personal::PersonalInput,
-        snapshots::{digest, fingerprint},
         store::{RunRecord, Store},
         types::RunPhase,
     };
@@ -1387,7 +1386,7 @@ fn material_checkpoint_resumes_before_selection_and_replays_the_committed_reques
     let mut request = f.request();
     request.input = "原始用户附注。".into();
     let id = request.context.run_id.clone();
-    let root = f.app.config.paths.data_dir.join("daily_cache/snapshots");
+    let root = f.app.processing.as_ref().unwrap().snapshots_dir();
     // Stop the real report at its first durable prepared state, before its planner can run.
     let conn = f.app.store.connection().unwrap();
     conn.execute_batch(
@@ -1602,7 +1601,8 @@ fn failed_plan_swap_keeps_the_material_reference_and_both_files_expire() {
     );
     conn.execute_batch("DROP TRIGGER stop_plan_swap").unwrap();
     let run = f.app.store.get(&id).unwrap();
-    let cache = &f.app.processing.as_ref().unwrap().quota.root;
+    let session = f.app.processing.as_ref().unwrap();
+    let cache = &session.quota.root;
     let competing = ProcessingSession::at(
         cache,
         Utc::now(),
@@ -1612,7 +1612,7 @@ fn failed_plan_swap_keeps_the_material_reference_and_both_files_expire() {
         Duration::ZERO,
     );
     assert!(matches!(competing, Err(e) if e.code == "REPORT_ALREADY_RUNNING"));
-    let root = cache.join("snapshots");
+    let root = session.snapshots_dir();
     let files: Vec<_> = fs::read_dir(root.join(&id))
         .unwrap()
         .map(|entry| entry.unwrap().path())

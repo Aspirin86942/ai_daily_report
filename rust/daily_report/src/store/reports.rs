@@ -1,4 +1,8 @@
-use super::{changed_one, metadata, query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY};
+use super::{
+    changed_one, metadata,
+    queries::{daily_pointer, read_run},
+    query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY,
+};
 use crate::{
     infra::json::{digest, frozen_report_json, read_frozen_report_json},
     types::{parse_date, RunContext, RunPhase},
@@ -14,26 +18,6 @@ pub struct StagedReport<'a> {
     pub markdown: &'a str,
     pub output_path: &'a str,
     pub publication_fingerprint: &'a str,
-}
-
-pub(super) fn read_run(conn: &Connection, id: &str) -> Result<RunRecord, ReportError> {
-    let value = query(conn, "SELECT * FROM report_runs WHERE run_id=?", [id])?
-        .into_iter()
-        .next()
-        .ok_or_else(|| ReportError::new("RUN_NOT_FOUND", "运行记录不存在"))?;
-    serde_json::from_value(value)
-        .map_err(|_| ReportError::new("RUN_RECORD_INVALID", "运行记录结构无效"))
-}
-
-pub(super) fn daily_pointer(conn: &Connection, date: &str) -> Result<Option<String>, ReportError> {
-    Ok(conn
-        .query_row(
-            "SELECT current_run_id FROM daily_reports WHERE date=?",
-            [date],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten())
 }
 
 pub(super) fn insert_sources(

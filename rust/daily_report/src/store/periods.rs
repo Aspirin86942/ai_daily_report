@@ -1,6 +1,6 @@
 use super::{
     metadata,
-    reports::{daily_pointer, read_run},
+    queries::{daily_pointer, read_run},
     timestamp, RunRecord, Store, CURRENT_PERIOD_PREFIX, REPORT_TABLES,
 };
 use crate::{infra::json::read_frozen_report_json, reports::period, types::RunPhase, ReportError};

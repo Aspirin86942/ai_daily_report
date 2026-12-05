@@ -34,13 +34,10 @@ impl Store {
             ));
         }
         drop(backup);
-        file_sha(destination)
+        crate::infra::fs::file_sha256(destination, "BACKUP_PATH_REDIRECTED")
     }
     pub fn job_calls(&self, job: &str) -> Result<Vec<Value>, ReportError> {
         query(&self.connection()?,
             "SELECT call_id,run_id,status,error_code,usage_json,request_sha256,response_sha256 FROM report_model_calls WHERE COALESCE(json_extract(usage_json,'$.job_id'),json_extract(usage_json,'$.reserved_budget.job_id'))=? ORDER BY call_id", [job])
     }
-}
-pub(crate) fn file_sha(path: &Path) -> Result<String, ReportError> {
-    crate::infra::fs::file_sha256(path, "MAINTENANCE_PATH_REDIRECTED")
 }

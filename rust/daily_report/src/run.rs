@@ -89,7 +89,7 @@ impl App {
             session.prune_snapshots()?;
             store.compact_personal_until(
                 now,
-                &session.quota.root.join("snapshots"),
+                &session.snapshots_dir(),
                 (started + PERSONAL_WORK_BUDGET).min(Instant::now() + Duration::from_secs(2)),
             )?;
         }

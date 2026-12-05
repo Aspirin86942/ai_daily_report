@@ -226,10 +226,10 @@ fn explicit_model_probe_is_audited_and_task_plan_requires_current_config_success
     let record = app.store.get(result["run_id"].as_str().unwrap()).unwrap();
     let snapshot: Value = serde_json::from_slice(
         &fs::read(
-            app.config
-                .paths
-                .data_dir
-                .join("daily_cache/snapshots")
+            app.processing
+                .as_ref()
+                .unwrap()
+                .snapshots_dir()
                 .join(record.snapshot_path.unwrap()),
         )
         .unwrap(),
@@ -382,7 +382,7 @@ fn strict_doctor_cli_leaves_failed_runs_and_expired_snapshots_untouched() {
 
     let now = Utc::now();
     let old = now - chrono::Duration::days(40);
-    let snapshots_root = config.paths.data_dir.join("daily_cache/snapshots");
+    let snapshots_root = ai_daily_report::processing_cache::snapshots_dir(&config.paths.data_dir);
     let app = App::open(config.clone(), old).unwrap();
     let failed_id = ai_daily_report::types::new_run_id();
     let day = (old)

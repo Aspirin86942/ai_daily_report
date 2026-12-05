@@ -1,11 +1,13 @@
-pub use crate::infra::fs::reject_redirects;
-pub use crate::infra::json::{canonical_json, digest, fingerprint, valid_hash};
+pub use crate::infra::json::{canonical_json, digest, valid_hash};
 #[cfg(test)]
 use crate::infra::json::{
     frozen_number, frozen_report_json, read_frozen_report_json, FROZEN_NUMBER,
 };
 use crate::{
-    infra::json::{decode_frozen_json, valid_run_id},
+    infra::{
+        fs::reject_redirects,
+        json::{decode_frozen_json, valid_run_id},
+    },
     processing_cache::{write_immutable, write_reservation_bytes},
     ReportError,
 };
@@ -23,6 +25,40 @@ use std::{
 pub struct SnapshotRef {
     pub path: String,
     pub sha256: String,
+}
+
+pub(crate) fn relative_path(run_id: &str, kind: &str, sha256: &str) -> String {
+    format!("{run_id}/{kind}-{sha256}.json")
+}
+
+pub(crate) fn parse_snapshot_filename(name: &str) -> Option<(&str, &str)> {
+    let (kind, sha256) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    (kind.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && valid_hash(sha256))
+    .then_some((kind, sha256))
+}
+
+impl SnapshotRef {
+    pub(crate) fn matches_kind(&self, run_id: &str, kind: &str) -> bool {
+        self.path.split_once('/').is_some_and(|(run, filename)| {
+            run == run_id
+                && valid_run_id(run)
+                && parse_snapshot_filename(filename) == Some((kind, self.sha256.as_str()))
+        })
+    }
+}
+
+pub(crate) fn frozen_version(bytes: &[u8]) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    serde_json::from_slice::<Version>(bytes)
+        .ok()
+        .map(|v| v.version)
 }
 
 pub struct SnapshotStore {
@@ -78,17 +114,7 @@ impl SnapshotStore {
     fn resolve(&self, relative: &str) -> Result<PathBuf, ReportError> {
         let invalid = || ReportError::new("SNAPSHOT_PATH_INVALID", "无效快照路径");
         let (run, filename) = relative.split_once('/').ok_or_else(invalid)?;
-        if !valid_run_id(run) {
-            return Err(invalid());
-        }
-        let stem = filename.strip_suffix(".json").ok_or_else(invalid)?;
-        let (kind, digest) = stem.rsplit_once('-').ok_or_else(invalid)?;
-        if !valid_hash(digest)
-            || !kind.starts_with(|ch: char| ch.is_ascii_lowercase())
-            || !kind.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-            })
-        {
+        if !valid_run_id(run) || parse_snapshot_filename(filename).is_none() {
             return Err(invalid());
         }
         let path = self.root.join(run).join(filename);
@@ -128,7 +154,7 @@ impl SnapshotStore {
             .map_err(|_| ReportError::new("SNAPSHOT_WRITE_FAILED", "快照写入锁不可用"))?;
         let sha256 = digest(bytes);
         let reference = SnapshotRef {
-            path: format!("{run}/{kind}-{sha256}.json"),
+            path: relative_path(run, kind, &sha256),
             sha256,
         };
         let path = self.resolve(&reference.path)?;
@@ -180,20 +206,15 @@ impl SnapshotStore {
         if ["personal-input-", "personal-materials-", "model-plan-"]
             .iter()
             .any(|prefix| filename.starts_with(prefix))
-        {
-            #[derive(Deserialize)]
-            struct Version {
-                version: u32,
-            }
-            if serde_json::from_slice::<Version>(&bytes).is_ok_and(|v| {
+            && frozen_version(&bytes).is_some_and(|version| {
                 if filename.starts_with("model-plan-") {
-                    matches!(v.version, 6..=8)
+                    matches!(version, 6..=8)
                 } else {
-                    matches!(v.version, 5..=7)
+                    matches!(version, 5..=7)
                 }
-            }) {
-                return decode_frozen_json(serde_json::from_slice::<&RawValue>(&bytes)?, 0);
-            }
+            })
+        {
+            return decode_frozen_json(serde_json::from_slice::<&RawValue>(&bytes)?, 0);
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| ReportError::new("SNAPSHOT_JSON_INVALID", "快照 JSON 无效"))
@@ -204,6 +225,33 @@ impl SnapshotStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn filename_grammar_and_reference_match_run_kind_and_hash() {
+        let run = "a".repeat(32);
+        let sha = "b".repeat(64);
+        let kind = "personal-materials_v2";
+        let name = format!("{kind}-{sha}.json");
+        let mut reference = SnapshotRef {
+            path: relative_path(&run, kind, &sha),
+            sha256: sha.clone(),
+        };
+        assert_eq!(reference.path, format!("{run}/{name}"));
+        assert_eq!(parse_snapshot_filename(&name), Some((kind, sha.as_str())));
+        assert!(reference.matches_kind(&run, kind));
+        assert!(!reference.matches_kind(&"c".repeat(32), kind));
+        assert!(!reference.matches_kind(&run, "personal"));
+        reference.sha256 = "c".repeat(64);
+        assert!(!reference.matches_kind(&run, kind));
+        for name in [
+            format!("1kind-{sha}.json"),
+            format!("a/b-{sha}.json"),
+            format!("kind-{sha}.json.tmp"),
+            "kind-deadbeef.json".into(),
+        ] {
+            assert_eq!(parse_snapshot_filename(&name), None);
+        }
+    }
 
     #[test]
     fn historical_number_boundaries_keep_json_tokens_and_template_types() {
