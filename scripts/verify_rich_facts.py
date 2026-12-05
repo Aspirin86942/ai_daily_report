@@ -252,7 +252,7 @@ def exercise(bundle: Path, work: Path, output: Path, require: bool, markitdown_p
         if run.returncode:
             raise RuntimeError(run.stderr.decode("utf-8", "replace"))
     outcome = json.loads(run.stdout)
-    with sqlite3.connect(f"file:{(output / 'db/reports.sqlite3').as_posix()}?mode=ro", uri=True) as db:
+    with sqlite3.connect((output / "db/reports.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
         report = json.loads(db.execute("SELECT raw_json FROM daily_reports WHERE date=?", (DAY,)).fetchone()[0])
     run_id, saved = frozen_run_input(output)
     if run_id != outcome["run_id"]:

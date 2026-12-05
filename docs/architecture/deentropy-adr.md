@@ -54,7 +54,7 @@
 
 ### ADR-018　统一历史存储维护的计划任务窗口守卫
 
-[`scripts/deduplicate_historical_artifacts.py`](../../scripts/deduplicate_historical_artifacts.py) 移除独立的 PowerShell 模糊匹配查询，直接复用 [`scripts/compress_historical_artifacts.py`](../../scripts/compress_historical_artifacts.py) 的 `_check_task_window` 与 `_check_cutoff`（精确核对 `AI Daily Report` 与 `AI Daily Report Health` 两项任务、固定 `powershell.exe` 路径、空 `stderr`、`state == 3` 及扣除查询耗时的 300 秒 UTC 截止窗口），并在每次 `apply_one` / `rollback_one` 替换文件前复检截止窗口。
+压缩与去重工具通过 `_historical_artifact_common.py` 的 `check_task_window` 和 `check_cutoff` 核对 `AI Daily Report` 和 `AI Daily Report Health`。它们使用固定的 PowerShell 路径，要求查询错误输出为空、任务状态为 3。查询完成时距下一次触发不超过 300 秒就暂停。去重与回退逐文件复检截止时间。[共享维护实现](../../scripts/_historical_artifact_common.py)
 
 ### 本轮待确认（已全部确认解决）
 
@@ -63,7 +63,7 @@
 | 附件中的倒序来源范围 | [done] 见 ADR-015；仅在区间双向重叠/相邻时合并，兼容既有递增区间字节。 |
 | 搜索具有回车的重复原文 | [done] 见 ADR-016；解码真实 `&#13;` 并保持字面 `&#13;`，`INDEX_VERSION` 升至 `"7"` 自动重建派生索引。 |
 | 计划日志写入失败 | [done] 见 ADR-017；业务成功后日志写失败退出 `3`，不掩盖日报失败（`1`）或健康 `warning`（`1`）。 |
-| 历史维护的调度窗口 | [done] 见 ADR-018；压缩与去重共用 `_check_task_window` / `_check_cutoff` 单一实现并逐文件复检。 |
+| 历史维护的调度窗口 | [done] 见 ADR-018；压缩与去重共用 `check_task_window` / `check_cutoff` 单一实现并逐文件复检。 |
 
 ### 上一轮决策
 
@@ -80,7 +80,7 @@
 
 - **背景**：`snapshots`、`store::locking`、`maintenance::files`、`operations::display_path`、`processing_cache::normalized`、`reports::data::sha256`、`health::quick_check_yielding` 等通用基础设施分散在各业务模块中，引发了 `daily_report` 12 模块互锁成环，且同一语义存在 2–5 份平行实现。
 - **决策**：建立严格零内部依赖（仅允许 `crate::ReportError` 与外部 crate）的 `daily_report::infra`（`fs`、`json`、`locking`、`sqlite`）；将通用系统标识/时区/数据库文件名/配额常量收敛到 `types.rs`，在 `AppConfig` 提供 `reports_db_path()` 等规范路径访问器，并删除 `maintenance/files.rs`。
-- **兼容边界**：`snapshots.rs` 与 `store/locking.rs` 仅为外部集成测试保留轻量 `pub use`（内部源码禁止回指）；`scripts/health_notify.ps1` 依赖 `logs/.health-publish.lock` 的 OS `File::try_lock()` 共享模型，因此 `.health-publish.lock` 不迁入 `ReportLock`。
+- **兼容边界**：`snapshots.rs` 为外部集成测试保留轻量 `pub use`。2026-12-05，锁的集成测试全部迁至 `infra::locking::ReportLock`，原 `store/locking.rs` 转发文件已移除。`scripts/health_notify.ps1` 依赖 `logs/.health-publish.lock` 的 OS `File::try_lock()` 共享模型，因此 `.health-publish.lock` 不迁入 `ReportLock`。
 
 ## ADR-003：打破 `daily_report` 剩余模块环（12 模块 SCC -> 0 环）
 

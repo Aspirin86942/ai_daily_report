@@ -1,6 +1,7 @@
 use ai_daily_report::{
+    infra::locking::ReportLock,
     snapshots::{canonical_json, digest, SnapshotRef, SnapshotStore},
-    store::{locking::ReportLock, Store},
+    store::Store,
     types::RunContext,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -77,11 +78,18 @@ fn snapshots_are_immutable_bounded_and_keep_original_bytes() {
 fn existing_lock_file_is_reusable_but_an_active_owner_excludes_other_runs() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reports.sqlite3");
+    assert!(!ReportLock::is_held(&path, "personal_work"));
     let first = ReportLock::acquire(&path, "personal_work", Duration::ZERO).unwrap();
-    assert!(
-        matches!(ReportLock::acquire(&path, "personal_work", Duration::ZERO), Err(error) if error.code == "REPORT_ALREADY_RUNNING")
-    );
+    assert!(ReportLock::is_held(&path, "personal_work"));
+    assert!(!ReportLock::is_held(&path, "other_scope"));
+    let _other = ReportLock::acquire(&path, "other_scope", Duration::from_millis(200)).unwrap();
+    for timeout in [Duration::ZERO, Duration::from_millis(50)] {
+        assert!(
+            matches!(ReportLock::acquire(&path, "personal_work", timeout), Err(error) if error.code == "REPORT_ALREADY_RUNNING")
+        );
+    }
     drop(first);
+    assert!(!ReportLock::is_held(&path, "personal_work"));
     assert!(ReportLock::acquire(&path, "personal_work", Duration::ZERO).is_ok());
 }
 

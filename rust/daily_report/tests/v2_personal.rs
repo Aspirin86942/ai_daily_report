@@ -1,3 +1,5 @@
+#[path = "support/http_stub.rs"]
+mod http_stub;
 use ai_daily_report::{
     config::AppConfig,
     model::transport::{HttpResponse, ModelTransport, TransportFailure},
@@ -11,8 +13,6 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
     path::Path,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -26,64 +26,39 @@ fn fixed_now() -> DateTime<Utc> {
     "2026-11-22T02:00:00Z".parse().unwrap()
 }
 
-fn read_request(stream: &mut TcpStream) -> (String, Value) {
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut target = String::new();
-    reader.read_line(&mut target).unwrap();
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = Some(value.trim().parse::<usize>().unwrap());
-        }
-    }
-    let length = length.unwrap();
-    assert!(length < MAX_REPORT_BYTES);
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    (target, serde_json::from_slice(&body).unwrap())
+fn loopback(replies: Vec<Option<Value>>) -> (String, JoinHandle<Vec<(String, Value)>>) {
+    let mut replies = replies.into_iter();
+    dynamic_loopback(replies.len(), move |_, _| replies.next().unwrap())
 }
 
-fn loopback(replies: Vec<Option<Value>>) -> (String, JoinHandle<Vec<(String, Value)>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+fn dynamic_loopback(
+    steps: usize,
+    mut respond: impl FnMut(usize, &Value) -> Option<Value> + Send + 'static,
+) -> (String, JoinHandle<Vec<(String, Value)>>) {
+    let listener = http_stub::listen();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let thread = thread::spawn(move || {
         let mut requests = Vec::new();
-        for reply in replies {
+        for step in 0..steps {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "缺少预期的 HTTP 请求");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
+                if let Some(stream) = http_stub::try_accept(&listener) {
+                    break stream;
                 }
+                assert!(Instant::now() < deadline, "缺少预期的 HTTP 请求");
+                thread::sleep(Duration::from_millis(5));
             };
-            requests.push(read_request(&mut stream));
-            if let Some(reply) = reply {
-                let body = json!({
-                    "choices":[{"finish_reason":"stop", "message":{"content":reply.to_string()}}],
-                    "usage":{"prompt_tokens":150, "completion_tokens":100}
-                })
-                .to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+            let (target, payload) = http_stub::read_request(&mut stream);
+            if let Some(reply) = respond(step, &payload) {
+                http_stub::write_json(
+                    &mut stream,
+                    &json!({
+                        "choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}],
+                        "usage":{"prompt_tokens":150,"completion_tokens":100}
+                    }),
+                );
             }
+            requests.push((target, payload));
         }
         requests
     });
@@ -466,47 +441,6 @@ fn oversized_attachment_is_rejected_before_the_first_model_request() {
     assert!(app.store.current(&run.target_date).unwrap().is_none());
 }
 
-fn dynamic_loopback(
-    steps: usize,
-    mut respond: impl FnMut(usize, &Value) -> Value + Send + 'static,
-) -> (String, JoinHandle<Vec<(String, Value)>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let thread = thread::spawn(move || {
-        let mut requests = Vec::new();
-        for index in 0..steps {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "缺少预期的 HTTP 请求");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
-            let (target, payload) = read_request(&mut stream);
-            let reply = respond(index, &payload);
-            let body = json!({
-                "choices":[{"finish_reason":"stop", "message":{"content":reply.to_string()}}],
-                "usage":{"prompt_tokens":150, "completion_tokens":100}
-            })
-            .to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            requests.push((target, payload));
-        }
-        requests
-    });
-    (address, thread)
-}
-
 fn write_daily_work_file(work_dir: &Path, name: &str, content: &str) {
     let path = work_dir.join(name);
     fs::write(&path, content).unwrap();
@@ -534,7 +468,7 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
                 .map(str::to_owned)
                 .collect();
             assert_eq!(file_ids.len(), 14);
-            envelope(vec![
+            Some(envelope(vec![
                 json!({
                     "title": "专项核查进展",
                     "text": "完成 14 份底稿核对，核心结论一致。",
@@ -549,7 +483,7 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
                     "statement_kind": "observed",
                     "source_ids": &file_ids[7..14],
                 }),
-            ])
+            ]))
         } else {
             assert!(content["draft_chars"].as_u64().unwrap() > 1500);
             assert_eq!(content["max_chars"], 1500);
@@ -558,7 +492,7 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
             let second_ids = items[1]["source_ids"].as_array().unwrap().clone();
             items[0]["source_ids"] = json!([first_ids[0].clone()]);
             items[1]["source_ids"] = json!([second_ids[0].clone(), second_ids[3].clone()]);
-            envelope(items)
+            Some(envelope(items))
         }
     });
     let cfg = config(dir.path(), "openai", &url);
@@ -608,7 +542,7 @@ fn compaction_rejects_reordered_or_added_source_ids() {
                     .map(str::to_owned)
                     .collect();
                 assert_eq!(file_ids.len(), 3);
-                envelope(vec![
+                Some(envelope(vec![
                     json!({
                         "title": TITLE,
                         "text": FACT.repeat(60),
@@ -623,7 +557,7 @@ fn compaction_rejects_reordered_or_added_source_ids() {
                         "statement_kind": "observed",
                         "source_ids": [file_ids[2].clone()],
                     }),
-                ])
+                ]))
             } else {
                 let mut items = content["draft_items"].as_array().unwrap().clone();
                 let ids0 = items[0]["source_ids"].as_array().unwrap().clone();
@@ -634,7 +568,7 @@ fn compaction_rejects_reordered_or_added_source_ids() {
                 } else {
                     items[0]["source_ids"] = json!([ids0[0].clone(), ids0[1].clone(), extra]);
                 }
-                envelope(items)
+                Some(envelope(items))
             }
         });
         let cfg = config(dir.path(), "openai", &url);
@@ -679,13 +613,13 @@ fn workbook_headings_deduplicate_in_published_v7_attachment() {
             .find(|id| *id != "user_input")
             .unwrap()
             .to_owned();
-        envelope(vec![json!({
+        Some(envelope(vec![json!({
             "title": "工作簿核对",
             "text": "完成测试工作簿摘要，详见依据。",
             "kind": "progress",
             "statement_kind": "observed",
             "source_ids": [file_id],
-        })])
+        })]))
     });
     let cfg = config(dir.path(), "openai", &url);
     let path = cfg.paths.work_dir.join("personal-headings.xlsx");

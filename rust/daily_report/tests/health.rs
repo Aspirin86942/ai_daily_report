@@ -602,7 +602,7 @@ fn run_attention_keeps_historical_failure_record() {
 fn health_defers_quick_check_while_report_lock_is_held() {
     let (_dir, config) = setup();
     let reports_path = config.paths.db_dir.join("reports.sqlite3");
-    let lock = ai_daily_report::store::locking::ReportLock::acquire(
+    let lock = ai_daily_report::infra::locking::ReportLock::acquire(
         &reports_path,
         &config.report.scope_id,
         std::time::Duration::from_secs(1),

@@ -81,7 +81,7 @@ fn concurrent_calls_and_unknown_results_remain_counted_without_blocking_after_co
             .unwrap();
     }
     {
-        use ai_daily_report::store::locking::ReportLock;
+        use ai_daily_report::infra::locking::ReportLock;
         let lock =
             ReportLock::acquire(&store.path, "personal_work", std::time::Duration::ZERO).unwrap();
         store.recover_interrupted(now, &lock).unwrap();

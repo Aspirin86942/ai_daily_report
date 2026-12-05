@@ -1,10 +1,11 @@
 use ai_daily_report::{
     cli::Cli,
     config::{AppConfig, ReportProfile},
+    infra::locking::ReportLock,
     publish::Publisher,
     run::{repair_by_id, App},
     snapshots::digest,
-    store::{locking::ReportLock, Store},
+    store::Store,
     types::{new_run_id, RunContext},
 };
 use chrono::{TimeZone, Utc};

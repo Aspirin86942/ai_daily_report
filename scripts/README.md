@@ -1,6 +1,6 @@
 # 脚本归属与保留说明
 
-核对日期为 2026-11-21。当前任务脚本只管理 Daily、Health。旧采集基准、归档出报验收和采集窗口测试已退役；源码恢复资料见当前状态。历史测量结果继续保留。
+核对日期为 2026-12-05。当前任务脚本只管理 Daily、Health。旧采集基准、归档出报验收和采集窗口测试已退役；源码恢复资料见当前状态。历史测量结果继续保留。
 
 正式运行状态见[当前状态](../docs/current-state.md)。脚本归类仅说明用途；生产切换、任务安装/移除、模型调用、原始数据或证据覆盖仍需相应授权。新增离线维护入口及其隔离验证见下节；运行真实目录仍须相应授权。
 
@@ -51,7 +51,7 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 
 | 文件 | 用途 | 入口或前置条件 | 分类 |
 | --- | --- | --- | --- |
-| [build_windows_release.ps1](build_windows_release.ps1) | 构建三个纯 Rust 程序并生成完整发布清单 | `-OutputDirectory`、`-ReleaseVersion`；Rust 工具链和固定 PDFium；使用独立构建目录，输出目录须不存在 | 生产/发布 |
+| [build_windows_release.ps1](build_windows_release.ps1) | 构建两个纯 Rust 程序 `ai-daily-report.exe` 和 `ai-daily-pdf-worker.exe`，生成完整发布清单 | `-OutputDirectory`、`-ReleaseVersion`；Rust 工具链和固定 PDFium；使用独立构建目录，输出目录须不存在 | 生产/发布 |
 | [verify_windows_release.ps1](verify_windows_release.ps1) | 校验 Rust 发布包、文件哈希与构建身份 | `-BundleDirectory`；调用 `release_common.ps1`，不切换正式包 | 生产/发布 |
 | [release_common.ps1](release_common.ps1) | 复用本地路径保护、原子 JSON 写入和 Rust 包校验 | 由发布脚本通过点加载调用；无独立命令行入口 | 生产/发布 |
 | [prepare_rust_dependencies.ps1](prepare_rust_dependencies.ps1) | 按固定清单下载并校验 PDFium | 可传 `-Destination`；读取 `rust/build-inputs.json`，下载需要网络，校验 SHA-256 | 生产/发布 |
@@ -65,17 +65,18 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 | [set_model_service.ps1](set_model_service.ps1) | 预览或切换公司网关、OpenAI 模型连接 | `-Service company\|openai`；`-Apply` 生效，首次连接加 `-CheckModel` 做有审计的接口验证；复用现有正式任务定位程序与配置 | 模型配置 |
 | [remove_daily_task.ps1](remove_daily_task.ps1) | 预览或移除归属当前配置和用户的任务 | `-ProjectRoot`、`-ConfigDirectory`、`-Kind`；`-Apply` 才移除，保留业务数据 | 计划任务 |
 | [check_daily_task.ps1](check_daily_task.ps1) | 只读核对任务归属、配置差异和上海时间触发信息 | `-ProjectRoot`、`-ConfigDirectory`、`-Kind`；需要 Windows 调度器可读权限 | 计划任务 |
+| [kernel_task_rollback.ps1](kernel_task_rollback.ps1) | 保存日报与健康任务的定义、程序指纹及独立回滚工具，可用回滚包恢复两个任务 | 保存时指定 `-BackupDirectory`、`-PreviousRoot`、`-CandidateRoot`、`-ConfigDirectory`。使用 `-Restore` 预览，加 `-Apply` 执行 | 计划任务 |
 | [daily_task_common.ps1](daily_task_common.ps1) | 共用 Rust `task plan`、任务 XML 校验和安装/移除逻辑 | 由任务脚本点加载；程序包内需有 `ai-daily-report.exe` | 计划任务 |
 | [health_notify.ps1](health_notify.ps1) | 调用只读健康检查，核对宿主任务并写健康文件、异常通知 | `-Program`、`-ConfigDirectory`；`-NoNotify` 关闭本地通知，配置中的健康日志仍写入；无模型调用 | 计划任务 |
 
 ## 验收证据
 
-引用核对覆盖根说明、`docs/**/*.md`、`scripts/**`、Rust 源码与测试，同时检查 Python 模块导入名；排除本次清理文档和索引自身的登记。下列 4 个顶层脚本没有查到其他使用引用，已明确标注保留。测量在隔离数据目录执行；计时期间不并发构建或测试。
+下表列出发布包验收和历史材料维护的 3 个脚本。验收使用隔离数据目录。计时期间单独运行测量。
 
 | 文件 | 用途 | 入口或前置条件 | 分类 |
 | --- | --- | --- | --- |
 | [accept_windows_bundle.ps1](accept_windows_bundle.ps1) | 独立验收无 Python 的发布包、报告恢复和调度契约 | `-BundleDirectory`、全新 `-OutputDirectory`、`-Harness`；需构建 `bundle_acceptance` 测试程序，默认查找 `bundle-acceptance.exe` | 验收证据 |
-| [archive_scanner_database.ps1](archive_scanner_database.ps1) | 调用 Rust `archive-scanner` 保存扫描数据库归档 | `-SourceDatabase`、`-ArchiveDirectory`，可指定 `-Program`；涉及数据库归档写入，需相应授权 | 验收证据 |
+| [archive_scanner_database.ps1](archive_scanner_database.ps1) | 保留给 v2 之前的发布包，调用旧程序的 `archive-scanner` 保存扫描数据库归档 | 使用匹配的旧版 `-Program`，指定 `-SourceDatabase` 和 `-ArchiveDirectory`。归档写入和脚本退役均需相应授权 | 历史脚本 |
 | [deduplicate_historical_artifacts.py](deduplicate_historical_artifacts.py) | 对固定白名单内的冻结历史输入建立同卷硬链接，并保留逐文件核验与恢复日志 | Windows；`plan --project-root ... --output ...` 生成清单，`apply`、`verify`、`rollback` 必须同时指定 `--manifest` 和 `--sha256`；不处理正式归档及已有硬链接 | 历史材料维护 |
 
 ## 保留边界
@@ -85,6 +86,7 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 | 路径与文件 | 离线用途 |
 | --- | --- |
 | `scripts/compress_historical_artifacts.py`、`scripts/deduplicate_historical_artifacts.py` | 对明确选定的历史归档执行存储维护和回退 |
+| `scripts/_historical_artifact_common.py` | 两项维护工具共用的文件句柄、路径校验、任务时间窗口和证据写入方法 |
 | `tests/test_historical_artifact_compression.py`、`tests/test_historical_artifact_deduplication.py` | 在临时目录验证两项维护操作 |
 | `scripts/verify_rich_facts.py`、`tests/test_rich_facts.py` | 用合成文档核对事实和原文范围，按冻结输入版本生成本机替身响应。比较基线可不传 `--require`，严格模式要求全部指定事实达到既定阶段 |
 | `tests/test_parser_content_identity.py` | 改动临时源码树，验证解析身份按预期失效或复用 |

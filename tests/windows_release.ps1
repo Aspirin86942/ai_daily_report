@@ -80,4 +80,17 @@ $runner = Join-Path $root 'no-matching-test.ps1'
 $results = Join-Path $root 'missing-evidence'
 Assert-Rejected { & (Join-Path $scripts 'accept_windows_bundle.ps1') -BundleDirectory $candidate -Harness $runner -OutputDirectory $results } 'Missing acceptance result:*'
 if (Test-Path -LiteralPath (Join-Path $results 'acceptance.json')) { throw 'Missing case evidence produced a passing summary' }
+$cache = Join-Path $root 'pdfium-download'
+foreach ($fault in @('interrupted', 'corrupt')) {
+    $expected = if ($fault -eq 'interrupted') { 'Injected download interruption' } else { 'Downloaded PDFium archive SHA-256 mismatch' }
+    Assert-Rejected {
+        function Invoke-WebRequest {
+            param($Uri, $OutFile, [switch]$UseBasicParsing)
+            [IO.File]::WriteAllText($OutFile, 'partial archive')
+            if ($fault -eq 'interrupted') { throw 'Injected download interruption' }
+        }
+        & (Join-Path $scripts 'prepare_rust_dependencies.ps1') -Destination $cache
+    } $expected
+    if (@(Get-ChildItem -LiteralPath $cache -File -Force).Count) { throw 'A failed PDFium download poisoned the cache' }
+}
 [ordered]@{status='passed'; checks=$checks; bundle=$source} | ConvertTo-Json

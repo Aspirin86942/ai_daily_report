@@ -1,4 +1,6 @@
 #![cfg(windows)]
+#[path = "support/http_stub.rs"]
+mod http_stub;
 
 use ai_daily_report::{
     reports::personal::PersonalReport,
@@ -9,8 +11,8 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs::{self, File, FileTimes},
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::Write,
+    net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
@@ -97,27 +99,7 @@ fn write_workbook(file: &mut File, size: usize) {
 }
 
 fn answer(stream: &mut TcpStream) -> Vec<Value> {
-    // The listener polls for cancellation. Windows can pass its nonblocking mode to the socket.
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut read = BufReader::new(&mut *stream);
-    let mut headers = String::new();
-    let mut length = None;
-    loop {
-        headers.clear();
-        assert!(read.read_line(&mut headers).unwrap() > 0);
-        if headers == "\r\n" {
-            break;
-        }
-        if let Some(value) = headers.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = Some(value.trim().parse().unwrap());
-        }
-    }
-    let mut body = vec![0; length.unwrap()];
-    read.read_exact(&mut body).unwrap();
-    let request: Value = serde_json::from_slice(&body).unwrap();
+    let (_, request) = http_stub::read_request(stream);
     let input: Value =
         serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
     let sources = input["sources"].as_array().unwrap();
@@ -126,16 +108,10 @@ fn answer(stream: &mut TcpStream) -> Vec<Value> {
         "title":"审批待定","text":"工作簿记录金额 120，状态待审批。",
         "kind":"attention","statement_kind":"observed","source_ids":ids
     }]});
-    let body =
-        json!({"choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}]})
-            .to_string();
-    write!(
+    http_stub::write_json(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
-        body.len(),
-        body
-    )
-    .unwrap();
+        &json!({"choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}]}),
+    );
     sources.to_vec()
 }
 
@@ -165,8 +141,7 @@ fn daily_xlsx_size_limit_preserves_admission_and_published_coverage() {
             .unwrap();
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let listener = http_stub::listen();
     fs::write(
         config.join("settings.yaml"),
         json!({
@@ -186,10 +161,8 @@ fn daily_xlsx_size_limit_preserves_admission_and_published_coverage() {
     let (finished, stop) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         while stop.recv_timeout(Duration::from_millis(5)) == Err(mpsc::RecvTimeoutError::Timeout) {
-            match listener.accept() {
-                Ok((mut stream, _)) => return Some(answer(&mut stream)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("local accept failed: {e}"),
+            if let Some(mut stream) = http_stub::try_accept(&listener) {
+                return Some(answer(&mut stream));
             }
         }
         None

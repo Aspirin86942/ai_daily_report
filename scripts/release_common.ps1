@@ -1,11 +1,22 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ReleaseTemplates = @('daily_prompt.md', 'daily_compact_prompt.md', 'daily_render_template.md')
+$ReleaseDocs = @(
+    'README.md', 'CONTEXT.md', 'docs/windows-deployment.md', 'docs/daily-report-operations.md',
+    'docs/change-archive.md', 'docs/scanner-backends.md', 'docs/current-state.md',
+    'docs/plans/2026-11-22-kernel-v2-three-phase-plan.md'
+)
 $ReleaseScripts = @(
     'daily_task_common.ps1', 'install_daily_task.ps1', 'check_daily_task.ps1', 'remove_daily_task.ps1',
     'health_notify.ps1', 'set_model_service.ps1', 'kernel_task_rollback.ps1',
     'update_release_pointer.ps1', 'release_common.ps1', 'verify_windows_release.ps1'
 )
+function Test-ReleaseVersion([string]$Version) {
+    return $Version -cnotin '.', '..' -and $Version -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z'
+}
+function Get-LowerSha256([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 function Assert-ReleaseLocalPath([string]$Path) {
     $cursor = [IO.Path]::GetFullPath($Path)
     while ($cursor) {
@@ -22,14 +33,29 @@ function Write-ReleaseJson([string]$Path, $Value, [string]$PreviousHash) {
     $directory = [IO.Path]::GetDirectoryName($Path)
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $temporary = Join-Path $directory ('.release-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    [IO.File]::WriteAllText($temporary, (($Value | ConvertTo-Json -Depth 30) + "`n"), [Text.UTF8Encoding]::new($false))
-    if (Test-Path -LiteralPath $Path) {
-        if (-not $PreviousHash -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -cne $PreviousHash) { throw 'Existing file changed; prepared temporary file retained' }
-        [IO.File]::Replace($temporary, $Path, ($Path + '.' + [guid]::NewGuid().ToString('N') + '.bak'))
-    } else {
-        if ($PreviousHash) { throw 'Existing file disappeared' }
-        [IO.File]::Move($temporary, $Path)
+    try {
+        [IO.File]::WriteAllText($temporary, (($Value | ConvertTo-Json -Depth 30) + "`n"), [Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $Path) {
+            if (-not $PreviousHash -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -cne $PreviousHash) { throw 'Existing file changed' }
+            [IO.File]::Replace($temporary, $Path, ($Path + '.' + [guid]::NewGuid().ToString('N') + '.bak'))
+        } else {
+            if ($PreviousHash) { throw 'Existing file disappeared' }
+            [IO.File]::Move($temporary, $Path)
+        }
+    } finally {
+        [IO.File]::Delete($temporary)
     }
+}
+function Assert-ReleaseBuildIdentity([string]$BundleDirectory, [bool]$OcrEnabled) {
+    $build = & (Join-Path $BundleDirectory 'ai-daily-report.exe') build-info | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read report build identity' }
+    $worker = & (Join-Path $BundleDirectory 'ai-daily-pdf-worker.exe') --build-info | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $build.engine_build -cnotmatch '^[a-f0-9]{64}$' -or
+        $build.parser_content_identity -cnotmatch '^[a-f0-9]{64}$' -or $worker.parser_content_identity -cne $build.parser_content_identity -or
+        $build.protocol_version -ne 1 -or $worker.protocol_version -ne $build.protocol_version -or $worker.ocr_enabled -ne $OcrEnabled) {
+        throw 'Release build identity mismatch'
+    }
+    return $build
 }
 function Get-ReleaseDoctor([string]$BundleDirectory) {
     # The staging probe must not load a caller's model configuration or write to a live database.
@@ -85,7 +111,7 @@ function Get-VerifiedReleaseHashes([string]$Root, $Manifest) {
         $path = Join-Path $root $item.path
         Assert-ReleaseLocalPath $path
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release file: $($item.path)" }
-        if ((Get-Item -LiteralPath $path).Length -ne $item.size -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $item.sha256) { throw "Release hash mismatch: $($item.path)" }
+        if ((Get-Item -LiteralPath $path).Length -ne $item.size -or (Get-LowerSha256 $path) -cne $item.sha256) { throw "Release hash mismatch: $($item.path)" }
     }
     foreach ($file in Get-ChildItem -LiteralPath $root -File -Recurse -Force) {
         $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
@@ -102,9 +128,7 @@ function Test-RustReleaseBundle([string]$BundleDirectory) {
     if ($manifest.schema_version -cne 'ai_daily_rust_release_v2') { throw 'Invalid Rust release manifest' }
     $hashes = Get-VerifiedReleaseHashes $root $manifest
     $requiredFiles = @('ai-daily-report.exe', 'ai-daily-pdf-worker.exe', 'pdfium.dll', 'build-inputs.json',
-        'config/settings.example.yaml', 'config/model-services.example.json', 'licenses/dependencies.json', 'licenses/pdfium/LICENSE',
-        'README.md', 'CONTEXT.md','docs/windows-deployment.md', 'docs/daily-report-operations.md', 'docs/change-archive.md',
-        'docs/scanner-backends.md', 'docs/current-state.md', 'docs/plans/2026-11-22-kernel-v2-three-phase-plan.md')
+        'config/settings.example.yaml', 'config/model-services.example.json', 'licenses/dependencies.json', 'licenses/pdfium/LICENSE') + $ReleaseDocs
     $requiredFiles += @($ReleaseTemplates | ForEach-Object { "templates/$_" })
     $requiredFiles += @($ReleaseScripts | ForEach-Object { "scripts/$_" })
     foreach ($required in $requiredFiles) {
@@ -132,15 +156,10 @@ function Test-RustReleaseBundle([string]$BundleDirectory) {
     if (-not $manifest.ocr_enabled -and @($hashes.Keys | Where-Object { $_ -like 'ocr-models/*' }).Count) {
         throw 'Default release contains unexpected OCR weights'
     }
-    $build = & (Join-Path $root 'ai-daily-report.exe') build-info | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read report build identity' }
-    $worker = & (Join-Path $root 'ai-daily-pdf-worker.exe') --build-info | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $manifest.target -cne $inputs.target -or $manifest.worker_protocol -ne 1 -or
+    $build = Assert-ReleaseBuildIdentity $root $manifest.ocr_enabled
+    if ($manifest.target -cne $inputs.target -or $manifest.worker_protocol -ne $build.protocol_version -or
         $manifest.pdfium_version -cne $inputs.pdfium.version -or $inputs.pdfium.dll_sha256 -cne $hashes['pdfium.dll'] -or
-        $build.engine_build -cnotmatch '^[a-f0-9]{64}$' -or $manifest.engine_build -cne $build.engine_build -or
-        $manifest.parser_content_identity -cnotmatch '^[a-f0-9]{64}$' -or $worker.ocr_enabled -ne $manifest.ocr_enabled -or
-        $worker.parser_content_identity -cne $build.parser_content_identity -or $worker.parser_content_identity -cne $manifest.parser_content_identity -or
-        $worker.protocol_version -ne $manifest.worker_protocol -or $build.protocol_version -ne $manifest.worker_protocol) {
+        $manifest.engine_build -cne $build.engine_build -or $manifest.parser_content_identity -cne $build.parser_content_identity) {
         throw 'Release build identity mismatch'
     }
     $doctor = Get-ReleaseDoctor $root

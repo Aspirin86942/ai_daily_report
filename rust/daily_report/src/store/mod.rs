@@ -1,7 +1,6 @@
 mod core;
 pub use core::*;
 mod calls;
-pub mod locking;
 mod periods;
 mod personal;
 pub mod queries;

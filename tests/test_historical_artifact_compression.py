@@ -5,7 +5,6 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -19,6 +18,9 @@ from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/compress_historical_artifacts.py"
+sys.path.insert(0, str(SCRIPT.parents[1]))
+from scripts import compress_historical_artifacts as tool
+
 ALLOWED = (
     ".artifacts/rust-migration/archive-benchmark-final-20261017-04/incremental/data/archive/extractions",
     ".artifacts/rust-migration/archive-benchmark-final-20261017/incremental/data/archive/extractions",
@@ -33,18 +35,6 @@ class BatchClock(datetime):
 
 NOW = datetime(2026, 10, 18, 7, 0, tzinfo=timezone.utc)
 TASK_NAMES = ("AI Daily Report", "AI Daily Report Health")
-
-
-def load_tool():
-    if not SCRIPT.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("historical_artifact_compression", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-tool = load_tool()
 
 
 class Fixture:
@@ -432,7 +422,7 @@ class WindowTests(SyntheticTests):
             return original(stream)
 
         windows = iter((False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
@@ -452,7 +442,7 @@ class WindowTests(SyntheticTests):
             return original(stream)
 
         windows = iter((False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
@@ -477,7 +467,7 @@ class WindowTests(SyntheticTests):
             return original(stream)
 
         windows = iter((False, False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
@@ -502,7 +492,7 @@ class WindowTests(SyntheticTests):
             return original(stream)
 
         windows = iter((False, False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
@@ -520,7 +510,7 @@ class WindowTests(SyntheticTests):
                 return cls.fromisoformat(value.isoformat())
 
         upcoming = QueryClock.fromisoformat((start + timedelta(seconds=301)).isoformat())
-        with mock.patch.object(tool, "datetime", QueryClock), \
+        with mock.patch.object(tool.files, "datetime", QueryClock), \
              mock.patch.object(tool, "read_task_window", return_value=(False, upcoming)):
             self.assert_code("TASK_IMMINENT", tool._check_task_window)
 
@@ -542,8 +532,8 @@ class WindowTests(SyntheticTests):
         for data, exitcode, code in ((imminent, 0, "TASK_IMMINENT"), (running, 0, "TASK_RUNNING"),
                                      (queued, 0, "TASK_RUNNING"), (rows[:1], 0, "TASK_QUERY_FAILED"),
                                      (rows, 1, "TASK_QUERY_FAILED")):
-            with self.subTest(code=code), mock.patch.object(tool, "datetime", BatchClock), \
-                 mock.patch.object(tool.subprocess, "run", side_effect=self.scheduler_process(data, exitcode)):
+            with self.subTest(code=code), mock.patch.object(tool.files, "datetime", BatchClock), \
+                 mock.patch.object(subprocess, "run", side_effect=self.scheduler_process(data, exitcode)):
                 result = tool.apply_manifest(path)
             self.assertEqual((result["status"], result["error_code"]), ("paused", code), result)
             self.assertEqual(result["files_changed"], 0)
@@ -552,8 +542,8 @@ class WindowTests(SyntheticTests):
             self.assertTrue((run_dir / "summary.json").is_file(), "paused run summary is missing")
             self.assertEqual(json.loads((run_dir / "summary.json").read_text(encoding="utf-8")), result)
         rows[0]["next_run_time_utc"] = (start + timedelta(seconds=301)).isoformat()
-        with mock.patch.object(tool, "datetime", BatchClock), \
-             mock.patch.object(tool.subprocess, "run", side_effect=self.scheduler_process(rows)):
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
+             mock.patch.object(subprocess, "run", side_effect=self.scheduler_process(rows)):
             result = tool.apply_manifest(path)
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(result["files_changed"], 6)
@@ -582,7 +572,7 @@ class WindowTests(SyntheticTests):
             native(stream, enabled)
             current[0] += timedelta(seconds=1)
 
-        with mock.patch.object(tool, "datetime", MovingClock), \
+        with mock.patch.object(tool.files, "datetime", MovingClock), \
              mock.patch.object(tool, "read_task_window", side_effect=window), \
              mock.patch.object(tool, "set_compression", side_effect=compress):
             result = tool.apply_manifest(path)
@@ -601,7 +591,7 @@ class WindowTests(SyntheticTests):
             item.write_bytes(b"real batch content\n" * 300)
         path, manifest = self.freeze()
         windows = iter((False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             result = tool.apply_manifest(path)
         self.assertEqual((result["status"], result["pause_reason"]), ("paused", "TASK_RUNNING"), result)
@@ -628,7 +618,7 @@ class WindowTests(SyntheticTests):
         later = {self.f.root / entry["relative_path"]: self.fingerprint(self.f.root / entry["relative_path"])
                  for entry in manifest["eligible"][1:]}
         windows = iter((False, True))
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
             result = tool.apply_manifest(path)
         self.assertEqual((result["status"], result["pause_reason"]), ("paused", "TASK_RUNNING"), result)
@@ -664,12 +654,12 @@ class WindowTests(SyntheticTests):
     def test_task_query_uses_both_tasks_and_utc_earliest_trigger(self):
         self.f.window_patch.stop()
         rows = self.task_rows()
-        with mock.patch.object(tool.subprocess, "run", side_effect=self.scheduler_process(rows)):
+        with mock.patch.object(subprocess, "run", side_effect=self.scheduler_process(rows)):
             running, upcoming = tool.read_task_window(NOW)
         self.assertFalse(running)
         self.assertEqual(upcoming, datetime(2026, 10, 18, 7, 30, tzinfo=timezone.utc))
         rows[1]["state"] = 4
-        with mock.patch.object(tool.subprocess, "run", side_effect=self.scheduler_process(rows)):
+        with mock.patch.object(subprocess, "run", side_effect=self.scheduler_process(rows)):
             self.assertTrue(tool.read_task_window(NOW)[0])
 
     # Break caught: assuming idle when any task is absent or task output cannot be verified.
@@ -683,7 +673,7 @@ class WindowTests(SyntheticTests):
         for data, exitcode in ((rows[:1], 0), (rows + rows[:1], 0), (invalid_time, 0),
                                (invalid_state, 0), (rows, 1), (None, 0)):
             with self.subTest(data=data, exitcode=exitcode), \
-                 mock.patch.object(tool.subprocess, "run", side_effect=self.scheduler_process(data, exitcode)):
+                 mock.patch.object(subprocess, "run", side_effect=self.scheduler_process(data, exitcode)):
                 self.assert_code("TASK_QUERY_FAILED", lambda: tool.read_task_window(NOW))
 
 
@@ -1044,15 +1034,13 @@ class GlobalGuardTests(SyntheticTests):
         child.write_text('''import ctypes
 from ctypes import wintypes
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 
-spec = importlib.util.spec_from_file_location("guard_tool", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1]))
+from scripts import compress_historical_artifacts as module
 root = Path(sys.argv[2])
 if sys.argv[3] == "probe-global":
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1570,12 +1558,12 @@ class RollbackTests(SyntheticTests):
                  (lambda now: (False, now + timedelta(seconds=300)), "TASK_IMMINENT"),
                  (mock.Mock(side_effect=OSError("synthetic query failure")), "TASK_QUERY_FAILED"))
         for probe, reason in cases:
-            with self.subTest(reason=reason), mock.patch.object(tool, "datetime", BatchClock), \
+            with self.subTest(reason=reason), mock.patch.object(tool.files, "datetime", BatchClock), \
                  mock.patch.object(tool, "read_task_window", side_effect=probe):
                 result = tool.rollback_manifest(path)
             self.assertEqual((result["status"], result["pause_reason"], result["files_changed"]), ("paused", reason, 0), result)
             self.assertEqual(self.f.source_fingerprints(), before)
-        with mock.patch.object(tool, "datetime", BatchClock), \
+        with mock.patch.object(tool.files, "datetime", BatchClock), \
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (False, now + timedelta(seconds=301))):
             self.assertEqual(tool.rollback_manifest(path)["status"], "completed")
 
@@ -1603,7 +1591,7 @@ class CompleteCliTests(SyntheticTests):
     # Break caught: one subcommand is absent or JSON/exit codes do not describe real filesystem state.
     def test_plan_apply_verify_rollback_exit_codes_and_json(self):
         # All process execution is forbidden here: task-window reads have the external boundary fake.
-        with mock.patch.object(tool.subprocess, "run", side_effect=AssertionError("model/scheduler mutation forbidden")):
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("model/scheduler mutation forbidden")):
             outputs = [self.command(["plan", "--project-root", str(self.f.root), "--evidence-dir", str(self.f.evidence)])]
             path = Path(outputs[0][1]["manifest"])
             for name in ("apply", "verify", "rollback"):
@@ -1784,7 +1772,7 @@ class FinalPublicationTests(SyntheticTests):
                         raise OSError("synthetic final publication query failure")
                     return (True, now + timedelta(hours=1)) if reason == "TASK_RUNNING" else (False, now + timedelta(seconds=300))
 
-                with mock.patch.object(tool, "datetime", BatchClock), \
+                with mock.patch.object(tool.files, "datetime", BatchClock), \
                      mock.patch.object(tool, "read_task_window", side_effect=window):
                     self.assert_code(reason, lambda: tool.write_manifest(manifest, evidence))
                 saved = sidecar.read_bytes()

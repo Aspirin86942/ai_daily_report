@@ -1,10 +1,9 @@
 use ai_daily_report::{
     config::AppConfig,
     snapshots::{canonical_json, digest, valid_hash},
-    store::locking::ReportLock,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs};
 
 #[test]
 fn personal_config_fingerprints_are_deterministic_across_refactors() {
@@ -53,24 +52,4 @@ fn canonical_json_and_digest_match_baseline_contract() {
         hash,
         "fd02ab6a79fb50debbf9c8d4cc0b19c9caddfe9f5cb0c8e6fb2d35ccaff98cc4"
     );
-}
-
-#[test]
-fn report_lock_enforces_scope_and_is_held_determinism() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("reports.sqlite3");
-    assert!(!ReportLock::is_held(&db_path, "personal_work"));
-
-    let lock = ReportLock::acquire(&db_path, "personal_work", Duration::from_secs(1)).unwrap();
-    assert!(ReportLock::is_held(&db_path, "personal_work"));
-    assert!(!ReportLock::is_held(&db_path, "other_scope"));
-
-    let conflict = ReportLock::acquire(&db_path, "personal_work", Duration::from_millis(50));
-    assert_eq!(conflict.err().unwrap().code, "REPORT_ALREADY_RUNNING");
-
-    let other_lock =
-        ReportLock::acquire(&db_path, "other_scope", Duration::from_millis(200)).unwrap();
-    drop(other_lock);
-    drop(lock);
-    assert!(!ReportLock::is_held(&db_path, "personal_work"));
 }

@@ -7,20 +7,18 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
-import importlib.util
 import json
-import msvcrt
 import os
 from pathlib import Path
 import shutil
 import uuid
 
 
-_spec = importlib.util.spec_from_file_location(
-    "_historical_file_guards", Path(__file__).with_name("compress_historical_artifacts.py")
-)
-files = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(files)
+if __package__:
+    from . import _historical_artifact_common as files
+else:
+    import _historical_artifact_common as files
+
 ALLOWED_ROOTS = tuple(
     f".artifacts/rust-migration/archive-benchmark-final-20261017{suffix}/incremental/{part}"
     for suffix in ("", "-04")
@@ -29,18 +27,7 @@ ALLOWED_ROOTS = tuple(
 EVIDENCE_ROOT = ".artifacts/architecture-storage-20261020/dedup"
 FROZEN_MARKER = ".frozen-evidence.json"
 READONLY = 1
-K = files._kernel
-K.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-K.SetFileAttributesW.restype = wintypes.BOOL
-K.SetFileInformationByHandle.argtypes = [
-    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
-]
-K.SetFileInformationByHandle.restype = wintypes.BOOL
-K.SetFileTime.argtypes = [
-    wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
-    ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
-]
-K.SetFileTime.restype = wintypes.BOOL
+kernel32 = files.kernel32
 A = ctypes.WinDLL("advapi32", use_last_error=True)
 A.GetFileSecurityW.argtypes = [
     wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
@@ -49,24 +36,13 @@ A.GetFileSecurityW.argtypes = [
 A.GetFileSecurityW.restype = wintypes.BOOL
 
 
-class StreamInfo(ctypes.Structure):
-    _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * 296)]
-
-
-K.FindFirstStreamW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(StreamInfo), wintypes.DWORD]
-K.FindFirstStreamW.restype = wintypes.HANDLE
-K.FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.POINTER(StreamInfo)]
-K.FindNextStreamW.restype = wintypes.BOOL
-K.FindClose.argtypes = [wintypes.HANDLE]
-
-
 def check(ok):
     if not ok:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
 def attrs(path, value):
-    check(K.SetFileAttributesW(str(path), value))
+    check(kernel32.SetFileAttributesW(str(path), value))
 
 
 def replace(source, destination):
@@ -79,24 +55,14 @@ def replace(source, destination):
         ]
     info = RenameInfo(3, None, len(name))
     ctypes.memmove(ctypes.addressof(info) + RenameInfo.name.offset, name, len(name))
-    handle = K.CreateFileW(str(source), 0x10000, 7, None, 3, 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        check(K.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info)))
-    finally:
-        K.CloseHandle(handle)
+    with files.file_handle(source, access=0x10000, share=7) as handle:
+        check(kernel32.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info)))
 
 
 def restore_creation(path, ticks):
-    handle = K.CreateFileW(str(path), 0x100, 7, None, 3, 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
+    with files.file_handle(path, access=0x100, share=7) as handle:
         value = wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
-        check(K.SetFileTime(handle, ctypes.byref(value), None, None))
-    finally:
-        K.CloseHandle(handle)
+        check(kernel32.SetFileTime(handle, ctypes.byref(value), None, None))
 
 
 def security(path):
@@ -109,64 +75,29 @@ def security(path):
     return hashlib.sha256(data.raw[:needed.value]).hexdigest()
 
 
-def streams(path):
-    info = StreamInfo()
-    handle = K.FindFirstStreamW(str(path), 0, ctypes.byref(info), 0)
-    if handle == ctypes.c_void_p(-1).value:
-        if ctypes.get_last_error() == 38:
-            return []
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        names = [info.name]
-        while K.FindNextStreamW(handle, ctypes.byref(info)):
-            names.append(info.name)
-        if ctypes.get_last_error() != 38:
-            raise ctypes.WinError(ctypes.get_last_error())
-        return names
-    finally:
-        K.FindClose(handle)
-
-
 def source_path(root, relative):
-    if (not isinstance(relative, str) or "\\" in relative or ":" in relative
-            or any(p in ("", ".", "..") or p.endswith((".", " ")) for p in relative.split("/"))
-            or not any(relative.startswith(p + "/") for p in ALLOWED_ROOTS)):
-        raise ValueError("Path outside the frozen allowlist")
-    path = root.joinpath(*relative.split("/"))
-    files._no_reparse(path)
+    path = root.joinpath(*files.relative_parts(relative, ALLOWED_ROOTS))
+    files.no_reparse(path)
     return path
 
 
 @contextlib.contextmanager
 def opened(path):
-    handle = K.CreateFileW(str(path), 0x80000000, 5, None, 3, 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    with os.fdopen(descriptor, "rb") as stream:
-        if os.path.normcase(files._final_path(stream)) != os.path.normcase(path):
+    with files.open_source(path, share_delete=True) as stream:
+        if not files.matches_path(stream, path):
             raise ValueError("Opened path changed")
         yield stream
 
 
 def metadata(stream):
-    value = files._file_metadata(stream)
-    info = files._HandleInformation()
-    check(K.GetFileInformationByHandle(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(info)))
-    value["creation_ticks"] = (info.creation_time.dwHighDateTime << 32) | info.creation_time.dwLowDateTime
-    return value
-
-
-def digest(stream):
-    stream.seek(0)
-    return hashlib.file_digest(stream, "sha256").hexdigest()
+    return files.file_metadata(stream, include_creation=True)
 
 
 def inspect(path):
-    files._no_reparse(path)
+    files.no_reparse(path)
     with opened(path) as stream:
         before = metadata(stream)
-        value = dict(before, sha256=digest(stream), security=security(path), streams=streams(path))
+        value = dict(before, sha256=files.digest(stream), security=security(path), streams=files.stream_names(path))
         if before != metadata(stream):
             raise ValueError("File changed while hashing")
     return value
@@ -179,29 +110,18 @@ def key(entry):
     )
 
 
-def write_new(path, value):
-    with path.open("xb") as stream:
-        raw = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
-    return hashlib.sha256(raw).hexdigest()
-
-
 def event(directory, **value):
     with (directory / "events.jsonl").open("a+b") as stream:
         if stream.tell():
             stream.seek(-1, os.SEEK_END)
             if stream.read(1) != b"\n":
                 stream.write(b"\n")
-        stream.write((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
-        stream.flush()
-        os.fsync(stream.fileno())
+        files.append_json(stream, value)
 
 
 def quiet_window():
     try:
-        return files._check_task_window()
+        return files.check_task_window()
     except files.ToolError as exc:
         raise RuntimeError(f"{exc.code}: {exc}") from exc
 
@@ -209,18 +129,18 @@ def quiet_window():
 def check_cutoff(upcoming):
     if isinstance(upcoming, datetime):
         try:
-            files._check_cutoff(upcoming)
+            files.check_cutoff(upcoming)
         except files.ToolError as exc:
             raise RuntimeError(f"{exc.code}: {exc}") from exc
 
 
 def plan(project_root, output):
-    root = files._absolute_path(project_root)
-    files._no_reparse(root)
-    output = files._absolute_path(output)
+    root = files.absolute_path(project_root)
+    files.no_reparse(root)
+    output = files.absolute_path(output)
     if not output.is_relative_to(root / EVIDENCE_ROOT) or output == root / EVIDENCE_ROOT:
         raise ValueError("Evidence must be below the fixed evidence root")
-    files._no_reparse(output, missing_ok=True)
+    files.no_reparse(output, missing_ok=True)
     if output.exists():
         raise FileExistsError(output)
     quiet_window()
@@ -228,15 +148,16 @@ def plan(project_root, output):
     skipped = []
     for relative in ALLOWED_ROOTS:
         directory = root / relative
-        files._no_reparse(directory)
+        files.no_reparse(directory)
         if not directory.is_dir():
             raise ValueError("Required historical root is missing")
         for base, dirs, names in os.walk(directory, followlinks=False):
             for name in dirs:
-                files._no_reparse(Path(base) / name)
+                files.no_reparse(Path(base) / name)
             for name in sorted(names):
                 path = Path(base) / name
                 relative_path = path.relative_to(root).as_posix()
+                files.relative_parts(relative_path, ALLOWED_ROOTS)
                 value = inspect(path)
                 reason = None
                 if ".dedup-" in name:
@@ -266,21 +187,23 @@ def plan(project_root, output):
     }
     quiet_window()
     output.mkdir(parents=True)
-    sha = write_new(output / "manifest.json", value)
-    (output / "manifest.sha256").write_text(sha + "\n", encoding="ascii")
+    raw = files.json_bytes(value)
+    sha = hashlib.sha256(raw).hexdigest()
+    files.write_new(output / "manifest.json", raw)
+    files.write_new(output / "manifest.sha256", (sha + os.linesep).encode("ascii"))
     return {"manifest": str(output / "manifest.json"), "sha256": sha,
             "groups": len(selected), "files": sum(map(len, selected)),
             "reclaim_file_data_bytes": value["reclaim_file_data_bytes"]}
 
 
 def load(path, expected):
-    path = files._absolute_path(path)
-    files._no_reparse(path)
+    path = files.absolute_path(path)
+    files.no_reparse(path)
     raw = path.read_bytes()
     if len(expected) != 64 or hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("Manifest hash mismatch")
-    value = json.loads(raw, object_pairs_hook=files._unique_object)
-    root = files._absolute_path(value["project_root"])
+    value = json.loads(raw, object_pairs_hook=files.unique_object)
+    root = files.absolute_path(value["project_root"])
     if (value["schema_version"] != 1 or value["allowed_roots"] != list(ALLOWED_ROOTS)
             or not path.is_relative_to(root / EVIDENCE_ROOT)
             or not isinstance(value["plan_id"], str)
@@ -310,7 +233,7 @@ def same(stream, entry, path, *, identity=True):
         raise ValueError("File attributes changed")
     if identity and actual["file_id"] != entry["file_id"]:
         raise ValueError("File identity changed")
-    if digest(stream) != entry["sha256"] or security(path) != entry["security"] or streams(path) != entry["streams"]:
+    if files.digest(stream) != entry["sha256"] or security(path) != entry["security"] or files.stream_names(path) != entry["streams"]:
         raise ValueError("File content, streams or security changed")
     return actual
 
@@ -324,24 +247,17 @@ def freeze(root, manifest, directory):
             if json.loads(marker.read_text(encoding="utf-8")) != value:
                 raise ValueError("A different frozen plan owns this directory")
         else:
-            write_new(marker, value)
+            files.write_new(marker, files.json_bytes(value))
 
 
 def temp_paths(path, plan_id):
     return tuple(path.with_name(path.name + ".dedup-" + plan_id + suffix) for suffix in (".new", ".old"))
 
 
-@contextlib.contextmanager
 def operation_lock(directory):
     path = directory / "operation.lock"
-    files._no_reparse(path, missing_ok=True)
-    handle = K.CreateFileW(str(path), 0xC0000000, 0, None, 4, 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        yield
-    finally:
-        K.CloseHandle(handle)
+    files.no_reparse(path, missing_ok=True)
+    return files.file_handle(path, access=0xC0000000, share=0, disposition=4)
 
 
 def check_link_scope(root, group, plan_id):
@@ -362,14 +278,7 @@ def parents_locked(paths):
     with contextlib.ExitStack() as stack:
         parents = sorted({p for path in paths for p in path.parents}, key=lambda p: len(p.parts))
         for parent in parents:
-            # Allow child creation, but keep each directory itself pinned against rename.
-            handle = K.CreateFileW(str(parent), 0x81, 3, None, 3, 0x02200000, None)
-            if handle == ctypes.c_void_p(-1).value:
-                raise ctypes.WinError(ctypes.get_last_error())
-            stack.callback(K.CloseHandle, handle)
-            if os.path.normcase(files._final_handle_path(handle)) != os.path.normcase(parent):
-                raise ValueError("Directory identity changed")
-            files._no_reparse(parent)
+            stack.enter_context(files.lock_directory(parent, share_write=True))
         yield
 
 
@@ -452,7 +361,7 @@ def rollback_one(source, target, entry, canonical, manifest, directory):
             if temporary.exists() or backup.exists():
                 raise ValueError("Pending apply requires apply recovery first")
             if restored_path.exists():
-                files._no_reparse(restored_path)
+                files.no_reparse(restored_path)
                 if restored_path.stat().st_nlink != 1:
                     raise ValueError("Unexpected restore hardlink")
                 # A failed copy is disposable only while the complete shared target remains.
@@ -481,8 +390,8 @@ def rollback_one(source, target, entry, canonical, manifest, directory):
 
 
 def operate(path, expected, operation):
-    path = files._absolute_path(path)
-    files._no_reparse(path)
+    path = files.absolute_path(path)
+    files.no_reparse(path)
     load(path, expected)
     with operation_lock(path.parent):
         return operate_locked(path, expected, operation)

@@ -1,4 +1,6 @@
 #![cfg(windows)]
+#[path = "support/http_stub.rs"]
+mod http_stub;
 #[path = "support/model_mock.rs"]
 mod model_mock;
 use serde_json::{json, Value};
@@ -6,8 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::{
     collections::BTreeSet,
     fs::{self, File, FileTimes},
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -295,33 +296,6 @@ fn modules(pid: u32) -> Vec<String> {
         found
     }
 }
-fn request(stream: &mut TcpStream) -> Value {
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        let n = stream.read(&mut buffer).unwrap();
-        assert!(n > 0);
-        bytes.extend_from_slice(&buffer[..n]);
-        assert!(bytes.len() < 1024 * 1024);
-        if let Some(offset) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-            let headers = String::from_utf8_lossy(&bytes[..offset]).to_ascii_lowercase();
-            let length: usize = headers
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            if bytes.len() >= offset + 4 + length {
-                return serde_json::from_slice(&bytes[offset + 4..offset + 4 + length]).unwrap();
-            }
-        }
-    }
-}
 struct Server {
     port: u16,
     count: Arc<AtomicUsize>,
@@ -330,24 +304,25 @@ struct Server {
 }
 impl Server {
     fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = http_stub::listen();
         let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (c, s) = (count.clone(), stop.clone());
         let handle = thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some(mut stream) = http_stub::try_accept(&listener) else {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let input = request(&mut stream);
+                let (_, input) = http_stub::read_request(&mut stream);
                 c.fetch_add(1, Ordering::SeqCst);
-                let (status,body)=(200,json!({"choices":[{"finish_reason":"stop","message":{"content":model_mock::reply(&input).to_string()}}],"usage":{"prompt_tokens":100,"completion_tokens":80,"total_tokens":180}}).to_string().into_bytes());
+                let body = json!({
+                    "choices":[{"finish_reason":"stop","message":{"content":model_mock::reply(&input).to_string()}}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":80,"total_tokens":180}
+                });
                 thread::sleep(Duration::from_millis(60));
-                write!(stream,"HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",body.len()).unwrap();
-                stream.write_all(&body).unwrap();
+                http_stub::write_json(&mut stream, &body);
             }
         });
         Self {

@@ -14,7 +14,7 @@ if (Test-Path -LiteralPath $output) { throw 'Use a fresh isolated output directo
 Assert-ReleaseLocalPath $output
 if ($output.StartsWith($bundle.TrimEnd('\','/') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Acceptance output must be outside the bundle' }
 Assert-ReleaseLocalPath (Join-Path $bundle 'manifest.json')
-$manifestHash = (Get-FileHash -LiteralPath (Join-Path $bundle 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+$manifestHash = (Get-LowerSha256 (Join-Path $bundle 'manifest.json'))
 $manifest = Test-RustReleaseBundle $bundle
 $cases = [ordered]@{
     standalone_bundle_runs_reports_recovery_and_scheduling_without_python = 'bundle'
@@ -53,10 +53,10 @@ try {
             }
             if ($cases[$name] -eq 'bundle-scan' -and $result.report_items -lt 1) { throw "Missing scan publication evidence: $name" }
         }
-        [ordered]@{ test = $name; status = $result.status; result = $relative; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(); local_http_requests = $result.local_http_requests }
+        [ordered]@{ test = $name; status = $result.status; result = $relative; sha256 = (Get-LowerSha256 $path); local_http_requests = $result.local_http_requests }
     }
     Assert-ReleaseLocalPath (Join-Path $bundle 'manifest.json')
-    if ((Get-FileHash -LiteralPath (Join-Path $bundle 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifestHash) { throw 'Release manifest changed during acceptance' }
+    if ((Get-LowerSha256 (Join-Path $bundle 'manifest.json')) -cne $manifestHash) { throw 'Release manifest changed during acceptance' }
     $null = Get-VerifiedReleaseHashes $bundle $manifest
     $summary = [ordered]@{ status = 'passed'; release_version = $manifest.release_version; manifest_sha256 = $manifestHash;
         remote_model_calls = 0; production_tasks_changed = 0; cases = @($results) }

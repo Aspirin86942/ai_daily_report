@@ -13,7 +13,7 @@ if (-not $Apply) { throw 'Release pointer changes require -Apply' }
 $pointer = [IO.Path]::GetFullPath($PointerPath)
 Assert-ReleaseLocalPath $pointer
 function New-ReleaseReference([string]$Version, [string]$Database) {
-    if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or $Version -in '.', '..') { throw 'Invalid release version' }
+    if (-not (Test-ReleaseVersion $Version)) { throw 'Invalid release version' }
     if ($Database -notmatch '^shared/data/db/[A-Za-z0-9._/-]+\.sqlite3$' -or @($Database.Split('/') | Where-Object { $_ -in '.', '..', '' }).Count) { throw 'Scanner database must stay under shared/data/db' }
     return [ordered]@{ release_version = $Version; release_path = "releases/$Version"; scanner_db_path = $Database }
 }

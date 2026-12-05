@@ -174,3 +174,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_pdf_classification_budget_records_zero_pages_in_raw_json() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let input = root.join("input");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("uninspected.pdf"), b"%PDF-1.7\n%%EOF\n").unwrap();
+        let scanner = Scanner::open(ScannerConfig {
+            work_dir: input.clone(),
+            scan_db_path: root.join("cache").join(CACHE_FILENAME),
+            scanner_settings: serde_json::from_value(
+                json!({"max_total_pdf_classification_pages": 0}),
+            )
+            .unwrap(),
+            pdf_worker_path: root.join("unused-worker.exe"),
+        })
+        .unwrap();
+        let request = ScanRequest {
+            start_date: NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+            end_date: NaiveDate::from_ymd_opt(2099, 12, 31).unwrap(),
+            utc_window: None,
+        };
+        let (scan, observed) = scanner
+            .build_context_for_benchmark(&request, Utc::now())
+            .unwrap();
+        let raw = serde_json::to_vec(&scan_projection::project(
+            &scan,
+            &observed,
+            env!("AI_DAILY_REPORT_BUILD"),
+        ))
+        .unwrap();
+        let result: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            result["evidence"]["decisions"][0]["reason"],
+            "pdf_classification_page_quota_exhausted"
+        );
+        let classification = &result["evidence"]["files"][0]["pdf_classification"];
+        assert_eq!(classification["status"], "not_classified_by_budget");
+        assert_eq!(classification["result_examined_pages"], 0);
+        assert_eq!(classification["nominal_charged_pages"], 0);
+        assert_eq!(result["pdf_runtime"], json!([]));
+    }
+}

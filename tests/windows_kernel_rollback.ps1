@@ -69,6 +69,7 @@ foreach ($kind in @('daily','health')) {
     $global:kernelV2RollbackTestStates[$plan.task_name]='Ready'
 }
 & $tool -BackupDirectory $backup -PreviousRoot $oldRoot -CandidateRoot $newRoot -ConfigDirectory $config | Out-Null
+$checks=0
 foreach ($plan in $candidatePlans) {
     $oldDoc = [xml]$global:kernelV2RollbackTestDefinitions[$plan.task_name]
     $nextDoc = [xml]$plan.xml
@@ -85,7 +86,9 @@ foreach ($version in @(1,2)) {
     if ($version -eq 1) { $fields += @('candidate_config','candidate_exe_sha256','candidate_manifest_sha256') }
     foreach ($field in $fields) { $receipt.PSObject.Properties.Remove($field) }
     [IO.File]::WriteAllText((Join-Path $legacy 'task-rollback.json'),($receipt | ConvertTo-Json -Depth 16),[Text.UTF8Encoding]::new($false))
-    & $tool -Restore -BackupDirectory $legacy -VerifierDirectory $oldRoot | Out-Null
+    $preview = (& $tool -Restore -BackupDirectory $legacy -VerifierDirectory $oldRoot | Out-String) | ConvertFrom-Json
+    if (@($preview).Count -ne 2) { throw "Receipt v$version must preview both task actions" }
+    $checks++
 }
 # The captured kit must work after the entire generated candidate directory is taken offline.
 $source = [IO.Path]::GetFullPath($newRoot)
@@ -99,26 +102,34 @@ $overrideKey = 'DAILY_REPORT_PATHS__DB_DIR'
 $oldOverride = [Environment]::GetEnvironmentVariable($overrideKey,'Process')
 try {
     [Environment]::SetEnvironmentVariable($overrideKey,(Join-Path $root 'operator-shell-only'),'Process')
-    & $tool -Restore -BackupDirectory $backup | Out-Null
+    $preview = (& $tool -Restore -BackupDirectory $backup | Out-String) | ConvertFrom-Json
+    if (@($preview).Count -ne 2) { throw 'The offline rollback kit must preview both task actions' }
+    $checks++
 } finally {
     if ($null -eq $oldOverride) { Remove-Item -LiteralPath ("Env:" + $overrideKey) -ErrorAction SilentlyContinue }
     else { [Environment]::SetEnvironmentVariable($overrideKey,$oldOverride,'Process') }
 }
 if ($global:kernelV2RollbackTestEdits) { throw 'Preview modified the scheduler' }
+$checks++
 $global:kernelV2RollbackTestFailOn=$previousPlans[1].task_name
 try { & $tool -Restore -Apply -BackupDirectory $backup | Out-Null; throw 'Expected simulated failure' } catch {
     if ($_.Exception.Message -notlike '*Injected action replacement failure*') { throw }
+    $checks++
 }
 if (@($global:kernelV2RollbackTestStates.Values | Where-Object { $_ -ne 'Disabled' }).Count) { throw 'Partial restore left an enabled task' }
+$checks++
 $global:kernelV2RollbackTestFailOn=''
 & $tool -Restore -Apply -BackupDirectory $backup | Out-Null
 foreach ($plan in $previousPlans) {
     if ($global:kernelV2RollbackTestStates[$plan.task_name] -ne 'Ready' -or @(Get-ReportTaskDifferences $plan $global:kernelV2RollbackTestDefinitions[$plan.task_name]).Count) { throw 'Original task did not recover' }
+    $checks++
 }
 $priorEdits=$global:kernelV2RollbackTestEdits
 [IO.File]::AppendAllText((Join-Path $backup 'daily.xml'),' ')
 try { & $tool -Restore -Apply -BackupDirectory $backup | Out-Null; throw 'Expected corrupted backup rejection' } catch {
     if ($_.Exception.Message -notlike '*XML fingerprint changed*') { throw }
+    $checks++
 }
 if ($global:kernelV2RollbackTestEdits -ne $priorEdits) { throw 'Corrupt receipt caused task modification' }
-[ordered]@{status='passed'; real_task_writes=0; preview=$true; active_executable_unavailable=$true; partial_failure_disabled=$true; retry_restored=$true; corrupt_xml_rejected=$true} | ConvertTo-Json
+$checks++
+[ordered]@{status='passed'; checks=$checks; real_task_writes=0; preview=$true; active_executable_unavailable=$true; partial_failure_disabled=$true; retry_restored=$true; corrupt_xml_rejected=$true} | ConvertTo-Json

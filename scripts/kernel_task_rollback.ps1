@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 
 function Get-Hash([string]$Path) {
     Assert-ReleaseLocalPath $Path
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    return Get-LowerSha256 $Path
 }
 function Confirm-PreviousPackage([string]$Path) {
     $manifest = Get-Content -LiteralPath (Join-Path $Path 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json

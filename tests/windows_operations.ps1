@@ -174,6 +174,7 @@ $database = Join-Path $root 'retained-database.sqlite3'; [IO.File]::WriteAllText
 $hash = (Get-FileHash -LiteralPath $database).Hash
 $pointerScript = Join-Path $repo 'scripts/update_release_pointer.ps1'
 & $pointerScript -Mode Switch -PointerPath $pointer -ReleaseVersion old -ScannerDatabasePath shared/data/db/old.sqlite3 -Apply | Out-Null
+$firstPointerHash = (Get-FileHash -LiteralPath $pointer -Algorithm SHA256).Hash
 & $pointerScript -Mode Switch -PointerPath $pointer -ReleaseVersion new -ScannerDatabasePath shared/data/db/scan_index_rust_v3.sqlite3 -Apply | Out-Null
 & $pointerScript -Mode Rollback -PointerPath $pointer -Apply | Out-Null
 $result = Get-Content -LiteralPath $pointer -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -182,6 +183,18 @@ Assert-Test ((Get-FileHash -LiteralPath $database).Hash -eq $hash) 'Rollback cha
 $unsafe = $false
 try { & $pointerScript -Mode Switch -PointerPath $pointer -ReleaseVersion x -ScannerDatabasePath shared/data/db/../../outside.sqlite3 -Apply | Out-Null } catch { $unsafe = $true }
 Assert-Test $unsafe 'Pointer path escape was accepted'
+. (Join-Path $repo 'scripts/release_common.ps1')
+$backupHashes = @(Get-ChildItem -LiteralPath $root -File -Filter 'current.json.*.bak' | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash })
+Assert-Test ($backupHashes.Count -eq 2 -and $backupHashes -ccontains $firstPointerHash) 'Pointer backups must preserve the previous bytes'
+$pointerHash = (Get-FileHash -LiteralPath $pointer -Algorithm SHA256).Hash
+$rejected = $false
+try { Write-ReleaseJson $pointer @{} ('0' * 64) } catch { $rejected = $_.Exception.Message -ceq 'Existing file changed' }
+Assert-Test ($rejected -and (Get-FileHash -LiteralPath $pointer -Algorithm SHA256).Hash -ceq $pointerHash) 'A stale hash must preserve the pointer'
+Assert-Test (@(Get-ChildItem -LiteralPath $root -File -Filter '.release-*.tmp').Count -eq 0) 'A rejected pointer update left a temporary file'
+Assert-Test (Test-ReleaseVersion ('A' + ('x' * 124) + '._-')) '128-character release version was rejected'
+foreach ($version in @('.', '..', 'a/b', "a`n", ('x' * 129))) {
+    Assert-Test (-not (Test-ReleaseVersion $version)) 'Unsafe release version was accepted'
+}
 $healthPlan = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory (Join-Path $root 'config') -Kind health
 Assert-Test ($healthPlan.kind -eq 'health') 'Health plan kind missing'
 Assert-Test ($healthPlan.task_name -like '* Health') 'Health task name missing'

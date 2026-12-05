@@ -22,7 +22,7 @@ $destination = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\','/')
 Assert-ReleaseLocalPath $destination
 if (Test-Path -LiteralPath $destination) { throw 'OutputDirectory must not already exist' }
 if ($buildPath -ieq $destination -or $buildPath.StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Cargo target must be outside OutputDirectory' }
-if ($ReleaseVersion -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw 'Invalid ReleaseVersion' }
+if (-not (Test-ReleaseVersion $ReleaseVersion)) { throw 'Invalid ReleaseVersion' }
 $gitRoot = & git -C $repoRoot rev-parse --show-toplevel 2>$null
 $inCheckout = $LASTEXITCODE -eq 0 -and [IO.Path]::GetFullPath($gitRoot) -ieq $repoRoot
 if ($inCheckout) {
@@ -48,7 +48,7 @@ if ($WithOcr) {
             $download = Join-Path $OcrModelDirectory ([guid]::NewGuid().ToString('N') + '.download')
             try {
                 Invoke-WebRequest -UseBasicParsing -Uri ($inputs.image_ocr.source + '/' + $model.name) -OutFile $download
-                if ((Get-FileHash -LiteralPath $download).Hash.ToLowerInvariant() -cne $model.sha256) { throw "OCR download hash mismatch: $($model.name)" }
+                if ((Get-LowerSha256 $download) -cne $model.sha256) { throw "OCR download hash mismatch: $($model.name)" }
                 if (-not (Test-Path -LiteralPath $cached)) { [IO.File]::Move($download, $cached) }
             } finally {
                 if (Test-Path -LiteralPath $download -PathType Leaf) { [IO.File]::Delete($download) }
@@ -57,7 +57,7 @@ if ($WithOcr) {
     }
     foreach ($model in $inputs.image_ocr.files) {
         $file = Get-Item -LiteralPath (Join-Path $OcrModelDirectory $model.name) -ErrorAction Stop
-        if ($file.Length -ne $model.size -or (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant() -cne $model.sha256) {
+        if ($file.Length -ne $model.size -or (Get-LowerSha256 $file.FullName) -cne $model.sha256) {
             throw "OCR model differs from pinned build input: $($model.name)"
         }
     }
@@ -72,8 +72,8 @@ if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
 }
 $features = @()
 if ($WithOcr) { $features = @('--features', 'pdf_worker/ocr') }
-if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant() -cne $inputs.pdfium.dll_sha256) { throw 'PDFium DLL does not match pinned build input' }
-& $Cargo build --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') -p ai-daily-report -p pdf_worker @features --release --locked --target x86_64-pc-windows-msvc --target-dir $buildPath --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]'
+if ((Get-LowerSha256 $dll) -cne $inputs.pdfium.dll_sha256) { throw 'PDFium DLL does not match pinned build input' }
+& $Cargo build --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') -p ai-daily-report -p pdf_worker @features --release --locked --target x86_64-pc-windows-msvc --target-dir $buildPath --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
 if ($LASTEXITCODE -ne 0) { throw 'Locked Rust build failed' }
 $metadataText = & $Cargo metadata --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') --format-version 1 @features --locked --offline --filter-platform x86_64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) { throw 'Unable to read locked dependency metadata' }
@@ -106,9 +106,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'config/settings.example.yaml') -Des
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/model-services.example.json') -Destination (Join-Path $outputPath 'config/model-services.example.json')
 foreach ($script in $ReleaseScripts) { Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$script") -Destination (Join-Path $outputPath 'scripts') }
 Copy-Item -LiteralPath (Join-Path $repoRoot 'rust/build-inputs.json') -Destination (Join-Path $outputPath 'build-inputs.json')
-foreach ($document in @('README.md', 'CONTEXT.md', 'docs/windows-deployment.md', 'docs/daily-report-operations.md',
-    'docs/change-archive.md', 'docs/scanner-backends.md', 'docs/current-state.md',
-    'docs/plans/2026-11-22-kernel-v2-three-phase-plan.md')) {
+foreach ($document in $ReleaseDocs) {
     [IO.Directory]::CreateDirectory((Split-Path -Parent (Join-Path $outputPath $document))) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot $document) -Destination (Join-Path $outputPath $document)
 }
@@ -145,15 +143,9 @@ $dependencies = foreach ($package in $metadata.packages | Sort-Object name, vers
     [ordered]@{ name = $package.name; version = $package.version; license = $package.license; source = $package.source; notices = $licensePaths }
 }
 Write-ReleaseJson -Path (Join-Path $outputPath 'licenses/dependencies.json') -Value @($dependencies)
-$build = & (Join-Path $outputPath 'ai-daily-report.exe') build-info | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read compiled report build identity' }
-$pdfBuild = & (Join-Path $outputPath 'ai-daily-pdf-worker.exe') --build-info | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $build.parser_content_identity -cne $pdfBuild.parser_content_identity -or
-    $build.protocol_version -ne $pdfBuild.protocol_version -or $pdfBuild.ocr_enabled -ne [bool]$WithOcr) {
-    throw 'Report and PDF worker must be built from matching inputs'
-}
+$build = Assert-ReleaseBuildIdentity $outputPath ([bool]$WithOcr)
 $files = foreach ($file in Get-ChildItem -LiteralPath $outputPath -Recurse -File | Sort-Object FullName) {
-    [ordered]@{ path = $file.FullName.Substring($outputPath.Length + 1).Replace('\','/'); size = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+    [ordered]@{ path = $file.FullName.Substring($outputPath.Length + 1).Replace('\','/'); size = $file.Length; sha256 = (Get-LowerSha256 $file.FullName) }
 }
 $manifest = [ordered]@{ schema_version = 'ai_daily_rust_release_v2'; release_version = $ReleaseVersion; git_commit = $GitCommit; source_dirty = $dirty; target = 'x86_64-pc-windows-msvc'; created_at_utc = [DateTime]::UtcNow.ToString('o'); engine_build = $build.engine_build; parser_content_identity = $build.parser_content_identity; worker_protocol = $build.protocol_version; ocr_enabled = [bool]$WithOcr; pdfium_version = $inputs.pdfium.version; files = @($files) }
 Write-ReleaseJson -Path (Join-Path $outputPath 'manifest.json') -Value $manifest

@@ -3,19 +3,17 @@
 import ctypes
 from datetime import datetime, timedelta, timezone
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deduplicate_historical_artifacts.py"
-spec = importlib.util.spec_from_file_location("historical_dedup", SCRIPT)
-tool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tool)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import deduplicate_historical_artifacts as tool
 
 
 class DeduplicationTests(unittest.TestCase):
@@ -107,6 +105,28 @@ class DeduplicationTests(unittest.TestCase):
         path.write_bytes(raw)
         with self.assertRaises(ValueError):
             tool.operate(path, hashlib.sha256(raw).hexdigest(), "apply")
+
+    def test_unsafe_windows_components_are_rejected_before_access(self):
+        for component in ("NUL.txt", "COM1", "bad\x01name", "alias.", "alias ", "file:stream"):
+            with self.subTest(component=component), self.assertRaises(ValueError):
+                tool.source_path(self.root, tool.ALLOWED_ROOTS[0] + "/" + component)
+
+    def test_failed_handle_or_stream_conversion_releases_writer_exclusion(self):
+        path = self.paths[0]
+        for owner, conversion in ((tool.files.msvcrt, "open_osfhandle"), (os, "fdopen")):
+            with self.subTest(conversion=conversion):
+                with mock.patch.object(owner, conversion, side_effect=OSError("conversion failed")):
+                    with self.assertRaisesRegex(OSError, "conversion failed"), tool.opened(path):
+                        self.fail("opened a stream after conversion failed")
+                # A leaked read-only HANDLE would still deny this writer.
+                with path.open("r+b") as stream:
+                    self.assertTrue(stream.writable())
+
+    def test_manifest_and_checksum_are_both_synced(self):
+        with mock.patch.object(os, "fsync", wraps=os.fsync) as sync:
+            path, sha = self.plan()
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(path.with_suffix(".sha256").read_text(encoding="ascii").strip(), sha)
 
     def test_writer_held_open_prevents_replacement(self):
         plan = self.plan()
@@ -281,24 +301,24 @@ class TaskWindowTests(unittest.TestCase):
                         raise tool.files.ToolError("TASK_IMMINENT", "within 300s", status="paused")
 
                 try:
-                    with mock.patch.object(tool.files, "_check_cutoff", side_effect=pause_on_second_target):
+                    with mock.patch.object(tool.files, "check_cutoff", side_effect=pause_on_second_target):
                         with self.assertRaises(RuntimeError):
                             tool.operate(manifest, sha, "apply")
                     self.assertEqual(paths[1].stat().st_ino, paths[0].stat().st_ino)
                     self.assertNotEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
 
-                    with mock.patch.object(tool.files, "_check_cutoff"):
+                    with mock.patch.object(tool.files, "check_cutoff"):
                         tool.operate(manifest, sha, "apply")
                     self.assertEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
 
                     calls["n"] = 0
-                    with mock.patch.object(tool.files, "_check_cutoff", side_effect=pause_on_second_target):
+                    with mock.patch.object(tool.files, "check_cutoff", side_effect=pause_on_second_target):
                         with self.assertRaises(RuntimeError):
                             tool.operate(manifest, sha, "rollback")
                     self.assertNotEqual(paths[1].stat().st_ino, paths[0].stat().st_ino)
                     self.assertEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
 
-                    with mock.patch.object(tool.files, "_check_cutoff"):
+                    with mock.patch.object(tool.files, "check_cutoff"):
                         tool.operate(manifest, sha, "rollback")
                     self.assertNotEqual(paths[2].stat().st_ino, paths[0].stat().st_ino)
                     self.assertNotEqual(paths[3].stat().st_ino, paths[0].stat().st_ino)
