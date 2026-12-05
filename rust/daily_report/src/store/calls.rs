@@ -1,4 +1,4 @@
-use super::{changed_one, query, timestamp, Store};
+use super::core::{changed_one, query, timestamp, Store};
 use crate::{snapshots::SnapshotRef, types::shanghai, ReportError};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, TransactionBehavior};

@@ -1,10 +1,14 @@
-use super::{
-    changed_one, metadata,
-    queries::{daily_pointer, read_run},
-    query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY,
+use super::core::{
+    changed_one, metadata, query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY,
+    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
 };
+use super::queries::{daily_pointer, personal_run_key, read_run};
 use crate::{
-    infra::json::{digest, frozen_report_json, read_frozen_report_json},
+    infra::{
+        json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
+        locking::ReportLock,
+    },
+    snapshots::{relative_path, SnapshotRef},
     types::{parse_date, RunContext, RunPhase},
     ReportError,
 };
@@ -20,11 +24,7 @@ pub struct StagedReport<'a> {
     pub publication_fingerprint: &'a str,
 }
 
-pub(super) fn insert_sources(
-    conn: &Connection,
-    id: &str,
-    sources: &[Value],
-) -> Result<(), ReportError> {
+fn insert_sources(conn: &Connection, id: &str, sources: &[Value]) -> Result<(), ReportError> {
     for source in sources {
         let source_id = source["source_id"]
             .as_str()
@@ -88,7 +88,7 @@ impl Store {
         let run = read_run(&tx, id)?;
         if run.run_kind != "report"
             || !matches!(run.phase, RunPhase::Prepared | RunPhase::Generating)
-            || !matches!(run.status, super::RunStatus::Running)
+            || !matches!(run.status, super::core::RunStatus::Running)
         {
             return Err(ReportError::new("RUN_PHASE_INVALID", "报告尚未准备好提交"));
         }
@@ -294,4 +294,147 @@ fn mark_daily_published(
         tx.execute("UPDATE report_runs SET status='cancelled',error_code='RUN_SUPERSEDED',updated_at=?,finished_at=? WHERE run_kind='report' AND scope_id=? AND target_date=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND run_id!=? AND created_at<=?", params![timestamp(now),timestamp(now),run.scope_id,run.target_date,id,run.created_at])?;
     }
     Ok(())
+}
+
+impl Store {
+    pub fn create(
+        &self,
+        context: &RunContext,
+        kind: &str,
+        generation_id: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RunRecord, ReportError> {
+        self.create_run(context, kind, generation_id, reason, now, false)
+    }
+
+    pub fn create_personal(
+        &self,
+        context: &RunContext,
+        kind: &str,
+        generation_id: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RunRecord, ReportError> {
+        if !["report", "preview", "model_check"].contains(&kind) {
+            return Err(ReportError::new("RUN_KIND_INVALID", "个人运行类型无效"));
+        }
+        self.create_run(context, kind, generation_id, reason, now, true)
+    }
+
+    fn create_run(
+        &self,
+        context: &RunContext,
+        kind: &str,
+        generation_id: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+        personal: bool,
+    ) -> Result<RunRecord, ReportError> {
+        context.validate()?;
+        if !["report", "preview", "model_check", "weekly", "monthly"].contains(&kind) {
+            return Err(ReportError::new("RUN_KIND_INVALID", "不支持的运行类型"));
+        }
+        let mut conn = self.connection()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute("INSERT INTO report_runs(run_id,scope_id,target_date,timezone,run_kind,context_json,config_fingerprint,generation_id,regeneration_reason,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            params![context.run_id,context.scope_id,context.target_date.to_string(),context.timezone,kind,
+                String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),context.config_fingerprint,generation_id,reason,timestamp(now),timestamp(now)])?;
+        if personal {
+            transaction.execute(
+                "INSERT INTO report_metadata(key,value) VALUES(?,?)",
+                params![personal_run_key(&context.run_id), PERSONAL_RUN_MARKER],
+            )?;
+        }
+        transaction.commit()?;
+        self.get(&context.run_id)
+    }
+    pub fn set_scanning(&self, id: &str, now: DateTime<Utc>) -> Result<(), ReportError> {
+        let changed = self.connection()?.execute("UPDATE report_runs SET phase='scanning',updated_at=? WHERE run_id=? AND phase='created' AND status='running'", params![timestamp(now),id])?;
+        changed_one(changed, "RUN_PHASE_INVALID")
+    }
+
+    pub fn prepare(
+        &self,
+        id: &str,
+        snapshot: &SnapshotRef,
+        fingerprint: &str,
+        sources: &[Value],
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute("UPDATE report_runs SET phase='prepared',snapshot_path=?,snapshot_sha256=?,input_fingerprint=?,updated_at=? WHERE run_id=? AND phase IN ('created','scanning') AND status='running'", params![snapshot.path,snapshot.sha256,fingerprint,timestamp(now),id])?;
+        changed_one(changed, "RUN_INPUT_ALREADY_FROZEN")?;
+        insert_sources(&tx, id, sources)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn freeze_personal_plan(
+        &self,
+        materials: &RunRecord,
+        planned: &SnapshotRef,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
+        let changed = self.connection()?.execute(
+            "UPDATE report_runs SET snapshot_path=?1,snapshot_sha256=?2,input_fingerprint=?3,updated_at=?4
+             WHERE run_id=?5 AND phase='prepared' AND status='running'
+               AND snapshot_path=?6 AND snapshot_sha256=?7 AND input_fingerprint=?8
+               AND generation_id=?9 AND config_fingerprint=?10
+               AND NOT EXISTS (SELECT 1 FROM report_model_calls WHERE generation_id=report_runs.generation_id)",
+            params![planned.path, planned.sha256, fingerprint, timestamp(now), materials.run_id,
+                    materials.snapshot_sha256.as_deref().map(|sha| relative_path(&materials.run_id, "personal-materials", sha)),
+                    materials.snapshot_sha256, materials.input_fingerprint,
+                    materials.generation_id, materials.config_fingerprint],
+        )?;
+        changed_one(changed, "RUN_INPUT_ALREADY_FROZEN")
+    }
+
+    pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<RunRecord, ReportError> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute("UPDATE report_runs SET status='running',error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE NULL END,finished_at=NULL,updated_at=? WHERE run_id=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'", params![timestamp(now),id])?;
+        changed_one(changed, "RUN_NOT_RECOVERABLE")?;
+        tx.execute("UPDATE report_model_calls SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=? WHERE run_id=? AND status='reserved'", params![timestamp(now),id])?;
+        tx.commit()?;
+        self.get(id)
+    }
+
+    pub fn fail(
+        &self,
+        id: &str,
+        code: &str,
+        cancelled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
+        self.connection()?.execute("UPDATE report_runs SET status=?,error_code=?,updated_at=?,finished_at=? WHERE run_id=? AND status!='succeeded'", params![if cancelled {"cancelled"} else {"failed"},code,timestamp(now),timestamp(now),id])?;
+        Ok(())
+    }
+
+    pub fn recover_interrupted(
+        &self,
+        now: DateTime<Utc>,
+        _lock: &ReportLock,
+    ) -> Result<(), ReportError> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            &format!(
+                "UPDATE report_model_calls SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=?
+                 WHERE status='reserved' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_model_calls.run_id AND m.value='{PERSONAL_RUN_MARKER}')"
+            ),
+            [timestamp(now)],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE report_runs SET status='failed',error_code='RUN_INTERRUPTED',updated_at=?,finished_at=?
+                 WHERE status='running' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_runs.run_id AND m.value='{PERSONAL_RUN_MARKER}') AND (phase IN ('created','scanning') OR run_kind!='report')"
+            ),
+            params![timestamp(now), timestamp(now)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }

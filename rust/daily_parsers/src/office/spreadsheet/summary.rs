@@ -1,4 +1,4 @@
-use super::XlsxRow;
+use super::model::XlsxRow;
 use crate::contract::{ContentUnitKind, SourceRange};
 use std::collections::HashMap;
 

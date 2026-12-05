@@ -1,6 +1,6 @@
 //! Adapt the native scanner's bounded semantic excerpts to the personal report.
 //! Scan identities describe a frozen observation, never an archive version.
-use super::{input, App};
+use super::{app::App, input};
 use crate::{
     evidence::EvidencePermissions,
     infra::json::digest,

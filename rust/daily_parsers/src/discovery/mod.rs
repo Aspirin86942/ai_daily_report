@@ -1,7 +1,5 @@
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use glob::Pattern;
-use serde::{Deserialize, Deserializer, Serialize};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io;
@@ -10,9 +8,15 @@ use std::time::{Duration, Instant, SystemTimeError, UNIX_EPOCH};
 
 mod access;
 mod file_identity;
+mod filter;
 mod walk;
 use access::EntryAccess;
 pub use file_identity::file_identity_sha256;
+use filter::{contract_path_string, is_excluded_dir, matches_ignored_pattern, path_issue};
+pub use filter::{
+    normalize_contract_path_text, strip_verbatim_prefix, DiscoveredFileOut, DiscoveryIssue,
+    DiscoveryIssueKind, DiscoveryReport, DiscoveryRequest,
+};
 
 /// Metadata-only recheck before opening an admitted source's data stream.
 pub fn local_candidate_is_readable(path: &Path, root: &Path) -> bool {
@@ -23,62 +27,6 @@ pub fn local_candidate_is_readable(path: &Path, root: &Path) -> bool {
         .ok()
         .zip(fs::canonicalize(path).ok())
         .is_some_and(|(root, path)| path.starts_with(root))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DiscoveryRequest {
-    pub work_dir: PathBuf,
-    pub start_date: NaiveDate,
-    pub end_date: NaiveDate,
-    #[serde(default)]
-    pub window_start_utc: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub window_end_utc: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub follow_symlinks: bool,
-    pub allowed_extensions: Vec<String>,
-    pub ignored_patterns: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_path_list")]
-    pub excluded_dirs: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct DiscoveredFileOut {
-    pub file_identity: String,
-    pub path: String,
-    pub extension: String,
-    pub modified_at: String,
-    pub size_bytes: u64,
-    pub source_version: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryIssueKind {
-    Walk,
-    Metadata,
-    ModifiedTime,
-    Canonicalize,
-    AbsolutePath,
-    Alias,
-    LinkExcluded,
-    CloudUnavailable,
-    UnknownReparse,
-    OutsideRoot,
-    Budget,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct DiscoveryIssue {
-    pub kind: DiscoveryIssueKind,
-    pub path: Option<String>,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
-pub struct DiscoveryReport {
-    pub files: Vec<DiscoveredFileOut>,
-    pub issues: Vec<DiscoveryIssue>,
 }
 
 pub fn discover_files_with_diagnostics(request: &DiscoveryRequest) -> io::Result<DiscoveryReport> {
@@ -157,20 +105,20 @@ fn discover_files_report(
         let resolved_path = match fs::canonicalize(path) {
             Ok(value) => value,
             Err(error) => {
-                report.issues.push(path_issue(
+                report.record_issue(
                     DiscoveryIssueKind::Canonicalize,
                     path,
-                    format!("cannot canonicalize {}: {error}", path.display()),
-                ));
+                    format!("cannot canonicalize {}: {error}", path.display(),),
+                );
                 return Ok(());
             }
         };
         if !resolved_path.starts_with(&resolved_root) {
-            report.issues.push(path_issue(
+            report.record_issue(
                 DiscoveryIssueKind::OutsideRoot,
                 path,
                 "resolved candidate is outside work_dir".to_string(),
-            ));
+            );
             return Ok(());
         }
         check(&resolved_path)?;
@@ -187,11 +135,11 @@ fn discover_files_report(
         let (modified_local, mtime_ns) = match observed_file_time(&metadata) {
             Ok(value) => value,
             Err(error) => {
-                report.issues.push(path_issue(
+                report.record_issue(
                     DiscoveryIssueKind::ModifiedTime,
                     path,
-                    format!("cannot read modified time {}: {error}", path.display()),
-                ));
+                    format!("cannot read modified time {}: {error}", path.display(),),
+                );
                 return Ok(());
             }
         };
@@ -204,14 +152,14 @@ fn discover_files_report(
         let discovered_path = match absolute_discovered_path(path) {
             Ok(value) => value,
             Err(error) => {
-                report.issues.push(path_issue(
+                report.record_issue(
                     DiscoveryIssueKind::AbsolutePath,
                     path,
                     format!(
                         "cannot build absolute discovered path {}: {error}",
                         path.display()
                     ),
-                ));
+                );
                 return Ok(());
             }
         };
@@ -291,11 +239,11 @@ fn discover_files_report(
         if !keep_partial || error.kind() != io::ErrorKind::TimedOut {
             return Err(error);
         }
-        report.issues.push(path_issue(
+        report.record_issue(
             DiscoveryIssueKind::Budget,
             &request.work_dir,
             error.to_string(),
-        ));
+        );
     }
 
     report
@@ -309,14 +257,6 @@ fn discover_files_report(
             .then(left.message.cmp(&right.message))
     });
     Ok(report)
-}
-
-fn path_issue(kind: DiscoveryIssueKind, path: &Path, message: String) -> DiscoveryIssue {
-    DiscoveryIssue {
-        kind,
-        path: Some(contract_path_string(path)),
-        message,
-    }
 }
 
 fn read_candidate_metadata(
@@ -399,13 +339,6 @@ fn resolve_excluded_dirs(
         .collect()
 }
 
-fn deserialize_optional_path_list<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<Vec<PathBuf>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 fn is_within_date_range(
     modified_at: chrono::NaiveDateTime,
     start_date: NaiveDate,
@@ -454,39 +387,8 @@ fn absolute_discovered_path(path: &Path) -> io::Result<PathBuf> {
     Ok(std::env::current_dir()?.join(path))
 }
 
-fn contract_path_string(path: &Path) -> String {
-    #[cfg(windows)]
-    {
-        normalize_contract_path_text(path.to_string_lossy().as_ref())
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_string_lossy().into_owned()
-    }
-}
-
-pub fn strip_verbatim_prefix(text: &str) -> Cow<'_, str> {
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        Cow::Owned(format!(r"\\{rest}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        Cow::Borrowed(rest)
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
-pub fn normalize_contract_path_text(value: &str) -> String {
-    strip_verbatim_prefix(value).into_owned()
-}
-
 fn bootstrap_file_identity_from_text(resolved_path: &str) -> String {
     format!("bootstrap:{}", resolved_path.to_lowercase())
-}
-
-fn has_allowed_extension(file_name_lower: &str, allowed_extensions: &[String]) -> bool {
-    allowed_extensions
-        .iter()
-        .any(|extension| file_name_lower.ends_with(extension))
 }
 
 fn compile_patterns(patterns: &[String]) -> io::Result<Vec<Pattern>> {
@@ -533,22 +435,6 @@ pub fn archived_path_allowed(
                 &patterns,
             )
         }))
-}
-
-fn matches_ignored_pattern(file_name_lower: &str, patterns: &[Pattern]) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| pattern.matches(file_name_lower))
-}
-
-fn is_excluded_dir(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
-    if excluded_dirs.is_empty() {
-        return false;
-    }
-    let comparable = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    excluded_dirs
-        .iter()
-        .any(|excluded| comparable == *excluded || comparable.starts_with(excluded))
 }
 
 fn lower_extension(path: &Path) -> String {

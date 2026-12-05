@@ -1,10 +1,10 @@
-use super::summary::{xlsx_band_rows, xlsx_unidentified_numeric_rows, xlsx_window_summaries};
-use super::{
+use super::model::{
     applicable_unit, cell_ranges, column_name, exception, is_header_row, positioned_values, total,
     unit, PreviewSheet, XlsxBudget, XlsxRow,
 };
+use super::summary::{xlsx_band_rows, xlsx_unidentified_numeric_rows, xlsx_window_summaries};
 use crate::contract::{AuditTextBuilder, ContentUnitKind, MAX_RANGES_PER_UNIT};
-use crate::office::{escape_markdown_cell, OfficeContent};
+use crate::office::common::{escape_markdown_cell, OfficeContent};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -83,11 +83,33 @@ pub(super) fn render_workbook(
         budget.deadline - (wall_remaining / 4).min(std::time::Duration::from_millis(200));
     let prepare_until =
         select_until - (wall_remaining / 8).min(std::time::Duration::from_millis(100));
+    let mut limited = false;
+    let prepared = prepare_sheets(sheets, &mut builder, prepare_until, &mut limited);
+    let remaining = budget.max_chars.saturating_sub(title.chars().count());
+    let choices = select_rows(&prepared, remaining, select_until);
+    write_selected(
+        &mut builder,
+        &prepared,
+        choices,
+        budget.deadline,
+        &mut limited,
+    );
+    let (content, audit, truncated) = builder.finish();
+    (content, audit, truncated || limited)
+}
+
+type PreparedSheet = (String, Vec<XlsxRow>);
+
+fn prepare_sheets(
+    sheets: &[PreviewSheet],
+    builder: &mut AuditTextBuilder,
+    prepare_until: Instant,
+    truncated: &mut bool,
+) -> Vec<PreparedSheet> {
     let mut prepared = Vec::new();
-    let mut selection_truncated = false;
     for sheet in sheets {
         if Instant::now() >= prepare_until {
-            selection_truncated = true;
+            *truncated = true;
             break;
         }
         if sheet.rows.is_empty() {
@@ -98,6 +120,8 @@ pub(super) fn render_workbook(
         let positioned = sheet.columns.last().is_some_and(|col| *col > 12)
             || !sheet.columns.iter().copied().eq(1..=col_count);
         let header_index = sheet.rows.iter().position(|row| is_header_row(row));
+        let implicit_header = (sheet.rows.len() > 1)
+            .then(|| usize::from(sheet.rows[0].iter().any(|cell| unit(cell))));
         let labels = &sheet.rows[header_index.unwrap_or(0)];
         let identity_columns: Vec<_> = labels
             .iter()
@@ -113,7 +137,7 @@ pub(super) fn render_workbook(
         let mut unit_columns = Vec::new();
         for (index, row) in sheet.rows.iter().enumerate() {
             if Instant::now() >= prepare_until {
-                selection_truncated = true;
+                *truncated = true;
                 break;
             }
             let cells: Vec<_> = row.iter().map(|c| escape_markdown_cell(c)).collect();
@@ -142,7 +166,7 @@ pub(super) fn render_workbook(
                 format!("| {} |", cells.join(" | "))
             };
             let unit_line = cells.iter().any(|c| unit(c));
-            let formula_padding = sheet.formula_rows.contains(&sheet.row_numbers[index])
+            let formula_padding = sheet.formula_rows.contains(&number)
                 && !identity_columns.is_empty()
                 && identity_columns.iter().all(|column| {
                     cells
@@ -157,21 +181,9 @@ pub(super) fn render_workbook(
                 ContentUnitKind::Placeholder
             } else if unit_line {
                 ContentUnitKind::Unit
-            } else if is_header_row(&cells)
-                || header_index.is_some_and(|header| index < header)
-                || (sheet.rows.len() > 1
-                    && index
-                        == usize::from(
-                            sheet
-                                .rows
-                                .first()
-                                .is_some_and(|r| r.iter().any(|c| unit(c))),
-                        ))
-            {
+            } else if is_header_row(&cells) || metadata || implicit_header == Some(index) {
                 ContentUnitKind::TableHeader
-            } else if cells.iter().any(|c| total(c))
-                || sheet.total_rows.contains(&sheet.row_numbers[index])
-            {
+            } else if cells.iter().any(|c| total(c)) || sheet.total_rows.contains(&number) {
                 ContentUnitKind::Total
             } else {
                 ContentUnitKind::TableRow
@@ -251,9 +263,16 @@ pub(super) fn render_workbook(
         rendered.retain(|row| row.ranges.len() <= MAX_RANGES_PER_UNIT);
         prepared.push((heading, rendered));
     }
+    prepared
+}
+
+fn select_rows(
+    prepared: &[PreparedSheet],
+    mut remaining: usize,
+    select_until: Instant,
+) -> Vec<SheetSelection> {
     // All rows are already read within the physical limits. Share the rendering
     // budget across sheets before giving any sheet its remaining bulk rows.
-    let mut remaining = budget.max_chars.saturating_sub(title.chars().count());
     let mut choices: Vec<_> = prepared
         .iter()
         .map(|(h, rows)| SheetSelection::new(h, rows))
@@ -326,8 +345,18 @@ pub(super) fn render_workbook(
             break;
         }
     }
+    choices
+}
+
+fn write_selected(
+    builder: &mut AuditTextBuilder,
+    prepared: &[PreparedSheet],
+    choices: Vec<SheetSelection>,
+    deadline: Instant,
+    truncated: &mut bool,
+) {
     for ((heading, rows), choice) in prepared.iter().zip(choices) {
-        selection_truncated |= rows
+        *truncated |= rows
             .iter()
             .enumerate()
             .any(|(i, row)| !row.cells.is_empty() && !choice.selected.contains(&i));
@@ -336,8 +365,8 @@ pub(super) fn render_workbook(
         }
         builder.push(heading, ContentUnitKind::Heading, vec![]);
         for row in &choice.selected {
-            if Instant::now() >= budget.deadline {
-                selection_truncated = true;
+            if Instant::now() >= deadline {
+                *truncated = true;
                 break;
             }
             let row = &rows[*row];
@@ -347,8 +376,6 @@ pub(super) fn render_workbook(
             }
         }
     }
-    let (content, audit, truncated) = builder.finish();
-    (content, audit, truncated || selection_truncated)
 }
 
 #[cfg(test)]

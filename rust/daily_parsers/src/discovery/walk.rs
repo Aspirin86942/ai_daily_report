@@ -1,4 +1,14 @@
-use super::*;
+use super::access::{self, EntryAccess};
+use super::filter::{
+    has_allowed_extension, is_excluded_dir, matches_ignored_pattern, DiscoveryIssueKind,
+    DiscoveryReport, DiscoveryRequest,
+};
+use glob::Pattern;
+use std::{
+    fs::{self, Metadata},
+    io,
+    path::{Path, PathBuf},
+};
 
 pub(super) fn visit_files(
     request: &DiscoveryRequest,
@@ -26,19 +36,15 @@ pub(super) fn visit_files(
         let resolved = match fs::canonicalize(&dir) {
             Ok(path) if path.starts_with(root) => path,
             Ok(_) => {
-                report.issues.push(path_issue(
+                report.record_issue(
                     DiscoveryIssueKind::OutsideRoot,
                     &dir,
                     "directory is outside work_dir".into(),
-                ));
+                );
                 continue;
             }
             Err(error) => {
-                report.issues.push(path_issue(
-                    DiscoveryIssueKind::Walk,
-                    &dir,
-                    error.to_string(),
-                ));
+                report.record_issue(DiscoveryIssueKind::Walk, &dir, error.to_string());
                 continue;
             }
         };
@@ -48,11 +54,11 @@ pub(super) fn visit_files(
         }
         if request.follow_symlinks {
             if ancestors.contains(&resolved) {
-                report.issues.push(path_issue(
+                report.record_issue(
                     DiscoveryIssueKind::Walk,
                     &dir,
                     "directory link cycle".into(),
-                ));
+                );
                 continue;
             }
             ancestors.push(resolved.clone());
@@ -61,11 +67,7 @@ pub(super) fn visit_files(
         let mut entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
-                report.issues.push(path_issue(
-                    DiscoveryIssueKind::Walk,
-                    &dir,
-                    error.to_string(),
-                ));
+                report.record_issue(DiscoveryIssueKind::Walk, &dir, error.to_string());
                 continue;
             }
         };
@@ -75,11 +77,7 @@ pub(super) fn visit_files(
                 None => break,
                 Some(Ok(entry)) => entry,
                 Some(Err(error)) => {
-                    report.issues.push(path_issue(
-                        DiscoveryIssueKind::Walk,
-                        &dir,
-                        error.to_string(),
-                    ));
+                    report.record_issue(DiscoveryIssueKind::Walk, &dir, error.to_string());
                     continue;
                 }
             };
@@ -90,11 +88,7 @@ pub(super) fn visit_files(
             let kind = match entry.file_type() {
                 Ok(kind) => kind,
                 Err(error) => {
-                    report.issues.push(path_issue(
-                        DiscoveryIssueKind::Walk,
-                        &path,
-                        error.to_string(),
-                    ));
+                    report.record_issue(DiscoveryIssueKind::Walk, &path, error.to_string());
                     continue;
                 }
             };
@@ -143,11 +137,11 @@ pub(super) fn visit_files(
                                     visit(path, &meta, EntryAccess::Link, report)?
                                 }
                                 Ok(_) => {}
-                                Err(error) => report.issues.push(path_issue(
+                                Err(error) => report.record_issue(
                                     DiscoveryIssueKind::Metadata,
                                     &path,
                                     error.to_string(),
-                                )),
+                                ),
                             }
                             continue;
                         }
@@ -173,9 +167,7 @@ pub(super) fn visit_files(
                     "cannot inspect entry metadata",
                 ),
             };
-            report
-                .issues
-                .push(path_issue(issue.0, &path, issue.1.into()));
+            report.record_issue(issue.0, &path, issue.1.into());
         }
     }
     Ok(())

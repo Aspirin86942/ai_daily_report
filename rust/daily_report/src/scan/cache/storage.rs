@@ -1,12 +1,23 @@
-use super::*;
+use super::records::snapshot_hash;
+use super::types::{
+    check_time, invalid, BoundReference, CacheHits, CacheKey, EncodedEntry, EncodedSnapshot,
+    StoredSnapshot, MAX_BUSY_WAIT, MAX_CONTENT_BYTES, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
+};
+use crate::ReportError;
 use rusqlite::{config::DbConfig, ffi, params_from_iter, ErrorCode, Row, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 use std::{ffi::c_void, io::ErrorKind, ops::Deref};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x4144_5343;
 const LOOKUP_COLUMNS: &str =
     "c.file_id, c.source_guard, c.profile_hash, c.payload, c.record_sha256, c.last_access_day";
-pub(super) const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Database {
     connection: Connection,
@@ -260,14 +271,12 @@ pub(super) fn read_batch(
         "WITH wanted(file_id, source_guard, profile_hash) AS (VALUES {})
          SELECT {LOOKUP_COLUMNS}, c.parser_backend, c.content_sha256, c.source_sha256, c.content_text, 1
          FROM wanted CROSS JOIN parse_cache AS c USING (file_id, source_guard, profile_hash)
-         WHERE length(c.payload) <= {record_bytes} AND octet_length(c.content_text) <= {content_bytes}
+         WHERE length(c.payload) <= {MAX_RECORD_BYTES} AND octet_length(c.content_text) <= {MAX_CONTENT_BYTES}
          UNION ALL
          SELECT {LOOKUP_COLUMNS}, NULL, NULL, NULL, NULL, 0
          FROM wanted CROSS JOIN pdf_negative_cache AS c USING (file_id, source_guard, profile_hash)
-         WHERE length(c.payload) <= {record_bytes}",
+         WHERE length(c.payload) <= {MAX_RECORD_BYTES}",
         placeholders(keys.len()),
-        record_bytes = records::MAX_RECORD_BYTES,
-        content_bytes = records::MAX_CONTENT_BYTES,
     );
     refresh_timeout(connection, deadline)?;
     let mut statement = sql(deadline, connection.prepare_cached(&query))?;
@@ -286,7 +295,7 @@ pub(super) fn write_entries(
     tx: &Transaction<'_>,
     deadline: Instant,
     hits: &CacheHits,
-    entries: Vec<records::EncodedEntry>,
+    entries: Vec<EncodedEntry>,
     day: i64,
     now_ms: i64,
 ) -> Result<(), ReportError> {
@@ -387,7 +396,7 @@ pub(super) fn write_entries(
 pub(super) fn write_snapshot(
     tx: &Transaction<'_>,
     deadline: Instant,
-    snapshot: records::EncodedSnapshot,
+    snapshot: EncodedSnapshot,
     day: i64,
     now_ms: i64,
 ) -> Result<(), ReportError> {
@@ -516,4 +525,79 @@ pub(super) fn evict(
         prune_snapshots(tx, deadline)?;
     }
     Ok(())
+}
+
+pub(super) fn read_snapshot(
+    connection: &Connection,
+    deadline: Instant,
+    snapshot_key: &str,
+) -> Result<Option<StoredSnapshot>, ReportError> {
+    refresh_timeout(connection, deadline)?;
+    let row = sql(
+        deadline,
+        connection
+            .query_row(
+                "SELECT manifest, refs, record_sha256, last_access_day FROM scan_snapshots
+                     WHERE snapshot_key=?1 AND length(manifest) + octet_length(refs) <= ?2",
+                params![snapshot_key, MAX_SNAPSHOT_BYTES as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional(),
+    )?;
+    let Some((manifest, refs, record_sha256, access_day)) = row else {
+        return Ok(None);
+    };
+    let Some((origin, _)) = manifest.split_first_chunk::<8>() else {
+        return Ok(None);
+    };
+    let origin = u64::from_le_bytes(*origin);
+    if origin == 0 || snapshot_hash(snapshot_key, &manifest, &refs) != record_sha256 {
+        return Ok(None);
+    }
+    let Ok(references) = serde_json::from_str::<Vec<BoundReference>>(&refs) else {
+        return Ok(None);
+    };
+    Ok(Some(StoredSnapshot {
+        origin,
+        manifest,
+        references,
+        access_day,
+    }))
+}
+
+pub(super) fn touch_snapshots(
+    tx: &Transaction,
+    access_days: &HashMap<String, i64>,
+    day: i64,
+    deadline: Instant,
+) -> Result<(), ReportError> {
+    for (key, access) in access_days {
+        if *access < day {
+            refresh_timeout(tx, deadline)?;
+            sql(deadline, tx.execute(
+                    "UPDATE scan_snapshots SET last_access_day=?1 WHERE snapshot_key=?2 AND last_access_day<?1",
+                    params![day, key],
+                ))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_integrity(
+    connection: &Connection,
+    deadline: Instant,
+) -> Result<bool, ReportError> {
+    refresh_timeout(connection, deadline)?;
+    let status = sql(
+        deadline,
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)),
+    )?;
+    Ok(status == "ok")
 }

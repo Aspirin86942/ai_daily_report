@@ -1,4 +1,4 @@
-use super::sha256_hex;
+use crate::infra::json::digest;
 use daily_parsers::{
     discovery::{
         file_identity_sha256, local_candidate_is_readable, source_version_from_metadata,
@@ -122,7 +122,7 @@ pub(super) fn check_deadline(deadline: Instant) -> io::Result<()> {
 }
 
 pub(super) fn file_source_id(relative_path: &str) -> String {
-    format!("src_{}", sha256_hex(relative_path.as_bytes()))
+    format!("src_{}", digest(relative_path.as_bytes()))
 }
 
 #[cfg(windows)]

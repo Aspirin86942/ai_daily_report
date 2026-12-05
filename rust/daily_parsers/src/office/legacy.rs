@@ -1,6 +1,6 @@
+use super::common::{check_time, OfficeContent};
 use super::parts::{self, u16_at, u32_at, CheckedReader};
 use super::spreadsheet::{self, XlsxBudget};
-use super::{check_time, OfficeContent};
 use calamine::{Reader, Xls};
 use office_oxide::cfb::{CfbReader, EntryType};
 use std::io::{Cursor, Read, Seek};

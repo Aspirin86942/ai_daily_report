@@ -1,5 +1,6 @@
 use super::*;
 use crate::contract::WorkerLane;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 #[test]

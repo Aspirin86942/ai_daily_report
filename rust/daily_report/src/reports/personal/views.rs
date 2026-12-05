@@ -1,6 +1,6 @@
-use super::{source_label, EvidenceAttachment, PersonalReport};
+use super::types::{invalid, source_label, EvidenceAttachment, PersonalReport};
 use crate::{
-    reports::{environment, template_value},
+    reports::template::{environment, template_value},
     ReportError,
 };
 use serde_json::json;
@@ -46,14 +46,6 @@ impl PersonalReport {
         Ok(Some(EvidenceAttachment::new(
             self.render_view(template, true, "")?,
         )))
-    }
-
-    pub fn output_bytes(&self, markdown: &str) -> usize {
-        markdown.len()
-            + self
-                .evidence_attachment
-                .as_ref()
-                .map_or(0, |a| a.markdown.len())
     }
 
     /// A no-save preview has no files to link to, so carry its evidence inline.
@@ -109,11 +101,11 @@ impl PersonalReport {
             .collect::<Vec<_>>());
         let mut env = environment();
         env.add_template("personal", template)
-            .map_err(|_| super::invalid("个人日报模板无效"))?;
+            .map_err(|_| invalid("个人日报模板无效"))?;
         let body = env
             .get_template("personal")
             .and_then(|t| t.render(template_value(&value)))
-            .map_err(|_| super::invalid("个人日报排版失败"))?;
+            .map_err(|_| invalid("个人日报排版失败"))?;
         Ok(format!("{}\n", body.replace("\r\n", "\n").trim_end()))
     }
 }

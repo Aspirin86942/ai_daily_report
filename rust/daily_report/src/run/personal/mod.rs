@@ -1,8 +1,9 @@
+use daily_parsers::settings::ReportMode;
 mod input;
 mod legacy;
 mod transport;
 
-use super::{App, PERSONAL_APP_BUDGET, PERSONAL_WORK_BUDGET};
+use super::app::{path_text, repair_run, App, PERSONAL_APP_BUDGET, PERSONAL_WORK_BUDGET};
 use crate::{
     evidence::{denied_sources, permission_denied},
     infra::{
@@ -68,7 +69,7 @@ pub fn run(
     let save = request.save && !request.dry_run;
     if save && request.regeneration_reason.is_none() {
         if let Some(current) = app.store.current(&date)? {
-            let mut result = super::repair_run(app, &current.run_id, Utc::now())?;
+            let mut result = repair_run(app, &current.run_id, Utc::now())?;
             result.action = "existing".into();
             return Ok(result);
         }
@@ -163,7 +164,7 @@ pub fn resume_pending(
     started: Instant,
 ) -> Result<ReportOutcome, ReportError> {
     if pending.phase == RunPhase::DbCommitted {
-        return super::repair_run(app, &pending.run_id, Utc::now());
+        return repair_run(app, &pending.run_id, Utc::now());
     }
     app.store.resume(&pending.run_id, Utc::now())?;
     let result = snapshots(app).and_then(|store| {
@@ -301,7 +302,7 @@ fn finish_frozen(
         let publisher = Publisher::new(&app.config.paths.reports_dir, &app.store)?;
         let path = publisher.output_path(&report.date)?;
         app.store.stage_report(id,&StagedReport {
-            report:&value,markdown:&markdown,output_path:&super::path_text(&path)?,
+            report:&value,markdown:&markdown,output_path:&path_text(&path)?,
             publication_fingerprint:&fingerprint(&json!({"input":input.input_fingerprint,"report":value,"template":input.template}))?,
         },now)?;
         (
@@ -325,4 +326,20 @@ fn finish_frozen(
         action: action.into(),
         model_calls,
     })
+}
+
+pub fn run_report(request: ReportRequest, app: &App) -> Result<ReportOutcome, ReportError> {
+    if request.period.mode != ReportMode::Daily
+        || app.config.report.profile != crate::config::ReportProfile::Personal
+    {
+        return Err(ReportError::new(
+            "FEATURE_RETIRED",
+            "当前程序只生成个人日报",
+        ));
+    }
+    run(request, app, app.started)
+}
+
+pub fn run_daily(request: ReportRequest, app: &App) -> Result<ReportOutcome, ReportError> {
+    run_report(request, app)
 }

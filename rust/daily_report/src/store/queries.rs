@@ -1,5 +1,5 @@
-use super::{
-    query, search_revision_triggers, ReportTable, RunRecord, CURRENT_PERIOD_PREFIX,
+use super::core::{
+    query, search_revision_triggers, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX,
     PERSONAL_CALLS_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX,
     SEARCH_REVISION_KEYS,
 };
@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{
     params, Connection, OptionalExtension, Statement, Transaction, TransactionBehavior,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const VALID_PUBLISHED_SUMMARY_PREDICATE: &str =
@@ -480,5 +481,36 @@ impl ReportTable {
             "SELECT {}, raw_json FROM {} ORDER BY {}",
             self.key, self.name, self.key
         ))
+    }
+}
+
+impl Store {
+    pub fn get(&self, id: &str) -> Result<RunRecord, ReportError> {
+        read_run(&self.connection()?, id)
+    }
+
+    pub fn list_runs(&self, date: Option<&str>, limit: u32) -> Result<Vec<Value>, ReportError> {
+        query(&self.connection()?, "SELECT run_id,target_date,run_kind,phase,status,quality,error_code,created_at,updated_at FROM report_runs WHERE (? IS NULL OR target_date=?) ORDER BY created_at DESC,run_id LIMIT ?", params![date,date,limit.clamp(1,500)])
+    }
+
+    pub fn pending(&self, date: Option<&str>) -> Result<Vec<RunRecord>, ReportError> {
+        query(&self.connection()?, "SELECT * FROM report_runs WHERE run_kind='report' AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED' AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%' AND (? IS NULL OR target_date=?) ORDER BY CASE WHEN phase='db_committed' THEN 0 ELSE 1 END,created_at,run_id", params![date,date])?
+            .into_iter().map(|value| serde_json::from_value(value).map_err(Into::into)).collect()
+    }
+
+    pub fn calls(&self, id: &str) -> Result<Vec<Value>, ReportError> {
+        query(
+            &self.connection()?,
+            "SELECT * FROM report_model_calls WHERE run_id=? ORDER BY call_id",
+            [id],
+        )
+    }
+
+    pub fn successful_call(
+        &self,
+        generation_id: &str,
+        request_fingerprint: &str,
+    ) -> Result<Option<Value>, ReportError> {
+        Ok(query(&self.connection()?, "SELECT * FROM report_model_calls WHERE generation_id=? AND request_fingerprint=? AND status='succeeded' ORDER BY call_id DESC LIMIT 1", params![generation_id,request_fingerprint])?.into_iter().next())
     }
 }

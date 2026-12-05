@@ -406,7 +406,7 @@ fn single_source_of_truth_invariants() {
         .collect();
     assert_eq!(
         prefix_owners,
-        BTreeSet::from(["daily_parsers/src/discovery/mod.rs".to_owned()])
+        BTreeSet::from(["daily_parsers/src/discovery/filter.rs".to_owned()])
     );
     assert_only_in("\"reports.sqlite3\"", &["types.rs"]);
     assert_only_in("\"report_search.sqlite3\"", &["types.rs"]);

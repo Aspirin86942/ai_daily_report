@@ -1,4 +1,4 @@
-use super::invalid;
+use super::schema::{invalid, valid_endpoint_url, AppConfig};
 use crate::{
     infra::json::fingerprint,
     types::{shanghai, DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE},
@@ -8,18 +8,7 @@ use chrono::Utc;
 use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
 
-pub(crate) fn valid_endpoint_url(endpoint: &str) -> bool {
-    reqwest::Url::parse(endpoint).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
-}
-
-impl super::AppConfig {
+impl AppConfig {
     pub fn fingerprint(&self, recovery: bool) -> Result<String, ReportError> {
         fingerprint(&self.fingerprint_fields(recovery)?)
     }

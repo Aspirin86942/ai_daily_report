@@ -1,4 +1,4 @@
-use super::{check_time, ParseFailure, INVALID_OFFICE, OFFICE_CONTENT_MISSING_MESSAGE};
+use super::common::{check_time, ParseFailure, CONTENT_MISSING, INVALID_OFFICE};
 use quick_xml::events::{BytesStart, Event};
 use std::cell::Cell;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -261,10 +261,7 @@ pub(super) fn detect_format<R: Read + Seek>(
                 || name.starts_with("docProps/")
         })
     {
-        return Err(ParseFailure {
-            message: OFFICE_CONTENT_MISSING_MESSAGE,
-            ..INVALID_OFFICE
-        });
+        return Err(CONTENT_MISSING);
     }
     Err(INVALID_OFFICE)
 }

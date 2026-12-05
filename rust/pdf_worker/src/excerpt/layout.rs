@@ -1,4 +1,4 @@
-use super::{is_valid_text_char, lines};
+use super::text::{is_valid_text_char, lines};
 use crate::error::PdfError;
 use pdfium_render::prelude::*;
 

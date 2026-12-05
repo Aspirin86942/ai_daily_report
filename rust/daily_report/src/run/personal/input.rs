@@ -14,7 +14,7 @@ use crate::{
             DAILY_PROMPT, DAILY_RENDER_TEMPLATE, MAX_BODY_CHARS,
         },
     },
-    run::App,
+    run::app::App,
     snapshots::{SnapshotRef, SnapshotStore},
     store::{RunRecord, RunStatus},
     types::{RunContext, RunPhase},

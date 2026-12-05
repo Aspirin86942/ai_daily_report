@@ -1,11 +1,14 @@
-use super::{
-    cited_ids, compile_template, fragment, invalid,
-    material::{range_label, MaterialRenderer, MaterialView},
-    material_labels, source_label, too_large, validate_attachment_link, EvidenceAttachment,
-    PersonalReport, ATTACHMENT_REDUCED, MAX_OVERVIEW_CHARS, MAX_REPORT_BYTES,
+use super::material::{range_label, MaterialRenderer, MaterialView};
+use super::types::{
+    cited_ids, compile_template, fragment, invalid, material_labels, source_label, too_large,
+    validate_attachment_link, EvidenceAttachment, PersonalReport, ATTACHMENT_REDUCED,
+    MAX_OVERVIEW_CHARS, MAX_REPORT_BYTES,
 };
 use crate::{
-    reports::data::{CoverageGap, ReportSource},
+    reports::{
+        data::{CoverageGap, ReportSource},
+        template,
+    },
     ReportError,
 };
 use minijinja::{context, Template};
@@ -24,7 +27,7 @@ impl PersonalReport {
             return Err(invalid("详细日报需要格式 v6"));
         }
         self.validate_content()?;
-        let env = crate::reports::environment();
+        let env = template::environment();
         let template = compile_template(&env, template)?;
         let labels = material_labels(&self.sources);
         let mut attachment = self.render_detailed_attachment(&template, &labels)?;
@@ -138,7 +141,7 @@ impl PersonalReport {
             };
             let message =
                 format!("附件因字节上限省略了 {count} 块补充材料，按路径排列的范围为 {span}。");
-            let mut note = format!("\n{}\n", crate::reports::markdown_inline(&message));
+            let mut note = format!("\n{}\n", template::markdown_inline(&message));
             if end + note.len() > available {
                 note = format!(
                     "\n省略补充材料 {count} 块（{} 至 {}，按路径排列）。\n",
@@ -175,7 +178,7 @@ impl PersonalReport {
     }
 
     pub(super) fn detailed_body(&self, template: &str, link: &str) -> Result<String, ReportError> {
-        let env = crate::reports::environment();
+        let env = template::environment();
         let template = compile_template(&env, template)?;
         self.detailed_frame(
             &template,
@@ -216,7 +219,7 @@ impl PersonalReport {
         }
         fragment(
             template,
-            crate::reports::template_value(&json!({
+            template::template_value(&json!({
                 "section":"report", "evidence_only":evidence_only, "evidence_link":link, "date":self.date,
                 "selection":self.selection, "items":self.items, "overview":overview, "labels":labels, "quality":quality, "gaps":gaps,
             })),

@@ -1,11 +1,10 @@
 use super::{
     cache::{CacheKey, CacheQuery, PdfNegative, PdfObservation, PdfWindow},
-    config::MAX_PARSED_FILE_CHARS,
+    config::{DEFAULT_MAX_FILE_SIZE_BYTES, MAX_PARSED_FILE_CHARS},
     pdf::{PdfClient, PdfClientError},
-    sha256_hex,
     source_guard::{observe, source_changed, source_sha256, SourceGuard},
-    PARSER_CONTENT_IDENTITY,
 };
+use crate::infra::json::digest;
 use daily_parsers::{
     contract::{
         ClassifyResult, ClassifyStatus, ParseRequest, ParseResult, ParserBackend, ParserLimits,
@@ -18,6 +17,7 @@ use daily_parsers::{
         DiagnosticStage, ErrorCode, NormalizedScannerSettings, OfficeParseProfile, ParseStatus,
     },
     text::{self, LightTextError},
+    PARSER_CONTENT_IDENTITY,
 };
 use std::{
     io,
@@ -234,7 +234,7 @@ pub(super) fn query_for_window(
                 .expect("admitted source has a guard")
                 .sha256
                 .clone(),
-            profile_hash: sha256_hex(&fingerprint),
+            profile_hash: digest(&fingerprint),
         },
         pdf_window,
     }
@@ -242,8 +242,7 @@ pub(super) fn query_for_window(
 
 pub(super) fn inspection_query(query: &CacheQuery) -> CacheQuery {
     let mut query = query.clone();
-    query.key.profile_hash =
-        sha256_hex(format!("inspection/{}", query.key.profile_hash).as_bytes());
+    query.key.profile_hash = digest(format!("inspection/{}", query.key.profile_hash).as_bytes());
     query
 }
 
@@ -253,8 +252,6 @@ fn text_profile(profile: &NormalizedScannerSettings) -> daily_parsers::settings:
     text.excerpt_max_chars = text.excerpt_max_chars.min(MAX_PARSED_FILE_CHARS);
     text
 }
-
-const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * 1024 * 1024;
 
 pub(super) fn file_size_limit(
     profile: &NormalizedScannerSettings,

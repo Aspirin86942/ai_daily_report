@@ -6,7 +6,7 @@ use crate::{
     },
     processing_cache::check_deadline,
     reports::personal::Selection,
-    run::App,
+    run::app::App,
     ReportError,
 };
 use std::time::{Duration, Instant};

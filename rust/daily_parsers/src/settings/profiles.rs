@@ -1,4 +1,10 @@
-use super::*;
+use super::base::{
+    deserialize_optional_non_null, require_const, require_extension, require_non_empty,
+    require_range, validate_csv_encodings, validate_extension_timeouts, validate_label,
+    validate_values, PdfImageOcrSettings, ReportMode, Validate,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,22 +105,6 @@ pub fn default_csv_encodings() -> Vec<String> {
     vec!["utf-8".into(), "utf-8-sig".into()]
 }
 
-pub(super) fn validate_csv_encodings(encodings: &[String]) -> Result<(), String> {
-    let unique: std::collections::BTreeSet<_> = encodings.iter().collect();
-    if encodings.is_empty()
-        || encodings.len() > 3
-        || unique.len() != encodings.len()
-        || encodings
-            .iter()
-            .any(|value| !matches!(value.as_str(), "utf-8" | "utf-8-sig" | "gb18030"))
-    {
-        return Err(
-            "csv_encodings must be a unique explicit allowlist of utf-8, utf-8-sig, gb18030".into(),
-        );
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficeParseProfile {
@@ -173,32 +163,6 @@ fn legacy_pdf_selection_policy() -> String {
     "pdf_text_presence_v1".into()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PdfImageOcrSettings {
-    pub enabled: bool,
-    /// Scan-wide quota, shared by admission and refill waves.
-    pub max_files: u64,
-    pub max_pages: u64,
-}
-
-impl Default for PdfImageOcrSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_files: 1,
-            max_pages: 3,
-        }
-    }
-}
-
-impl Validate for PdfImageOcrSettings {
-    fn validate(&self) -> Result<(), String> {
-        require_range(self.max_files, 1, 32, "pdf_image_ocr.max_files")?;
-        require_range(self.max_pages, 1, 96, "pdf_image_ocr.max_pages")
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParseProfile {
@@ -219,16 +183,6 @@ fn default_cache_payload_version() -> u64 {
 }
 fn default_excerpt_policy_version() -> String {
     "fair_semantic_v1".into()
-}
-
-pub(super) fn validate_excerpt_priority_paths(paths: &[String]) -> Result<(), String> {
-    if paths.len() > 4096 {
-        return Err("excerpt_priority_paths contains too many items".into());
-    }
-    for path in paths {
-        require_relative_path(path, "excerpt_priority_paths")?;
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

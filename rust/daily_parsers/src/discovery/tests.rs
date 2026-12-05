@@ -1,4 +1,4 @@
-use super::*;
+use super::{filter::has_allowed_extension, *};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 #[test]

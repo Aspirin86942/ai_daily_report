@@ -1,4 +1,4 @@
-use super::{invalid, Paths, ReportProfile, ReportSettings};
+use super::schema::{invalid, AppConfig, Paths, ReportProfile, ReportSettings};
 use crate::{
     scan::{config::apply_personal_limits, pdf::PDF_WORKER_FILENAME},
     types::SCAN_CACHE_FILENAME,
@@ -185,7 +185,7 @@ fn take_scanner_path(
         .ok_or_else(|| invalid(&format!("scanner.{key}")))
 }
 
-impl super::AppConfig {
+impl AppConfig {
     pub fn load(program_dir: &Path, requested_dir: Option<&Path>) -> Result<Self, ReportError> {
         Self::load_with_env(program_dir, requested_dir, &std::env::vars().collect())
     }
@@ -210,119 +210,9 @@ impl super::AppConfig {
         effective_env.extend(env.clone());
         let env = &effective_env;
         let mut settings = merged_settings(&config_dir, env)?;
-        let legacy_key = settings["llm"]
-            .as_object_mut()
-            .ok_or_else(|| invalid("llm"))?
-            .remove("deepseek_api_key");
-        let provider = settings["llm"]["provider"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        settings["llm"]["provider"] = Value::String(provider.clone());
-        let credential_name = if provider == "deepseek" {
-            "DEEPSEEK_API_KEY"
-        } else {
-            "OPENAI_API_KEY"
-        };
-        let legacy_key = if provider == "deepseek" {
-            legacy_key.as_ref().and_then(Value::as_str)
-        } else {
-            None
-        };
-        let api_key = env
-            .get(credential_name)
-            .map(String::as_str)
-            .filter(|key| !key.trim().is_empty())
-            .or_else(|| settings["api"][credential_name.to_lowercase()].as_str())
-            .or(legacy_key)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let mut paths: Paths = section(&mut settings, "paths")?;
-        let mut report: ReportSettings = section(&mut settings, "report")?;
-        for path in [
-            &mut paths.work_dir,
-            &mut paths.data_dir,
-            &mut paths.reports_dir,
-            &mut paths.db_dir,
-            &mut paths.log_dir,
-            &mut report.notes_dir,
-        ] {
-            if path.as_os_str().is_empty() {
-                return Err(invalid("paths"));
-            }
-            *path = program_dir.join(&*path);
-        }
-        if let Some(install) = env
-            .get("DAILY_REPORT_INSTALL_ROOT")
-            .filter(|value| !value.trim().is_empty())
-        {
-            let install = Path::new(install);
-            if !install.is_absolute() {
-                return Err(invalid("DAILY_REPORT_INSTALL_ROOT"));
-            }
-            let shared = std::fs::canonicalize(install.join("shared"))
-                .map_err(|_| invalid("DAILY_REPORT_INSTALL_ROOT"))?;
-            if !config_dir.starts_with(&shared) {
-                return Err(invalid("DAILY_REPORT_CONFIG_DIR"));
-            }
-            for (name, destination) in [
-                ("DATA_DIR", &mut paths.data_dir),
-                ("REPORTS_DIR", &mut paths.reports_dir),
-                ("DB_DIR", &mut paths.db_dir),
-                ("LOG_DIR", &mut paths.log_dir),
-            ] {
-                let key = format!("DAILY_REPORT_{name}");
-                let path = Path::new(env.get(&key).ok_or_else(|| invalid(&key))?);
-                if !path.is_absolute() {
-                    return Err(invalid(&key));
-                }
-                let path = std::fs::canonicalize(path).map_err(|_| invalid(&key))?;
-                if !path.is_dir() || !path.starts_with(&shared) {
-                    return Err(invalid(&key));
-                }
-                *destination = path;
-            }
-        }
-        let mut scanner = settings["scanner"].take();
-        let scanner_map = scanner.as_object_mut().ok_or_else(|| invalid("scanner"))?;
-        for retired in [
-            "python_executable",
-            "python_worker_path",
-            "fallback_after_timeout",
-            "fallback_order",
-            "fallback_enabled",
-        ] {
-            if scanner_map.contains_key(retired) {
-                return Err(ReportError::new(
-                    "CONFIG_RETIRED_OPTION",
-                    format!("请移除 scanner.{retired}"),
-                ));
-            }
-        }
-        let cache_filename = SCAN_CACHE_FILENAME;
-        let index = take_scanner_path(
-            scanner_map,
-            "index_db_path",
-            &["scan_index_rust_v3.sqlite3", cache_filename],
-        )?
-        .map_or_else(
-            || paths.db_dir.join(cache_filename),
-            |path| path.with_file_name(cache_filename),
-        );
-        take_scanner_path(
-            scanner_map,
-            "office_worker_path",
-            &["ai-daily-office-parser.exe"],
-        )?;
-        take_scanner_path(
-            scanner_map,
-            "pdf_worker_path",
-            &["ai-daily-pdf-parser.exe", "ai-daily-pdf-worker.exe"],
-        )?;
-        let scanner: ScannerSettings =
-            serde_json::from_value(scanner).map_err(|_| invalid("scanner"))?;
+        let api_key = provider_key(&mut settings, env)?;
+        let (paths, report) = resolve_paths(&mut settings, &program_dir, &config_dir, env)?;
+        let (scanner, index) = scanner_settings(&mut settings, &paths.db_dir)?;
         // Old saved settings may contain quota options. They no longer affect execution.
         if let Some(recovery) = settings["recovery"].as_object_mut() {
             for key in [
@@ -367,26 +257,165 @@ impl super::AppConfig {
                 .to_owned(),
             api_key,
         };
-        for path in config
-            .archive
-            .roots
-            .iter_mut()
-            .chain(&mut config.archive.model_roots)
-        {
-            *path = program_dir.join(&*path);
-        }
-        if config.report.profile == ReportProfile::Personal {
-            config.archive.max_input_mib = config.archive.max_input_mib.min(50);
-            config.archive.max_output_mib = config.archive.max_output_mib.min(16);
-            config.recovery.run_budget_seconds = 300;
-            config.recovery.lock_wait_seconds = config.recovery.lock_wait_seconds.min(5.0);
-            config.recovery.model_workers = 1;
-            apply_personal_limits(&mut config.scanner);
-        }
+        config.apply_runtime_limits();
         config.validate()?;
         // Explicitly disabling the optional parser preserves frozen configuration identities.
         config.scanner.pdf_image_ocr = config.scanner.pdf_image_ocr.filter(|ocr| ocr.enabled);
         config.archive.validate()?;
         Ok(config)
     }
+
+    fn apply_runtime_limits(&mut self) {
+        for path in self
+            .archive
+            .roots
+            .iter_mut()
+            .chain(&mut self.archive.model_roots)
+        {
+            *path = self.program_dir.join(&*path);
+        }
+        if self.report.profile == ReportProfile::Personal {
+            self.archive.max_input_mib = self.archive.max_input_mib.min(50);
+            self.archive.max_output_mib = self.archive.max_output_mib.min(16);
+            self.recovery.run_budget_seconds = 300;
+            self.recovery.lock_wait_seconds = self.recovery.lock_wait_seconds.min(5.0);
+            self.recovery.model_workers = 1;
+            apply_personal_limits(&mut self.scanner);
+        }
+    }
+}
+
+fn provider_key(
+    settings: &mut Value,
+    env: &BTreeMap<String, String>,
+) -> Result<String, ReportError> {
+    let legacy_key = settings["llm"]
+        .as_object_mut()
+        .ok_or_else(|| invalid("llm"))?
+        .remove("deepseek_api_key");
+    let provider = settings["llm"]["provider"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    settings["llm"]["provider"] = Value::String(provider.clone());
+    let credential_name = if provider == "deepseek" {
+        "DEEPSEEK_API_KEY"
+    } else {
+        "OPENAI_API_KEY"
+    };
+    let legacy_key = if provider == "deepseek" {
+        legacy_key.as_ref().and_then(Value::as_str)
+    } else {
+        None
+    };
+    Ok(env
+        .get(credential_name)
+        .map(String::as_str)
+        .filter(|key| !key.trim().is_empty())
+        .or_else(|| settings["api"][credential_name.to_lowercase()].as_str())
+        .or(legacy_key)
+        .unwrap_or_default()
+        .trim()
+        .to_owned())
+}
+
+fn resolve_paths(
+    settings: &mut Value,
+    program_dir: &Path,
+    config_dir: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(Paths, ReportSettings), ReportError> {
+    let mut paths: Paths = section(settings, "paths")?;
+    let mut report: ReportSettings = section(settings, "report")?;
+    for path in [
+        &mut paths.work_dir,
+        &mut paths.data_dir,
+        &mut paths.reports_dir,
+        &mut paths.db_dir,
+        &mut paths.log_dir,
+        &mut report.notes_dir,
+    ] {
+        if path.as_os_str().is_empty() {
+            return Err(invalid("paths"));
+        }
+        *path = program_dir.join(&*path);
+    }
+    if let Some(install) = env
+        .get("DAILY_REPORT_INSTALL_ROOT")
+        .filter(|value| !value.trim().is_empty())
+    {
+        let install = Path::new(install);
+        if !install.is_absolute() {
+            return Err(invalid("DAILY_REPORT_INSTALL_ROOT"));
+        }
+        let shared = std::fs::canonicalize(install.join("shared"))
+            .map_err(|_| invalid("DAILY_REPORT_INSTALL_ROOT"))?;
+        if !config_dir.starts_with(&shared) {
+            return Err(invalid("DAILY_REPORT_CONFIG_DIR"));
+        }
+        for (name, destination) in [
+            ("DATA_DIR", &mut paths.data_dir),
+            ("REPORTS_DIR", &mut paths.reports_dir),
+            ("DB_DIR", &mut paths.db_dir),
+            ("LOG_DIR", &mut paths.log_dir),
+        ] {
+            let key = format!("DAILY_REPORT_{name}");
+            let path = Path::new(env.get(&key).ok_or_else(|| invalid(&key))?);
+            if !path.is_absolute() {
+                return Err(invalid(&key));
+            }
+            let path = std::fs::canonicalize(path).map_err(|_| invalid(&key))?;
+            if !path.is_dir() || !path.starts_with(&shared) {
+                return Err(invalid(&key));
+            }
+            *destination = path;
+        }
+    }
+    Ok((paths, report))
+}
+
+fn scanner_settings(
+    settings: &mut Value,
+    db_dir: &Path,
+) -> Result<(ScannerSettings, PathBuf), ReportError> {
+    let mut scanner = settings["scanner"].take();
+    let scanner_map = scanner.as_object_mut().ok_or_else(|| invalid("scanner"))?;
+    for retired in [
+        "python_executable",
+        "python_worker_path",
+        "fallback_after_timeout",
+        "fallback_order",
+        "fallback_enabled",
+    ] {
+        if scanner_map.contains_key(retired) {
+            return Err(ReportError::new(
+                "CONFIG_RETIRED_OPTION",
+                format!("请移除 scanner.{retired}"),
+            ));
+        }
+    }
+    let cache_filename = SCAN_CACHE_FILENAME;
+    let index = take_scanner_path(
+        scanner_map,
+        "index_db_path",
+        &["scan_index_rust_v3.sqlite3", cache_filename],
+    )?
+    .map_or_else(
+        || db_dir.join(cache_filename),
+        |path| path.with_file_name(cache_filename),
+    );
+    take_scanner_path(
+        scanner_map,
+        "office_worker_path",
+        &["ai-daily-office-parser.exe"],
+    )?;
+    take_scanner_path(
+        scanner_map,
+        "pdf_worker_path",
+        &["ai-daily-pdf-parser.exe", "ai-daily-pdf-worker.exe"],
+    )?;
+    let scanner: ScannerSettings =
+        serde_json::from_value(scanner).map_err(|_| invalid("scanner"))?;
+    Ok((scanner, index))
 }

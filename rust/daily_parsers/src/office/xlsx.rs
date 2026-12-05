@@ -1,10 +1,10 @@
 mod xml;
 
+use crate::office::common::OfficeContent;
 use crate::office::parts::PartBudget;
 use crate::office::spreadsheet::{
     probe_order, render_selection, SheetSample, XlsxBudget, DIRECTORY_LIMIT, MAX_SAMPLE_CELLS,
 };
-use crate::office::OfficeContent;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};

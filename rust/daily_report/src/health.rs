@@ -6,7 +6,7 @@ use crate::{
     infra::{
         fs::{display_path, optional_file_sha256, reject_redirects, write_atomic},
         json::read_frozen_report_json,
-        sqlite::{open_read_only, quick_check, quick_check_yielding, QuickCheckOutcome},
+        sqlite::{open_read_only, quick_check_yielding, QuickCheckOutcome},
     },
     publish::{daily_report_path, verify_attachment},
     store::queries::{
@@ -399,13 +399,8 @@ fn check_reports_db(
 }
 
 fn check_scan_index(config: &AppConfig) -> HealthCheck {
-    match open_read(&config.index_db_path) {
-        Ok(connection)
-            if quick_check(&connection)
-                && crate::scan::cache::verify_schema(&connection).is_ok() =>
-        {
-            HealthCheck::ok("SCAN_INDEX_INTEGRITY", "每日扫描索引完整性正常")
-        }
+    match crate::scan::cache::ScanCache::check_existing(&config.index_db_path) {
+        Ok(()) => HealthCheck::ok("SCAN_INDEX_INTEGRITY", "每日扫描索引完整性正常"),
         _ => HealthCheck::error(
             "SCAN_INDEX_INTEGRITY",
             "每日扫描索引不存在或完整性检查未通过",

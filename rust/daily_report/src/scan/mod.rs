@@ -5,15 +5,15 @@ mod evidence;
 mod parse;
 pub mod pdf;
 mod scheduler;
+mod snapshot;
+use snapshot::{snapshot_key, snapshot_manifest};
 mod source_guard;
 pub mod sources;
 #[cfg(test)]
 mod tests;
 
 use self::{
-    cache::{
-        CacheBatch, CacheKey, CacheReference, CacheSnapshot, CachedNegative, CachedParse, ScanCache,
-    },
+    cache::{CacheBatch, CachedNegative, CachedParse, ScanCache},
     parse::{Candidate, Completed, Outcome, PDF},
     pdf::{pdf_worker_identity, PdfClient},
     scheduler::Scheduler,
@@ -25,24 +25,21 @@ use daily_parsers::{
     discovery::{self, file_identity_sha256, DiscoveryIssueKind, DiscoveryRequest},
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
-        ParseStatus, RefillRoundAudit, ReportMode, ScannerSettings,
+        ReportMode, ScannerSettings,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    borrow::Cow,
     fs::File,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub use crate::infra::json::digest as sha256_hex;
 pub use daily_parsers::PARSER_CONTENT_IDENTITY;
 pub use evidence::{ScanResult, ScanStats};
 pub use sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile};
-
-const SNAPSHOT_POLICY: &str = "scan_snapshot_v4";
 
 pub type ScannerError = ReportError;
 
@@ -542,145 +539,6 @@ fn verify_pdf_identity(
         identity: identity.clone(),
     });
     Ok(identity)
-}
-
-fn snapshot_key(
-    request: &DiscoveryRequest,
-    profile: &NormalizedScannerSettings,
-    files: &[Candidate],
-    pdf_identity: Option<&str>,
-) -> Result<String, ScannerError> {
-    let candidates: Vec<_> = files
-        .iter()
-        .map(|file| {
-            (
-                &file.relative_path,
-                &file.file.file_identity,
-                &file.file.source_version,
-                file.guard.as_ref().map(|guard| (guard.kind, &guard.sha256)),
-            )
-        })
-        .collect();
-    let mut rules = profile.clone();
-    // Scheduling resources affect when work finishes, never which inputs are admitted.
-    rules.execution.max_workers = 1;
-    Ok(sha256_hex(&serde_json::to_vec(&(
-        SNAPSHOT_POLICY,
-        PARSER_CONTENT_IDENTITY,
-        pdf_identity,
-        &request.work_dir,
-        request.start_date,
-        request.end_date,
-        request.window_start_utc,
-        request.window_end_utc,
-        config::SnapshotRules(&rules),
-        candidates,
-    ))?))
-}
-
-// Keep the v4 JSON tuple and the eight-byte origin prefix readable by older packages.
-#[derive(PartialEq, Serialize, Deserialize)]
-struct SnapshotRow<'a>(
-    Cow<'a, str>,
-    ParseStatus,
-    Option<Cow<'a, str>>,
-    Option<Cow<'a, CacheKey>>,
-    Option<(u64, bool)>,
-);
-
-impl<'a> SnapshotRow<'a> {
-    fn new(file: &'a Candidate, complete: &'a Completed) -> Self {
-        Self(
-            Cow::Borrowed(&file.relative_path),
-            complete.outcome.status(),
-            complete.outcome.reason().map(Cow::Borrowed),
-            complete
-                .query
-                .as_ref()
-                .map(|query| Cow::Borrowed(&query.key)),
-            complete
-                .pdf
-                .as_ref()
-                .map(|pdf| (pdf.charged_pages, pdf.extraction_slot)),
-        )
-    }
-}
-
-type SnapshotManifest<'a> = (
-    Cow<'a, str>,
-    u64,
-    u64,
-    u64,
-    u64,
-    Cow<'a, [RefillRoundAudit]>,
-    Vec<SnapshotRow<'a>>,
-);
-
-fn snapshot_limits(profile: &NormalizedScannerSettings) -> [u64; 4] {
-    [
-        profile.max_candidate_files,
-        profile.max_pdf_text_extractions,
-        profile.max_total_pdf_classification_pages,
-        config::char_budget(profile),
-    ]
-}
-
-fn snapshot_reference(complete: &Completed) -> Option<(&CacheKey, bool)> {
-    let key = &complete.query.as_ref()?.key;
-    match complete.outcome {
-        Outcome::Parsed { .. } => Some((key, true)),
-        Outcome::Negative(_) => Some((key, false)),
-        _ => None,
-    }
-}
-
-fn snapshot_manifest(
-    files: &[Candidate],
-    profile: &NormalizedScannerSettings,
-    scheduler: &Scheduler<'_>,
-    key: String,
-) -> Result<Option<CacheSnapshot>, ScannerError> {
-    let mut rows = Vec::with_capacity(files.len());
-    let mut references = Vec::new();
-    for (file, complete) in files
-        .iter()
-        .flat_map(|file| file.results().map(move |complete| (file, complete)))
-    {
-        if matches!(complete.outcome, Outcome::Failed { .. })
-            || (matches!(complete.outcome, Outcome::Omitted(_)) && complete.pdf.is_some())
-        {
-            return Ok(None);
-        }
-        if let Some((key, parsed)) = snapshot_reference(complete) {
-            references.push(if parsed {
-                CacheReference::Parse(key.clone())
-            } else {
-                CacheReference::Negative(key.clone())
-            });
-        }
-        rows.push(SnapshotRow::new(file, complete));
-    }
-    let [files, extractions, pages, chars] = snapshot_limits(profile);
-    let plan: SnapshotManifest<'_> = (
-        Cow::Borrowed(SNAPSHOT_POLICY),
-        files,
-        extractions,
-        pages,
-        chars,
-        Cow::Borrowed(&scheduler.rounds),
-        rows,
-    );
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let origin = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1);
-    let mut manifest = origin.to_le_bytes().to_vec();
-    serde_json::to_writer(&mut manifest, &plan)?;
-    Ok(Some(CacheSnapshot {
-        key,
-        manifest,
-        references,
-    }))
 }
 
 fn warning(

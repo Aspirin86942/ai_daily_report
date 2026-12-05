@@ -1,6 +1,6 @@
 use super::*;
 use crate::contract::SourceRangeUnit;
-use crate::office::spreadsheet::is_header_row;
+use crate::office::spreadsheet::model::is_header_row;
 
 #[test]
 fn amount_series_keeps_each_value_with_its_own_person_months_and_rows() {

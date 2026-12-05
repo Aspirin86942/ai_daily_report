@@ -1,6 +1,6 @@
 use crate::{
     error::PdfError,
-    excerpt::{self, is_valid_text_char},
+    excerpt::{self, text::is_valid_text_char},
     source::{OpenSource, ReadState},
 };
 use daily_parsers::{

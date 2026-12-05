@@ -1,6 +1,9 @@
-use super::{fragment, invalid, PersonalReport};
+use super::types::{block_context, fragment, invalid, PersonalReport};
 use crate::{
-    reports::data::{EvidenceRef, ReportSource},
+    reports::{
+        data::{EvidenceRef, ReportSource},
+        template,
+    },
     ReportError,
 };
 use daily_parsers::contract::{SourceRange, SourceRangeUnit};
@@ -142,10 +145,10 @@ impl MaterialPart<'_> {
             None => format!(
                 "<a id=\"{}\"></a>\n<pre><code>{}</code></pre>",
                 self.anchor,
-                crate::reports::source_verbatim(self.text)
+                template::source_verbatim(self.text)
             ),
         };
-        block.contains(&literal) && block.contains(&crate::reports::markdown_inline(&self.range))
+        block.contains(&literal) && block.contains(&template::markdown_inline(&self.range))
     }
 }
 
@@ -213,29 +216,6 @@ pub(crate) fn context_visible(refs: &[EvidenceRef]) -> impl Fn(&str) -> bool + '
         .flat_map(|r| r.quote.lines().map(str::trim))
         .collect();
     move |text| !text.lines().all(|line| lines.contains(line.trim()))
-}
-
-#[derive(Deserialize)]
-pub(super) struct BlockContext<'a> {
-    text: &'a str,
-    #[serde(default)]
-    ranges: Vec<SourceRange>,
-}
-
-pub(super) fn block_context(source: &ReportSource) -> Result<Vec<BlockContext<'_>>, ReportError> {
-    let value = &source.coverage_limits["personal"]["context"];
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let contexts =
-        Vec::<BlockContext<'_>>::deserialize(value).map_err(|_| invalid("材料上下文格式无效"))?;
-    if contexts
-        .iter()
-        .any(|c| c.text.trim().is_empty() || c.ranges.iter().any(|r| r.validate().is_err()))
-    {
-        return Err(invalid("材料上下文的原文或位置无效"));
-    }
-    Ok(contexts)
 }
 
 fn merge_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {

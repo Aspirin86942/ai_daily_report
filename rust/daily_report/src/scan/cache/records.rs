@@ -1,16 +1,26 @@
-use super::*;
+use super::types::{
+    check_time, invalid, BoundReference, CacheBatch, CacheHits, CacheKey, CacheQuery,
+    CacheReference, CacheSnapshot, CachedNegative, CachedParse, EncodedEntry, EncodedSnapshot,
+    ParseColumns, ParseValue, PdfNegative, PdfObservation, PdfWindow, PreparedBatch,
+    MAX_CONTENT_BYTES, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
+};
 use crate::scan::config::MAX_PARSED_FILE_CHARS;
+use crate::{infra::json::valid_hash, ReportError};
 use daily_parsers::{
-    contract::{validate_selected_pages, ContentUnitKind, ParserBackend, OCR_RANGE_LABEL},
+    contract::{
+        validate_selected_pages, ContentUnitKind, ParseResult, ParserBackend, OCR_RANGE_LABEL,
+    },
     hex,
-    pdf_wire::validate_extraction_ranges,
+    pdf_wire::{validate_extraction_ranges, PdfNegativeKind},
     settings::{pdf_sample_pages, DiagnosticStage},
 };
 use rusqlite::Row;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-pub(super) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const MAX_CONTENT_BYTES: usize = MAX_PARSED_FILE_CHARS as usize * char::MAX.len_utf8();
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 impl CacheKey {
     fn valid(&self) -> bool {
@@ -170,20 +180,6 @@ struct NegativePayload {
     evidence: PdfNegative,
 }
 
-pub(super) struct ParseColumns {
-    pub(super) backend: &'static str,
-    pub(super) content_text: String,
-    pub(super) content_sha256: String,
-    pub(super) source_sha256: String,
-}
-
-pub(super) struct EncodedEntry {
-    pub(super) reference: CacheReference,
-    pub(super) payload: Vec<u8>,
-    pub(super) record_sha256: String,
-    pub(super) parse: Option<ParseColumns>,
-}
-
 impl EncodedEntry {
     pub(super) fn parsed(item: CachedParse) -> Result<Self, ReportError> {
         if !item.query.valid() || !valid_hash(&item.source_sha256) {
@@ -310,20 +306,6 @@ pub(super) fn read_negative(
     Ok(Some(payload.evidence))
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct BoundReference {
-    pub(super) reference: CacheReference,
-    pub(super) record_sha256: String,
-}
-
-#[derive(Default)]
-pub(super) struct PreparedBatch {
-    pub(super) hits: CacheHits,
-    pub(super) entries: Vec<EncodedEntry>,
-    pub(super) snapshot: Option<EncodedSnapshot>,
-}
-
 impl PreparedBatch {
     pub(super) fn new(batch: CacheBatch, deadline: Instant) -> Result<Self, ReportError> {
         let mut entries = Vec::with_capacity(batch.parsed.len() + batch.negatives.len());
@@ -353,13 +335,6 @@ impl PreparedBatch {
             snapshot,
         })
     }
-}
-
-pub(super) struct EncodedSnapshot {
-    pub(super) key: String,
-    pub(super) manifest: Vec<u8>,
-    pub(super) refs: String,
-    pub(super) fingerprint: String,
 }
 
 impl EncodedSnapshot {
@@ -402,7 +377,7 @@ impl EncodedSnapshot {
             });
         }
         let refs = serde_json::to_string(&bound)?;
-        if refs.len().saturating_add(snapshot.manifest.len()) > storage::MAX_SNAPSHOT_BYTES {
+        if refs.len().saturating_add(snapshot.manifest.len()) > MAX_SNAPSHOT_BYTES {
             return Ok(None);
         }
         let fingerprint = snapshot_hash(&snapshot.key, &snapshot.manifest, &refs);

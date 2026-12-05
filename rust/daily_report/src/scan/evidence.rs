@@ -3,9 +3,9 @@ use super::{
     config::char_budget,
     parse::{self, Candidate},
     scheduler::Scheduler,
-    sha256_hex,
     sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile},
 };
+use crate::infra::json::digest;
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{ClassifyStatus, ParserBackend, WorkerDiagnostic},
@@ -135,7 +135,7 @@ pub(super) fn assemble<const BENCHMARK: bool>(
             let ocr_pdf = file.ocr.as_ref().and_then(|complete| complete.pdf.as_ref());
             benchmark.push(ScanBenchFile {
                 input_chars: input.content_chars as u64,
-                content_sha256: sha256_hex(input.content.as_bytes()),
+                content_sha256: digest(input.content.as_bytes()),
                 parse_duration_ms: if parse_attempted
                     && status != ParseStatus::NotParsed
                     && !(completed.reused && completed.obtained().is_some())

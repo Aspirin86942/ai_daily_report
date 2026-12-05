@@ -1,13 +1,10 @@
-use super::profiles::{validate_csv_encodings, validate_excerpt_priority_paths};
-use super::*;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReportMode {
-    Daily,
-    Weekly,
-    Monthly,
-}
+use super::base::{
+    deserialize_optional_non_null, require_const, require_extension, require_range,
+    require_relative_path, validate_csv_encodings, validate_extension_timeouts, validate_label,
+    validate_values, PdfImageOcrSettings, Validate,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------
 // Scanner settings constants and the strict raw settings type. All leaves stay
@@ -125,4 +122,14 @@ impl Validate for ScannerSettings {
         }
         self.validate_limits()
     }
+}
+
+fn validate_excerpt_priority_paths(paths: &[String]) -> Result<(), String> {
+    if paths.len() > 4096 {
+        return Err("excerpt_priority_paths contains too many items".into());
+    }
+    for path in paths {
+        require_relative_path(path, "excerpt_priority_paths")?;
+    }
+    Ok(())
 }

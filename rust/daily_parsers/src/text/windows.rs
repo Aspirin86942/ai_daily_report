@@ -1,4 +1,4 @@
-use super::{check_time, text_segments, LightTextError, MAX_TEXT_WINDOW_BYTES};
+use super::common::{check_time, text_segments, LightTextError, MAX_TEXT_WINDOW_BYTES};
 use crate::contract::{SourceRange, SourceRangeUnit};
 use crate::settings::TextParseProfile;
 use std::fs::File;

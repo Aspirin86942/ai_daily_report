@@ -1,4 +1,4 @@
-use super::*;
+use serde::{Deserialize, Serialize};
 
 // Each public variant is listed once. Serde independently derives the wire spelling.
 macro_rules! diagnostic_enum {

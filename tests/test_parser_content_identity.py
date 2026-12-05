@@ -149,6 +149,8 @@ sha2.workspace = true
             "daily_report/src/infra/json.rs",
             "daily_report/src/infra/locking.rs",
             "daily_report/src/types.rs",
+            "daily_report/src/run/app.rs",
+            "daily_report/src/config/schema.rs",
             "daily_report/src/config/load.rs",
             "daily_report/src/config/validate.rs",
             "daily_report/src/config.defaults.json",

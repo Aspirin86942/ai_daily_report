@@ -1,7 +1,8 @@
-use super::{
-    check_time, column_label, is_attention_fact, markdown_separator, matches_label, text_segments,
-    LightTextError, LightTextWarning, RawExcerpt, Selection, TextOutcome,
+use super::common::{
+    check_time, column_label, is_attention_fact, label_value, markdown_separator, matches_label,
+    text_segments, LightTextError, LightTextWarning, Selection, TextOutcome,
 };
+use super::windows::RawExcerpt;
 use crate::contract::{
     AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
     MAX_RANGES_PER_UNIT,
@@ -33,11 +34,6 @@ impl Piece<'_> {
 }
 
 const UNIT_LABELS: &[&str] = &["单位", "金额单位", "数量单位", "unit", "units"];
-
-pub(super) fn label_value<'a>(text: &'a str, labels: &[&str]) -> Option<&'a str> {
-    let (key, value) = text.split_once([':', '：'])?;
-    matches_label(key.trim(), labels).then(|| value.trim())
-}
 
 fn declares_units(value: &str) -> bool {
     value
@@ -308,6 +304,20 @@ fn table_header(pieces: &[Piece<'_>], at: usize, page: usize) -> Option<(Range<u
     None
 }
 
+fn unit_prefix_end(pieces: &[Piece<'_>], pages: &[PageContext<'_>], index: usize) -> usize {
+    index
+        + pieces[index..]
+            .iter()
+            .enumerate()
+            .take_while(|(offset, p)| {
+                p.page == pieces[index].page
+                    && (p.text.is_empty()
+                        || Some(index + offset) == pages[p.page].unit_header
+                        || label_value(p.text, UNIT_LABELS).is_some())
+            })
+            .count()
+}
+
 fn candidates(
     all: &mut Vec<Candidate>,
     pieces: &[Piece<'_>],
@@ -333,17 +343,7 @@ fn candidates(
             continue;
         }
         if index >= units_end {
-            units_end = index
-                + pieces[index..]
-                    .iter()
-                    .enumerate()
-                    .take_while(|(offset, p)| {
-                        p.page == pieces[index].page
-                            && (p.text.is_empty()
-                                || Some(index + offset) == pages[p.page].unit_header
-                                || label_value(p.text, UNIT_LABELS).is_some())
-                    })
-                    .count();
+            units_end = unit_prefix_end(pieces, pages, index);
         }
         let columns = units_end;
         if let Some((header, separator)) = table_header(pieces, columns, pieces[index].page) {
@@ -470,6 +470,36 @@ fn candidates(
     Ok(bounded)
 }
 
+fn candidate_order(all: &mut [Candidate], parts: &[Vec<Piece<'_>>], log: bool) -> Vec<usize> {
+    let mut order: Vec<_> = (0..all.len())
+        .filter(|&i| all[i].kind != ContentUnitKind::Heading)
+        .collect();
+    if log {
+        order.reverse();
+    } else {
+        let mut body = order
+            .iter()
+            .copied()
+            .filter(|&i| !parts[all[i].window][all[i].rows.start].margin);
+        let first = body.next();
+        let last = body.next_back().or(first);
+        for i in first.into_iter().chain(last) {
+            all[i].rank = 0;
+        }
+        // Give a representative headed section near the middle an opportunity
+        // even when an early section has a long run of ordinary facts.
+        if let Some(&i) = order
+            .iter()
+            .filter(|&&i| all[i].heading.is_some_and(|h| h + 1 == i))
+            .min_by_key(|&&i| i.abs_diff(all.len() / 2))
+        {
+            all[i].rank = 0;
+        }
+        order.sort_by_key(|&i| (all[i].rank, Some(i) != last));
+    }
+    order
+}
+
 pub(super) fn audited_text(
     windows: &[RawExcerpt],
     max_chars: u64,
@@ -548,36 +578,7 @@ pub(super) fn audited_text(
     );
     if !selection.keep(0..all.len(), |i| all[i].cost) {
         bounded = true;
-        let mut order: Vec<_> = (0..all.len())
-            .filter(|&i| all[i].kind != ContentUnitKind::Heading)
-            .collect();
-        if log {
-            order.reverse();
-        } else {
-            let mut body = order
-                .iter()
-                .copied()
-                .filter(|&i| !parts[all[i].window][all[i].rows.start].margin);
-            let first = body.next();
-            let last = body.next_back().or(first);
-            if let Some(first) = first {
-                all[first].rank = 0;
-            }
-            if let Some(last) = last {
-                all[last].rank = 0;
-            }
-            // Give a representative headed section near the middle an opportunity
-            // even when an early section has a long run of ordinary facts.
-            if let Some(&i) = order
-                .iter()
-                .filter(|&&i| all[i].heading.is_some_and(|h| h + 1 == i))
-                .min_by_key(|&&i| i.abs_diff(all.len() / 2))
-            {
-                all[i].rank = 0;
-            }
-            order.sort_by_key(|&i| (all[i].rank, Some(i) != last));
-        }
-        for i in order {
+        for i in candidate_order(&mut all, &parts, log) {
             check_time(deadline)?;
             let required = std::iter::successors(Some(i), |&i| all[i].heading);
             selection.keep(required, |i| all[i].cost);

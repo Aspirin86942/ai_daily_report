@@ -1,4 +1,8 @@
-use super::*;
+use super::types::{
+    part_ranges, prose_segments, ranges_for, splittable_prose, AllocatedExcerpt, ExcerptInput,
+    Piece,
+};
+use daily_parsers::contract::{ContentUnit, ParsedContentAudit, SourceRange, SourceRangeUnit};
 use std::collections::HashSet;
 
 pub(crate) fn range_spans(ranges: &[SourceRange], unit: SourceRangeUnit) -> Vec<(u64, u64)> {
@@ -82,7 +86,11 @@ pub(in crate::scan) fn range_gaps(
     }
 }
 
-fn full_unit_starts(audit: &mut ParsedContentAudit, pieces: &[Piece], csv: bool) -> Vec<usize> {
+pub(super) fn full_unit_starts(
+    audit: &mut ParsedContentAudit,
+    pieces: &[Piece],
+    csv: bool,
+) -> Vec<usize> {
     let units = audit.content_units.as_deref().unwrap_or_default();
     let mut slots = 512usize.saturating_sub(units.len());
     let mut long = units.iter().filter(|u| splittable_prose(u)).count();
@@ -164,43 +172,30 @@ fn full_unit_starts(audit: &mut ParsedContentAudit, pieces: &[Piece], csv: bool)
     starts
 }
 
-pub(super) fn full_excerpt(item: &ExcerptInput) -> AllocatedExcerpt {
-    let pieces = pieces(item, false);
-    let blocks = bundles(item, &pieces, false);
-    if blocks.is_empty() {
-        return AllocatedExcerpt {
-            audit: item.evidence_audit.map(empty_audit),
-            ..Default::default()
+impl AllocatedExcerpt {
+    pub(super) fn finish(mut self, item: &ExcerptInput, truncated: bool) -> Self {
+        self.truncated = truncated;
+        if let Some(audit) = &mut self.audit {
+            self.units = audit.content_units.take();
+            self.read_ranges = audit.read_ranges.take();
         }
-        .finish(item, item.content_chars != 0);
-    }
-    let mut excerpt = AllocatedExcerpt {
-        text: item.content.to_owned(),
-        chars: item.content_chars,
-        audit: item.evidence_audit.cloned(),
-        ..Default::default()
-    };
-    if let Some(audit) = excerpt.audit.as_mut().filter(|a| a.content_units.is_some()) {
-        let starts = full_unit_starts(audit, &pieces, item.extension.eq_ignore_ascii_case(".csv"));
-        let mut begin = 0;
-        for block in blocks {
-            // Split oversized facts into separately citable sentences.
-            let last = block.facts.last().unwrap().source_index;
-            for end in starts[last] + 1..=starts[last + 1] {
-                excerpt.blocks.push(ExcerptBlock {
-                    end,
-                    inherited: block
-                        .context
-                        .iter()
-                        .map(|p| starts[p.source_index])
-                        .filter(|&i| i < begin)
-                        .collect(),
-                });
-                begin = end;
+        self.ranges = self.units.as_deref().map(ranges_for);
+        let emitted = self.ranges.as_deref();
+        self.omitted_ranges = omitted_text_ranges(item, truncated, emitted);
+        if truncated && self.omitted_ranges.is_empty() {
+            for range in item
+                .evidence_audit
+                .iter()
+                .flat_map(|audit| audit.content_units.iter().flatten())
+                .flat_map(|unit| &unit.ranges)
+            {
+                if !emitted.unwrap_or_default().contains(range)
+                    && !self.omitted_ranges.contains(range)
+                {
+                    self.omitted_ranges.push(range.clone());
+                }
             }
         }
-        // Trailing structural units or placeholders belong to the final block.
-        excerpt.blocks.last_mut().unwrap().end = audit.content_units.as_ref().unwrap().len();
+        self
     }
-    excerpt.finish(item, false)
 }

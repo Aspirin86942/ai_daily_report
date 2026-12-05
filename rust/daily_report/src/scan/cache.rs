@@ -1,186 +1,30 @@
 use crate::{
-    infra::{json::valid_hash, locking::ReportLock},
+    infra::{json::valid_hash, locking::ReportLock, sqlite::open_read_only},
     types::SCAN_CACHE_FILENAME,
     ReportError,
 };
-use daily_parsers::{
-    contract::{ParseResult, PdfPageAudit, WorkerDiagnostic},
-    pdf_wire::PdfNegativeKind,
-};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use rusqlite::{OpenFlags, TransactionBehavior};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 mod records;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod types;
 
-use records::{read_negative, read_parse, snapshot_hash, BoundReference, PreparedBatch};
+use records::{read_negative, read_parse};
 use storage::{refresh_timeout, sql};
+pub use types::*;
 
 pub const CACHE_FILENAME: &str = SCAN_CACHE_FILENAME;
 const MAX_CACHE_BYTES: u64 = 1 << 30;
-const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
 const LOCK_SCOPE: &str = "scan-cache-v4";
-
-pub(crate) fn verify_schema(connection: &Connection) -> Result<(), ReportError> {
-    storage::verify_schema(connection)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CacheKey {
-    pub file_id: String,
-    pub source_guard: String,
-    pub profile_hash: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PdfWindow {
-    pub max_pages: u64,
-    pub policy_version: String,
-    pub extract_max_pages: u64,
-    pub selected_pages: Option<Vec<u64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CacheQuery {
-    pub key: CacheKey,
-    pub pdf_window: Option<PdfWindow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PdfObservation {
-    pub page_count: u64,
-    pub pages: PdfPageAudit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PdfNegative {
-    NoText(PdfObservation),
-    Damaged(WorkerDiagnostic),
-    PasswordProtected(WorkerDiagnostic),
-}
-
-impl PdfNegative {
-    pub(super) fn kind(&self) -> PdfNegativeKind {
-        match self {
-            Self::NoText(_) => PdfNegativeKind::NoText,
-            Self::Damaged(_) => PdfNegativeKind::InvalidPdf,
-            Self::PasswordProtected(_) => PdfNegativeKind::Protected,
-        }
-    }
-}
-
-pub struct CachedParse {
-    pub query: CacheQuery,
-    pub result: ParseResult,
-    pub source_sha256: String,
-    pub pdf_observation: Option<PdfObservation>,
-}
-
-pub struct CachedNegative {
-    pub query: CacheQuery,
-    pub evidence: PdfNegative,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "key", rename_all = "snake_case")]
-pub enum CacheReference {
-    Parse(CacheKey),
-    Negative(CacheKey),
-}
-
-impl CacheReference {
-    fn key(&self) -> &CacheKey {
-        match self {
-            Self::Parse(key) | Self::Negative(key) => key,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CacheSnapshot {
-    pub key: String,
-    pub manifest: Vec<u8>,
-    pub references: Vec<CacheReference>,
-}
-
-pub(super) struct StoredSnapshot {
-    pub origin: u64,
-    pub manifest: Vec<u8>,
-    references: Vec<BoundReference>,
-    access_day: i64,
-}
-
-struct Hit {
-    record_sha256: String,
-    last_access_day: i64,
-    parsed: bool,
-    value: Option<CacheValue>,
-}
-
-pub(super) enum CacheValue {
-    Parsed(ParseValue),
-    Negative(PdfNegative),
-}
-
-pub(super) struct ParseValue {
-    pub result: Box<ParseResult>,
-    pub source_sha256: String,
-    pub observation: Option<PdfObservation>,
-}
-
-#[derive(Default)]
-pub struct CacheHits {
-    entries: HashMap<CacheKey, Hit>,
-    session: Option<Arc<()>>,
-}
-
-impl CacheHits {
-    pub(super) fn get(&self, key: &CacheKey) -> Option<&CacheValue> {
-        self.entries.get(key)?.value.as_ref()
-    }
-
-    pub(super) fn take(&mut self, key: &CacheKey) -> Option<CacheValue> {
-        self.entries.get_mut(key)?.value.take()
-    }
-
-    fn proof(&self, reference: &CacheReference) -> Option<&Hit> {
-        self.entries
-            .get(reference.key())
-            .filter(|hit| hit.parsed == matches!(reference, CacheReference::Parse(_)))
-    }
-
-    pub fn extend(&mut self, other: Self) {
-        match (&self.session, other.session) {
-            (None, session) => self.session = session,
-            (Some(left), Some(right)) if !Arc::ptr_eq(left, &right) => {
-                self.session = Some(Arc::new(()));
-            }
-            _ => {}
-        }
-        self.entries.extend(other.entries);
-    }
-}
-
-#[derive(Default)]
-pub struct CacheBatch {
-    pub hits: CacheHits,
-    pub parsed: Vec<CachedParse>,
-    pub negatives: Vec<CachedNegative>,
-    pub snapshot: Option<CacheSnapshot>,
-}
 
 pub struct ScanCache {
     // Close SQLite before releasing the filesystem lock.
@@ -194,6 +38,19 @@ pub struct ScanCache {
 }
 
 impl ScanCache {
+    pub(crate) fn check_existing(path: &Path) -> Result<(), ReportError> {
+        let connection = open_read_only(
+            path,
+            std::time::Duration::from_secs(5),
+            "HEALTH_PATH_REDIRECTED",
+            "HEALTH_DB_MISSING",
+        )?;
+        if !crate::infra::sqlite::quick_check(&connection) {
+            return Err(invalid("扫描缓存完整性检查失败"));
+        }
+        storage::verify_schema(&connection)
+    }
+
     pub fn open(cache_dir: &Path, deadline: Instant) -> Result<Self, ReportError> {
         let path = std::path::absolute(cache_dir)?.join(CACHE_FILENAME);
         check_time(deadline)?;
@@ -218,7 +75,7 @@ impl ScanCache {
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
                 cache.deadline,
             )?;
-            verify_schema(&connection)?;
+            storage::verify_schema(&connection)?;
             cache.connection = Some(connection);
         }
         check_time(cache.deadline)?;
@@ -231,7 +88,7 @@ impl ScanCache {
         if self.connection.is_some() {
             return Ok(());
         }
-        self.initialize_and_commit(
+        self.commit_prepared(
             PreparedBatch::default(),
             chrono::Utc::now().timestamp_millis(),
         )
@@ -311,44 +168,7 @@ impl ScanCache {
         let Some(connection) = self.connection.as_ref() else {
             return Ok(None);
         };
-        refresh_timeout(connection, deadline)?;
-        let row = sql(
-            deadline,
-            connection
-                .query_row(
-                    "SELECT manifest, refs, record_sha256, last_access_day FROM scan_snapshots
-                     WHERE snapshot_key=?1 AND length(manifest) + octet_length(refs) <= ?2",
-                    params![snapshot_key, storage::MAX_SNAPSHOT_BYTES as i64],
-                    |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    },
-                )
-                .optional(),
-        )?;
-        let Some((manifest, refs, record_sha256, access_day)) = row else {
-            return Ok(None);
-        };
-        let Some((origin, _)) = manifest.split_first_chunk::<8>() else {
-            return Ok(None);
-        };
-        let origin = u64::from_le_bytes(*origin);
-        if origin == 0 || snapshot_hash(snapshot_key, &manifest, &refs) != record_sha256 {
-            return Ok(None);
-        }
-        let Ok(references) = serde_json::from_str::<Vec<BoundReference>>(&refs) else {
-            return Ok(None);
-        };
-        Ok(Some(StoredSnapshot {
-            origin,
-            manifest,
-            references,
-            access_day,
-        }))
+        storage::read_snapshot(connection, deadline, snapshot_key)
     }
 
     pub(super) fn accept_snapshot<'a>(
@@ -386,7 +206,7 @@ impl ScanCache {
         self.commit_at(batch, chrono::Utc::now().timestamp_millis())
     }
 
-    fn commit_at(mut self, batch: CacheBatch, now_ms: i64) -> Result<(), ReportError> {
+    fn commit_at(self, batch: CacheBatch, now_ms: i64) -> Result<(), ReportError> {
         let deadline = self.deadline;
         check_time(deadline)?;
         self.verify_hits(&batch.hits)?;
@@ -401,37 +221,25 @@ impl ScanCache {
         if !has_entries && !touch {
             return Ok(());
         }
-        let batch = PreparedBatch::new(batch, deadline)?;
-        let Some(reader) = self.connection.take() else {
-            return self.initialize_and_commit(batch, now_ms);
-        };
-        drop(reader);
-        let connection =
-            storage::open(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, self.deadline)?;
-        self.write(connection, false, batch, now_ms)
+        self.commit_prepared(PreparedBatch::new(batch, deadline)?, now_ms)
     }
 
-    fn initialize_and_commit(self, batch: PreparedBatch, now_ms: i64) -> Result<(), ReportError> {
+    fn commit_prepared(mut self, batch: PreparedBatch, now_ms: i64) -> Result<(), ReportError> {
         let deadline = self.deadline;
-        check_time(deadline)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.path)?;
-        let connection =
-            storage::open(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, self.deadline)?;
-        storage::enable_wal(&connection, deadline)?;
-        self.write(connection, true, batch, now_ms)
-    }
-
-    fn write(
-        &self,
-        mut connection: storage::Database,
-        initialize: bool,
-        batch: PreparedBatch,
-        now_ms: i64,
-    ) -> Result<(), ReportError> {
-        let deadline = self.deadline;
+        // Release the reader before opening the writer. Only the first write creates the file.
+        let initialize = self.connection.take().is_none();
+        if initialize {
+            check_time(deadline)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.path)?;
+        }
+        let mut connection =
+            storage::open(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
+        if initialize {
+            storage::enable_wal(&connection, deadline)?;
+        }
         let day = now_ms.div_euclid(86_400_000);
         refresh_timeout(&connection, deadline)?;
         storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes / 2, deadline)?;
@@ -443,15 +251,7 @@ impl ScanCache {
             sql(deadline, tx.execute_batch(storage::SCHEMA))?;
         }
         storage::write_entries(&tx, deadline, &batch.hits, batch.entries, day, now_ms)?;
-        for (key, access) in &self.snapshot_access {
-            if *access < day {
-                refresh_timeout(&tx, deadline)?;
-                sql(deadline, tx.execute(
-                    "UPDATE scan_snapshots SET last_access_day=?1 WHERE snapshot_key=?2 AND last_access_day<?1",
-                    params![day, key],
-                ))?;
-            }
-        }
+        storage::touch_snapshots(&tx, &self.snapshot_access, day, deadline)?;
         if let Some(snapshot) = batch.snapshot {
             storage::write_snapshot(&tx, deadline, snapshot, day, now_ms)?;
         }
@@ -469,13 +269,10 @@ impl ScanCache {
             return Ok(());
         }
         let connection = storage::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, deadline)?;
-        verify_schema(&connection)?;
-        refresh_timeout(&connection, deadline)?;
-        let status = sql(
-            deadline,
-            connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)),
-        )?;
-        if status != "ok" || storage::disk_len(&path)? > MAX_CACHE_BYTES {
+        storage::verify_schema(&connection)?;
+        if !storage::check_integrity(&connection, deadline)?
+            || storage::disk_len(&path)? > MAX_CACHE_BYTES
+        {
             return Err(invalid("扫描缓存完整性或大小检查失败"));
         }
         Ok(())
@@ -515,19 +312,4 @@ impl ScanCache {
         }
         Ok(())
     }
-}
-
-fn check_time(deadline: Instant) -> Result<(), ReportError> {
-    if Instant::now() >= deadline {
-        Err(ReportError::new(
-            "SCAN_CACHE_DEADLINE",
-            "扫描缓存收尾已到截止时间",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-fn invalid(message: &'static str) -> ReportError {
-    ReportError::new("SCAN_CACHE_INVALID", message)
 }

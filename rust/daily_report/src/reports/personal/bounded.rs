@@ -1,10 +1,9 @@
-use super::{
-    compile_template, fragment, invalid,
-    material::{MaterialRenderer, MaterialView},
-    material_labels, too_large, validate_attachment_link, EvidenceAttachment, PersonalItem,
-    PersonalReport, MAX_BODY_CHARS, MAX_REPORT_BYTES,
+use super::material::{MaterialRenderer, MaterialView};
+use super::types::{
+    compile_template, fragment, invalid, material_labels, too_large, validate_attachment_link,
+    EvidenceAttachment, PersonalItem, PersonalReport, MAX_BODY_CHARS, MAX_REPORT_BYTES,
 };
-use crate::ReportError;
+use crate::{reports::template, ReportError};
 use minijinja::{context, Template};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -18,15 +17,15 @@ pub(crate) fn bounded_body(
 ) -> Result<String, ReportError> {
     let body = fragment(
         template,
-        crate::reports::template_value(&json!({
+        template::template_value(&json!({
             "section":"body", "items":items, "labels":labels,
             "evidence_link":link, "no_changes":no_changes,
         })),
     )?;
     if body.trim().is_empty()
         || items.iter().any(|item| {
-            !body.contains(&crate::reports::markdown_inline(&item.title))
-                || !body.contains(&crate::reports::markdown_lines(&item.text))
+            !body.contains(&template::markdown_inline(&item.title))
+                || !body.contains(&template::markdown_lines(&item.text))
                 || item.source_ids.iter().any(|id| {
                     labels.get(id).is_none_or(|label| {
                         !body.contains(&format!("[{label}]({link}#{})", label.to_ascii_lowercase()))
@@ -45,11 +44,11 @@ impl PersonalReport {
         template: &str,
     ) -> Result<EvidenceAttachment, ReportError> {
         self.validate_content()?;
-        let env = crate::reports::environment();
+        let env = template::environment();
         let render = compile_template(&env, template)?;
         let mut markdown = fragment(
             &render,
-            crate::reports::template_value(&json!({
+            template::template_value(&json!({
                 "section":"evidence", "date": self.date, "selection":self.selection, "gaps":self.gaps,
             })),
         )?;
@@ -99,7 +98,7 @@ impl PersonalReport {
         } else {
             attachment.link(&self.date)
         };
-        let env = crate::reports::environment();
+        let env = template::environment();
         let render = compile_template(&env, template)?;
         let (header, entry) =
             self.bounded_wrappers(&render, if preview { "#personal-evidence" } else { &link })?;
@@ -290,7 +289,7 @@ mod tests {
         assert!(attachment.markdown.len() < MAX_REPORT_BYTES);
         let full_header = format!(
             "<pre><code>{}</code></pre>",
-            crate::reports::source_verbatim(&header)
+            crate::reports::template::source_verbatim(&header)
         );
         assert_eq!(attachment.markdown.matches(&full_header).count(), 1);
         assert_eq!(

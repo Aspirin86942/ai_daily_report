@@ -3,10 +3,9 @@ use super::{
     allocation::range_gaps,
     config::{char_budget, MAX_PARSED_FILE_CHARS},
     parse::{self, Candidate, Completed, Outcome},
-    sha256_hex,
     source_guard::file_source_id,
-    PARSER_CONTENT_IDENTITY,
 };
+use crate::infra::json::digest;
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{
@@ -17,6 +16,7 @@ use daily_parsers::{
     settings::{
         Diagnostic, ErrorCode, NormalizedScannerSettings, ParseStatus, PdfPageAudit, OCR_BACKEND,
     },
+    PARSER_CONTENT_IDENTITY,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -214,7 +214,7 @@ impl ScannedFile {
             raw_sha256: parsed
                 .filter(|_| !excerpt.text.is_empty())
                 .map(|(_, hash)| hash.clone()),
-            excerpt_sha256: sha256_hex(excerpt.text.as_bytes()),
+            excerpt_sha256: digest(excerpt.text.as_bytes()),
             reason,
             max_file_size_bytes: (reason == Some("file_size_policy"))
                 .then(|| parse::file_size_limit(profile, file.backend)),

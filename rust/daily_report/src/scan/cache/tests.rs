@@ -3,6 +3,9 @@ use daily_parsers::contract::{
     ContentUnit, ContentUnitKind, ParsedContentAudit, ParserBackend, PdfPageObservation,
     SourceRange, SourceRangeUnit,
 };
+use daily_parsers::contract::{ParseResult, PdfPageAudit, WorkerDiagnostic};
+use rusqlite::Connection;
+use std::time::Duration;
 
 fn parsed_value<'a>(hits: &'a CacheHits, key: &CacheKey) -> &'a ParseValue {
     match hits.get(key).unwrap() {
@@ -494,8 +497,7 @@ fn pdf_negative_cache_requires_the_matching_native_parse_diagnostic() {
         (PdfNegative::Damaged as fn(_) -> _, &damaged, &protected),
         (PdfNegative::PasswordProtected, &protected, &damaged),
     ] {
-        let encode =
-            |error| records::EncodedEntry::negative(negative(key("legacy-pdf"), variant(error)));
+        let encode = |error| EncodedEntry::negative(negative(key("legacy-pdf"), variant(error)));
         assert!(encode(valid.clone()).is_ok());
         assert!(encode(WorkerDiagnostic {
             file_path: Some("old.pdf".into()),
@@ -684,7 +686,10 @@ fn matching_version_and_application_id_do_not_bypass_schema_check() {
     let sql = direct(dir);
     sql.execute("DROP INDEX parse_cache_written", []).unwrap();
     let before = fs::read(dir.join(format!("{CACHE_FILENAME}-wal"))).unwrap();
-    assert_eq!(verify_schema(&sql).unwrap_err().code, "SCAN_CACHE_SCHEMA");
+    assert_eq!(
+        storage::verify_schema(&sql).unwrap_err().code,
+        "SCAN_CACHE_SCHEMA"
+    );
     assert_eq!(
         ScanCache::open(dir, deadline()).err().unwrap().code,
         "SCAN_CACHE_SCHEMA"
@@ -703,7 +708,7 @@ fn initializes_empty_schema_only_on_explicit_request() {
     assert!(!dir.join(CACHE_FILENAME).exists());
     open(dir).initialize().unwrap();
     let sql = direct(dir);
-    verify_schema(&sql).unwrap();
+    storage::verify_schema(&sql).unwrap();
     let data: (i64, i64) = sql.query_row(
         "SELECT count(*),sum(strict AND wr) FROM pragma_table_list WHERE name NOT GLOB 'sqlite_*'",
         [], |row| Ok((row.get(0)?, row.get(1)?)),

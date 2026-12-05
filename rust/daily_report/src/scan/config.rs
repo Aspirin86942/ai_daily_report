@@ -11,7 +11,8 @@ const DEFAULT_ALLOWED_EXTENSIONS: &[&str] = &[
     ".xlsx", ".xls", ".pptx", ".pdf", ".txt", ".md", ".docx", ".csv", ".json", ".log",
 ];
 const DEFAULT_IGNORED_PATTERNS: &[&str] = &["~$*", "*.tmp"];
-const MIB: u64 = 1024 * 1024;
+pub(super) const MIB: u64 = 1024 * 1024;
+pub(super) const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * MIB;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
 const MAX_SCAN_DEADLINE_MS: u64 = 120_000;
 pub(super) const MAX_PARSED_FILE_CHARS: u64 = 60_000;
@@ -59,7 +60,9 @@ pub fn normalize_scanner_settings(
     let document_excerpt_max_chars = raw.document_excerpt_max_chars.unwrap_or(text_max_chars);
     let default_head_bytes = raw.direct_text_max_bytes.unwrap_or(262_144);
     let global_max_chars = raw.context_max_chars.unwrap_or(500_000);
-    let max_file_size_bytes = raw.max_file_size_mb.unwrap_or(50) * MIB;
+    let max_file_size_bytes = raw
+        .max_file_size_mb
+        .map_or(DEFAULT_MAX_FILE_SIZE_BYTES, |size| size * MIB);
 
     let settings = NormalizedScannerSettings {
         report_mode,
@@ -246,7 +249,7 @@ mod tests {
         // Captured from the settings element of the v4 snapshot key at 244ebd7.
         assert_eq!(bytes.len(), 1793);
         assert_eq!(
-            crate::scan::sha256_hex(&bytes),
+            crate::infra::json::digest(&bytes),
             "d00dcb35660e8c41541675a62838798469a9dffa9086258815c30369f671404f"
         );
     }

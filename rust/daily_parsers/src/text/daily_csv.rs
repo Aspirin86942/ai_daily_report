@@ -1,11 +1,16 @@
-use super::{
-    audited_text, check_time, column_label, format_csv_row, is_attention_fact, matches_label,
-    parse_csv, preview_metadata, AuditTextBuilder, ContentUnitKind, LightTextError,
-    LightTextWarning, RawExcerpt, Selection, SourceRange, SourceRangeUnit, TextOutcome,
-    LEGACY_CSV_FIELD_SIZE_LIMIT,
+use super::common::{
+    check_time, column_label, is_attention_fact, matches_label, preview_metadata, LightTextError,
+    LightTextWarning, Selection, TextOutcome,
 };
-use crate::contract::{MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT, MAX_READ_RANGES};
+use super::daily_text::audited_text;
+use super::windows::RawExcerpt;
+use crate::contract::{
+    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
+    MAX_RANGES_PER_UNIT, MAX_READ_RANGES,
+};
 use std::time::Instant;
+
+const LEGACY_CSV_FIELD_SIZE_LIMIT: usize = 131_072;
 
 struct Record {
     text: String,
@@ -327,4 +332,139 @@ fn write_records(
         builder.push(&text, kind, ranges);
         cursor = end;
     }
+}
+
+fn format_csv_row(row: &[String]) -> String {
+    row.iter()
+        .map(|cell| cell.trim())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+enum CsvToken {
+    Value(char),
+    FieldEnd,
+    RowEnd,
+    Invalid,
+}
+
+// Report each token's byte end. Both window selection and field decoding must agree on
+// literal quotes, escaped quotes, quoted newlines and CRLF.
+fn csv_tokens(input: &str) -> impl Iterator<Item = (usize, CsvToken)> + '_ {
+    #[derive(PartialEq)]
+    enum Field {
+        Start,
+        Unquoted,
+        Quoted,
+        Closed,
+    }
+    let mut state = Field::Start;
+    let mut chars = input.chars();
+    std::iter::from_fn(move || loop {
+        let Some(ch) = chars.next() else {
+            return (std::mem::replace(&mut state, Field::Start) == Field::Quoted)
+                .then_some((input.len(), CsvToken::Invalid));
+        };
+        let token = match ch {
+            '"' if state == Field::Start => {
+                state = Field::Quoted;
+                continue;
+            }
+            '"' if state == Field::Quoted => {
+                if !chars.as_str().starts_with('"') {
+                    state = Field::Closed;
+                    continue;
+                }
+                chars.next();
+                CsvToken::Value('"')
+            }
+            _ if state == Field::Quoted => CsvToken::Value(ch),
+            ',' => {
+                state = Field::Start;
+                CsvToken::FieldEnd
+            }
+            '\r' if !chars.as_str().starts_with('\n') => {
+                state = Field::Unquoted;
+                CsvToken::Invalid
+            }
+            '\r' | '\n' => {
+                if ch == '\r' {
+                    chars.next();
+                }
+                state = Field::Start;
+                CsvToken::RowEnd
+            }
+            _ if state == Field::Closed => {
+                state = Field::Unquoted;
+                CsvToken::Invalid
+            }
+            _ => {
+                state = Field::Unquoted;
+                CsvToken::Value(ch)
+            }
+        };
+        return Some((input.len() - chars.as_str().len(), token));
+    })
+}
+
+pub(super) fn parse_csv(
+    input: &str,
+    limit: usize,
+    partial: bool,
+    deadline: Option<Instant>,
+) -> Result<Vec<Vec<String>>, LightTextError> {
+    // A discarded tail can contain millions of separators. Find its boundary without
+    // allocating fields or rejecting errors in that unfinished logical record.
+    let input = if partial {
+        let mut end = 0;
+        for (index, (position, token)) in csv_tokens(input).enumerate() {
+            if index % 8192 == 0 {
+                check_time(deadline)?;
+            }
+            if matches!(token, CsvToken::RowEnd) {
+                end = position;
+            }
+        }
+        &input[..end]
+    } else {
+        input
+    };
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut field_chars = 0;
+    let mut row_start = 0;
+    let mut fields = 0;
+    for (index, (end, token)) in csv_tokens(input).enumerate() {
+        if index % 8192 == 0 {
+            check_time(deadline)?;
+        }
+        match token {
+            CsvToken::Value(ch) if field_chars < limit => {
+                field.push(ch);
+                field_chars += 1;
+            }
+            CsvToken::Invalid | CsvToken::Value(_) => return Err(LightTextError::DecodeFailed),
+            CsvToken::FieldEnd | CsvToken::RowEnd => {
+                fields += 1;
+                if fields > 65_536 || rows.len() >= 16_384 || row.len() >= 1024 {
+                    return Err(LightTextError::DecodeFailed);
+                }
+                row.push(std::mem::take(&mut field));
+                field_chars = 0;
+                if matches!(token, CsvToken::RowEnd) {
+                    rows.push(std::mem::take(&mut row));
+                    row_start = end;
+                }
+            }
+        }
+    }
+    if row_start < input.len() {
+        if row.len() >= 1024 || rows.len() >= 16_384 || fields >= 65_536 {
+            return Err(LightTextError::DecodeFailed);
+        }
+        row.push(field);
+        rows.push(row);
+    }
+    Ok(rows)
 }

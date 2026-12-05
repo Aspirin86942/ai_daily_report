@@ -1,5 +1,6 @@
 mod captions;
 mod charts;
+mod common;
 mod compound;
 mod documents;
 mod legacy;
@@ -8,57 +9,20 @@ mod parts;
 mod spreadsheet;
 mod xlsx;
 
-use crate::contract::{
-    AuditTextBuilder, ParseRequest, ParseResult, ParsedContentAudit, ParserBackend,
-    WorkerDiagnostic, OFFICE_CONTENT_MISSING_MESSAGE,
-};
+use crate::contract::{ParseRequest, ParseResult, ParserBackend, WorkerDiagnostic};
 use crate::discovery::source_version_from_metadata;
 use crate::settings::{DiagnosticStage, ErrorCode, OfficeParseProfile};
+use common::{
+    check_time, OfficeContent, OfficeInput, ParseFailure, INVALID_OFFICE, READ_FAILED,
+    SOURCE_CHANGED, TIMED_OUT, TOO_LARGE,
+};
 use parts::{CheckedReader, PartBudget};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek};
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const MAX_XLSX_FILE_BYTES: u64 = 200 * 1024 * 1024;
-type OfficeContent = (String, ParsedContentAudit, bool);
-
-struct OfficeInput<'a> {
-    limits: &'a OfficeParseProfile,
-    deadline: Instant,
-}
-
-struct ParseFailure {
-    code: &'static str,
-    message: &'static str,
-    retryable: bool,
-}
-
-const INVALID_OFFICE: ParseFailure = ParseFailure {
-    code: ErrorCode::ParserFailed.as_str(),
-    message: "Office format or structure is invalid or exceeds the parser resource limit",
-    retryable: false,
-};
-const TIMED_OUT: ParseFailure = ParseFailure {
-    code: ErrorCode::ParserTimeout.as_str(),
-    message: "Office parsing reached its deadline",
-    retryable: true,
-};
-const TOO_LARGE: ParseFailure = ParseFailure {
-    code: ErrorCode::FileTooLarge.as_str(),
-    message: "file exceeds the Office size limit",
-    retryable: false,
-};
-const SOURCE_CHANGED: ParseFailure = ParseFailure {
-    code: ErrorCode::SourceVersionChanged.as_str(),
-    message: "file source version changed or became unavailable",
-    retryable: true,
-};
-const READ_FAILED: ParseFailure = ParseFailure {
-    code: ErrorCode::ParserFailed.as_str(),
-    message: "Office file could not be read",
-    retryable: true,
-};
 
 pub fn parse(
     request: &ParseRequest<OfficeParseProfile>,
@@ -214,26 +178,4 @@ impl OfficeInput<'_> {
             }),
         }
     }
-
-    fn builder(&self, format: &str) -> AuditTextBuilder {
-        AuditTextBuilder::new(
-            self.limits.document_excerpt_max_chars,
-            format.trim_start_matches('.'),
-        )
-    }
-}
-
-fn check_time(deadline: Instant) -> io::Result<()> {
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    Ok(())
-}
-
-fn escape_markdown_cell(value: &str) -> String {
-    value
-        .replace(['\r', '\n'], " ")
-        .replace('|', "\\|")
-        .trim()
-        .to_string()
 }
