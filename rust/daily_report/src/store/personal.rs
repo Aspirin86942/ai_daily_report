@@ -476,6 +476,55 @@ mod tests {
     }
 
     #[test]
+    fn pending_reports_and_rollback_distinguish_staged_reports_with_unknown_calls() {
+        use crate::store::queries::{
+            pending_personal_runs_with_unresolved_calls, run_attention_counts,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let earlier = now - chrono::Duration::minutes(1);
+        let generating = historical_run(&store, now, &timestamp(earlier));
+        let [staged, superseded, coverage] =
+            [(); 3].map(|_| historical_run(&store, now, &timestamp(now)));
+        let conn = store.connection().unwrap();
+        for (id, phase, error, reason) in [
+            (&generating, "generating", None, None),
+            (&staged, "db_committed", None, None),
+            (&superseded, "prepared", Some("RUN_SUPERSEDED"), None),
+            (&coverage, "prepared", None, Some("coverage_publish:job")),
+        ] {
+            conn.execute(
+                "UPDATE report_runs SET phase=?1,status='failed',error_code=?2,regeneration_reason=?3 WHERE run_id=?4",
+                params![phase, error, reason, id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at)
+             SELECT run_id,generation_id,'request','summary',1,target_date,'unknown',created_at FROM report_runs",
+            [],
+        )
+        .unwrap();
+
+        let pending: Vec<_> = store
+            .pending(None)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect();
+        assert_eq!(pending, [staged, generating.clone()]);
+        assert_eq!(run_attention_counts(&conn, now, &[]).unwrap().pending, 2);
+        let blocked: Vec<_> = pending_personal_runs_with_unresolved_calls(&conn, DEFAULT_SCOPE_ID)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.run_id)
+            .collect();
+        assert_eq!(blocked, [generating]);
+    }
+
+    #[test]
     fn recovery_candidates_require_the_supported_personal_marker() {
         use crate::store::queries::personal_recovery_candidates;
         let dir = tempfile::tempdir().unwrap();

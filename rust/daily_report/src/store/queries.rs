@@ -11,6 +11,11 @@ use rusqlite::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+const RECOVERABLE_REPORT_PHASE: &str =
+    "run_kind='report' AND phase IN ('prepared','generating','db_committed')";
+const PENDING_RUN_STATUS: &str = "status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'
+     AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%'";
+
 const VALID_PUBLISHED_SUMMARY_PREDICATE: &str =
     "(COALESCE(json_extract(p.report_json,'$.schema_version'),0) NOT IN (5,6)
       OR json_array_length(p.report_json,'$.items')>0 OR p.quality='no_changes')";
@@ -158,8 +163,7 @@ pub(crate) fn run_attention_counts(
     active: &[(String, String)],
 ) -> Result<RunAttentionCounts, ReportError> {
     let pending_sql = format!(
-        "SELECT run_id FROM report_runs r WHERE run_kind='report' AND phase IN ('prepared','generating','db_committed')
-         AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED' AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%'
+        "SELECT run_id FROM report_runs r WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
          AND NOT EXISTS(SELECT 1 FROM daily_reports d JOIN report_runs p ON p.run_id=d.current_run_id
              WHERE p.scope_id=r.scope_id AND p.target_date=r.target_date AND p.created_at>r.created_at
              AND p.status='succeeded' AND p.phase='published'
@@ -392,9 +396,7 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
         "SELECT r.run_id, r.snapshot_path, r.snapshot_sha256
          FROM report_runs r
          WHERE r.scope_id=?1 AND r.run_kind='report'
-           AND r.phase IN ('prepared','generating') AND r.status!='succeeded'
-           AND coalesce(r.error_code,'')!='RUN_SUPERSEDED'
-           AND coalesce(r.regeneration_reason,'') NOT LIKE 'coverage_publish:%'
+           AND r.phase IN ('prepared','generating') AND {PENDING_RUN_STATUS}
            AND EXISTS (SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')
            AND NOT EXISTS (
                SELECT 1 FROM daily_reports d JOIN report_runs published ON published.run_id=d.current_run_id
@@ -494,8 +496,15 @@ impl Store {
     }
 
     pub fn pending(&self, date: Option<&str>) -> Result<Vec<RunRecord>, ReportError> {
-        query(&self.connection()?, "SELECT * FROM report_runs WHERE run_kind='report' AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED' AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%' AND (? IS NULL OR target_date=?) ORDER BY CASE WHEN phase='db_committed' THEN 0 ELSE 1 END,created_at,run_id", params![date,date])?
-            .into_iter().map(|value| serde_json::from_value(value).map_err(Into::into)).collect()
+        let sql = format!(
+            "SELECT * FROM report_runs WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
+             AND (? IS NULL OR target_date=?)
+             ORDER BY CASE WHEN phase='db_committed' THEN 0 ELSE 1 END,created_at,run_id"
+        );
+        query(&self.connection()?, &sql, params![date, date])?
+            .into_iter()
+            .map(|value| serde_json::from_value(value).map_err(Into::into))
+            .collect()
     }
 
     pub fn calls(&self, id: &str) -> Result<Vec<Value>, ReportError> {
