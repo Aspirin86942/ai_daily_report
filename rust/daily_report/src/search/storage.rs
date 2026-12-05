@@ -1,4 +1,8 @@
-use super::{index_error, terms, Fragment, ReportError};
+use super::{
+    terms,
+    types::{index_error, Fragment},
+};
+use crate::ReportError;
 use rusqlite::{params, Connection};
 
 const ORDINARY: &str = "title,body,nul_title,nul_body,raw_title,raw_body,padding";

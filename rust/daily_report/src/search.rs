@@ -1,74 +1,29 @@
 mod attachment;
+mod extract;
 mod query;
+mod render;
 mod report_json;
 mod revision;
 mod storage;
 mod terms;
+mod types;
 
+pub use render::render;
+pub use types::{SearchOptions, SearchRequest};
+
+use self::types::{index_error, source_error, INDEX_VERSION, SEARCH_DB_ERROR, SEARCH_INDEX_ERROR};
 use crate::{
     config::AppConfig,
-    infra::{json::digest, sqlite::open_read_only_nolock},
+    infra::{
+        json::digest,
+        sqlite::{check_db_path, open_read_only_nolock, open_read_write_index},
+    },
     store::{ReportTable, REPORT_TABLES},
-    types::{Format, SearchKind},
     ReportError,
 };
-use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Deref,
-    path::Path,
-    time::Duration,
-};
-
-const MAX_FRAGMENT_CHARS: usize = 4000;
-const INDEX_VERSION: &str = "7";
-const WEEK_FIELDS: &[(&str, &str)] = &[
-    ("completed_work", "完成工作"),
-    ("self_growth", "自我成长"),
-    ("improvement_actions", "改进行动"),
-    ("work_summary", "工作总结"),
-    ("next_plan", "下步计划"),
-    ("support_needed", "所需支持"),
-    ("other_notes", "其他事项"),
-];
-const MONTH_FIELDS: &[(&str, &str)] = &[
-    ("overview", "概览"),
-    ("completed_work", "完成工作"),
-    ("work_summary", "工作总结"),
-    ("next_plan", "下步计划"),
-];
-
-/// Parameters for report search and index rebuilding.
-#[derive(Clone, Copy)]
-pub struct SearchOptions<'a> {
-    pub query: Option<&'a str>,
-    pub phrase: bool,
-    pub from: Option<NaiveDate>,
-    pub to: Option<NaiveDate>,
-    pub kind: SearchKind,
-    pub source: Option<&'a str>,
-    pub limit: u32,
-    pub reindex: bool,
-}
-
-/// Provides the search options borrowed from a request.
-pub trait SearchRequest {
-    fn options(&self) -> SearchOptions<'_>;
-}
-
-impl SearchRequest for SearchOptions<'_> {
-    fn options(&self) -> SearchOptions<'_> {
-        *self
-    }
-}
-
-impl<T: Deref<Target: SearchRequest> + ?Sized> SearchRequest for T {
-    fn options(&self) -> SearchOptions<'_> {
-        self.deref().options()
-    }
-}
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 struct SourceState {
     tables: Vec<&'static ReportTable>,
@@ -76,23 +31,8 @@ struct SourceState {
     count: i64,
 }
 
-struct Fragment {
-    title: String,
-    body: String,
-    sources: String,
-    location: Option<Value>,
-    literals: String,
-}
-
-fn index_error(error: impl std::fmt::Display) -> ReportError {
-    ReportError::new("SEARCH_INDEX_ERROR", format!("检索索引操作失败：{error}"))
-}
-
-fn source_error(error: impl std::fmt::Display) -> ReportError {
-    ReportError::new("SEARCH_DB_ERROR", format!("只读报告库读取失败：{error}"))
-}
-
 fn open_reports(path: &Path) -> Result<Connection, ReportError> {
+    check_db_path(path, SEARCH_DB_ERROR)?;
     open_read_only_nolock(path).map_err(source_error)
 }
 
@@ -132,13 +72,15 @@ pub fn execute(
         ));
     }
     let report_path = config.reports_db_path();
+    check_db_path(&report_path, SEARCH_DB_ERROR)?;
     if !report_path.exists() {
         return Err(ReportError::new(
             "SEARCH_DB_MISSING",
             "报告库不存在，请先生成报告或检查配置中的数据库目录",
         ));
     }
-    let mut index = Connection::open(config.search_db_path()).map_err(index_error)?;
+    let mut index =
+        open_read_write_index(&config.search_db_path(), SEARCH_INDEX_ERROR, index_error)?;
     index
         .busy_timeout(Duration::from_secs(30))
         .map_err(index_error)?;
@@ -301,9 +243,7 @@ fn refresh(
             if old.is_some() {
                 storage::delete_report(index, table.kind, &key).map_err(index_error)?;
             }
-            let fragments = report_json::read(raw, table.kind == "daily")
-                .map(|report| fragments(&report, table.kind, &key))
-                .unwrap_or_default();
+            let fragments = extract::fragments(raw, table.kind, &key);
             index.execute(
                 "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments) VALUES (?1,?2,?3,?4)
                  ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256,fragments=excluded.fragments",
@@ -349,285 +289,4 @@ fn refresh(
         "indexed_fragments": indexed_fragments,
         "skipped_reports": skipped_reports,
     }))
-}
-
-fn text_parts<'a>(value: &'a Value, parts: &mut Vec<&'a str>) {
-    match value {
-        Value::String(text) => parts.push(text),
-        Value::Array(items) => {
-            for item in items {
-                text_parts(item, parts);
-            }
-        }
-        Value::Object(object) => {
-            for field in [
-                "title",
-                "text",
-                "background",
-                "details",
-                "detail",
-                "status",
-                "message",
-            ] {
-                if let Some(text) = object.get(field) {
-                    text_parts(text, parts);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn bounded(text: &str) -> String {
-    const MARKER: &str = "…[已截断]";
-    if text.chars().count() <= MAX_FRAGMENT_CHARS {
-        text.to_owned()
-    } else {
-        let prefix: String = text
-            .chars()
-            .take(MAX_FRAGMENT_CHARS - MARKER.chars().count())
-            .collect();
-        format!("{prefix}{MARKER}")
-    }
-}
-
-fn source_ids<'a>(value: &'a Value, ids: &mut BTreeSet<&'a str>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                source_ids(item, ids);
-            }
-        }
-        Value::Object(object) => {
-            if let Some(items) = object.get("source_ids").and_then(Value::as_array) {
-                ids.extend(items.iter().filter_map(Value::as_str));
-            }
-            for (key, item) in object {
-                if key != "source_ids" {
-                    source_ids(item, ids);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-struct ReportSources<'a> {
-    paths: Vec<&'a str>,
-    by_id: BTreeMap<&'a str, Vec<usize>>,
-    detailed: bool,
-}
-
-impl<'a> ReportSources<'a> {
-    fn new(report: &'a Value) -> Self {
-        let mut paths = Vec::new();
-        let mut by_id = BTreeMap::<_, Vec<_>>::new();
-        for source in report["sources"].as_array().into_iter().flatten() {
-            if let Some(id) = source["source_id"].as_str().or_else(|| source.as_str()) {
-                by_id.entry(id).or_default().push(paths.len());
-            }
-            paths.push(source["relative_path"].as_str().unwrap_or(""));
-        }
-        Self {
-            paths,
-            by_id,
-            detailed: report["schema_version"] == 6,
-        }
-    }
-
-    fn positions(&self, item: &Value) -> Vec<usize> {
-        let mut ids = BTreeSet::new();
-        source_ids(item, &mut ids);
-        if ids.is_empty() {
-            return (0..self.paths.len()).collect();
-        }
-        let mut positions: Vec<_> = ids
-            .into_iter()
-            .filter_map(|id| self.by_id.get(id))
-            .flatten()
-            .copied()
-            .collect();
-        positions.sort_unstable();
-        positions
-    }
-}
-
-fn add_fragment(
-    fragments: &mut Vec<Fragment>,
-    sources: &ReportSources<'_>,
-    item: &Value,
-    title: &str,
-) {
-    let mut parts = Vec::new();
-    text_parts(item, &mut parts);
-    let mut body = parts
-        .iter()
-        .flat_map(|p| p.split_whitespace())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if body.is_empty() {
-        return;
-    }
-    let mut labels = Vec::new();
-    // Keep the display and ordinary BM25 corpus unchanged. A phrase is sourced
-    // from one original string, never the spaces used to join fields for display.
-    let mut literals = terms::encode(title);
-    for part in parts {
-        terms::append_literal(&mut literals, part);
-    }
-    let mut separator = " 来源：";
-    for position in sources.positions(item) {
-        let label = format!("S{:03}", position + 1);
-        let path = sources.paths[position];
-        terms::append_literal(&mut literals, &label);
-        terms::append_literal(&mut literals, path);
-        body.push_str(separator);
-        separator = " ";
-        body.push_str(&label);
-        for word in path.split_whitespace() {
-            body.push(' ');
-            body.push_str(word);
-        }
-        labels.push(label);
-    }
-    fragments.push(Fragment {
-        title: bounded(&title.split_whitespace().collect::<Vec<_>>().join(" ")),
-        // Detailed reports can carry long, source-validated items. Their tail is searchable too.
-        body: if sources.detailed {
-            body
-        } else {
-            bounded(&body)
-        },
-        sources: labels.join(" "),
-        location: None,
-        literals,
-    });
-}
-
-fn fragments(report: &Value, kind: &str, key: &str) -> Vec<Fragment> {
-    let mut result = Vec::new();
-    let sources = ReportSources::new(report);
-    if kind == "daily" {
-        if matches!(report["schema_version"].as_u64(), Some(5 | 6)) {
-            let Ok(personal) =
-                <crate::reports::personal::PersonalReport as serde::Deserialize>::deserialize(
-                    report,
-                )
-            else {
-                return result;
-            };
-            if personal.validate().is_err() {
-                return result;
-            }
-            for item in report["items"].as_array().into_iter().flatten() {
-                add_fragment(
-                    &mut result,
-                    &sources,
-                    item,
-                    item["title"].as_str().unwrap_or("事项"),
-                );
-            }
-            if result.is_empty() {
-                add_fragment(&mut result, &sources, &report["user_notes"], "用户补充");
-                add_fragment(&mut result, &sources, &report["gaps"], "材料范围");
-            }
-            if personal.date == key {
-                attachment::append(&personal, &mut result);
-            }
-            return result;
-        }
-        let content = report.get("content").filter(|value| value.is_object());
-        let body = content.unwrap_or(report);
-        for (field, title) in [
-            ("overview", "概览"),
-            ("matters", "事项"),
-            ("pending", "待确认"),
-            ("summary_items", "概览"),
-            ("verification_items", "待确认"),
-        ] {
-            if let Some(items) = body[field].as_array() {
-                for item in items {
-                    let title = item["title"].as_str().unwrap_or(title);
-                    add_fragment(&mut result, &sources, item, title);
-                }
-            }
-        }
-        if content.is_none() {
-            for (field, title) in [
-                ("completed_work", "完成工作"),
-                ("work_summary", "工作总结"),
-                ("next_plan", "下步计划"),
-            ] {
-                add_fragment(&mut result, &sources, &report[field], title);
-            }
-        }
-    } else {
-        let fields = if kind == "weekly" {
-            WEEK_FIELDS
-        } else {
-            MONTH_FIELDS
-        };
-        for (field, title) in fields {
-            add_fragment(&mut result, &sources, &report[field], title);
-        }
-    }
-    result
-}
-
-pub fn render(value: &Value, format: Format) -> String {
-    if matches!(format, Format::Json) {
-        return serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    }
-    if value.get("results").is_none() {
-        return format!(
-            "索引重建完成：读取 {} 份报告，建立 {} 个片段，跳过 {} 份报告。",
-            value["source_count"], value["indexed_fragments"], value["skipped_reports"]
-        );
-    }
-    let mut output = Vec::new();
-    if let Some(results) = value["results"].as_array() {
-        for result in results {
-            let kind = match result["kind"].as_str() {
-                Some("daily") => "日报",
-                Some("weekly") => "周报",
-                Some("monthly") => "月报",
-                _ => "报告",
-            };
-            let sources = result["sources"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
-            output.push(format!(
-                "{} · {kind} · {}\n  {}\n  来源：{}",
-                result["report_label"].as_str().unwrap_or(""),
-                result["title"].as_str().unwrap_or(""),
-                result["snippet"].as_str().unwrap_or(""),
-                if sources.is_empty() { "无" } else { &sources },
-            ));
-            if let Some(location) = result.get("location") {
-                let line = output.last_mut().unwrap();
-                line.push_str(&format!(
-                    "\n  附件：{}（第 {}–{} 行）{}",
-                    location["link"].as_str().unwrap_or(""),
-                    location["line_start"],
-                    location["line_end"],
-                    location["range"]
-                        .as_str()
-                        .map(|r| format!(" · {r}"))
-                        .unwrap_or_default()
-                ));
-                if let Some(original) = location["original_link"].as_str() {
-                    line.push_str(&format!("\n  原文：{original}"));
-                }
-            }
-        }
-    }
-    if output.is_empty() {
-        "未找到匹配的报告片段。".into()
-    } else {
-        output.join("\n\n")
-    }
 }

@@ -1,9 +1,11 @@
 use crate::{
     infra::{
-        fs::{normalized_path, optional_file_sha256, reject_redirects, write_synced},
+        fs::{
+            normalized_path, optional_file_sha256, reject_redirects, write_immutable_file,
+            write_synced,
+        },
         json::{digest, read_frozen_report_json},
     },
-    processing_cache::write_immutable,
     reports::personal::{EvidenceAttachment, PersonalReport},
     store::{RunRecord, Store},
     types::{parse_date, RunPhase},
@@ -99,6 +101,11 @@ fn plain_path(path: &Path) -> Result<PathBuf, ReportError> {
     Ok(normalized_path(&absolute))
 }
 
+pub(crate) fn daily_report_path(reports_dir: &Path, date: &str) -> Result<PathBuf, ReportError> {
+    parse_date(date)?;
+    Ok(reports_dir.join(&date[..7]).join(format!("{date}.md")))
+}
+
 impl<'a> Publisher<'a> {
     pub fn new(root: &Path, store: &'a Store) -> Result<Self, ReportError> {
         reject_redirects(root, OUTPUT_PATH_REDIRECTED)?;
@@ -110,8 +117,7 @@ impl<'a> Publisher<'a> {
     }
 
     pub fn output_path(&self, date: &str) -> Result<PathBuf, ReportError> {
-        parse_date(date)?;
-        Ok(self.root.join(&date[..7]).join(format!("{date}.md")))
+        daily_report_path(&self.root, date)
     }
 
     pub fn period_path(
@@ -155,7 +161,14 @@ impl<'a> Publisher<'a> {
         if path.exists() {
             return verify();
         }
-        write_immutable(&path, body, None, OUTPUT_PATH_REDIRECTED, |_| verify())
+        write_immutable_file(
+            &path,
+            body,
+            OUTPUT_PATH_REDIRECTED,
+            |_| Ok(()),
+            |_| verify(),
+        )
+        .map(|_| ())
     }
 
     fn publish_attachment(
@@ -177,11 +190,11 @@ impl<'a> Publisher<'a> {
                 "已有依据附件被修改，保留原文件",
             ));
         }
-        write_immutable(
+        write_immutable_file(
             &path,
             evidence.markdown.as_bytes(),
-            None,
             OUTPUT_PATH_REDIRECTED,
+            |_| Ok(()),
             |_| Ok(()),
         )?;
         verify_attachment_file(&path, &evidence.sha256)

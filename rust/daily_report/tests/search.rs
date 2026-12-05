@@ -1106,6 +1106,48 @@ fn cli_search_outputs_text_json_and_reindex_without_opening_app() {
     assert!(!fixture.config.paths.db_dir.join("scanner.sqlite3").exists());
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn redirected_databases_are_rejected_before_search_or_reindex() {
+    for (source, code) in [(true, "SEARCH_DB_ERROR"), (false, "SEARCH_INDEX_ERROR")] {
+        let fixture = Fixture::sample();
+        fixture.execute(&reindex());
+        let path = if source {
+            fixture.config.reports_db_path()
+        } else {
+            fixture.config.search_db_path()
+        };
+        let target = fixture.directory.path().join("original.sqlite3");
+        fs::rename(&path, &target).unwrap();
+        let before = fs::read(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &path) {
+            // A directory junction at the database name exercises the same reparse-point guard
+            // on Windows installations without permission to create file symlinks.
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+            use std::os::windows::process::CommandExt;
+            let directory = fixture.directory.path().join("junction-target");
+            fs::create_dir(&directory).unwrap();
+            let result = process::Command::new("cmd")
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&path)
+                .arg(&directory)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+        }
+        for args in [arguments("审批"), reindex()] {
+            let error = search::execute(&fixture.config, &args).unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(error.message.contains("重定向"), "{error}");
+        }
+        assert_eq!(fs::read(target).unwrap(), before);
+    }
+}
+
 #[test]
 fn independent_cli_processes_reuse_a_read_only_snapshot() {
     let fixture = Fixture::managed();

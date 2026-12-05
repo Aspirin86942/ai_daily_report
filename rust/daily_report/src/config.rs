@@ -113,6 +113,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    pub fn health_task_name(&self) -> String {
+        format!("{} Health", self.task_name)
+    }
+
     pub fn due_time(&self) -> Result<NaiveTime, ReportError> {
         let time = NaiveTime::parse_from_str(&self.local_time, "%H:%M")
             .map_err(|_| invalid("schedule.local_time"))?;

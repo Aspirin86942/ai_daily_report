@@ -1,6 +1,6 @@
-use crate::{infra::json::read_frozen_report_json, ReportError};
+use crate::{infra::json::read_frozen_report_json, reports::personal::PersonalReport, ReportError};
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-use serde::Deserializer;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -18,6 +18,12 @@ pub(super) fn read(raw: &str, daily: bool) -> Result<Value, ReportError> {
         return read_native(raw, Fields::All).map_or_else(|| read_frozen_report_json(raw), Ok);
     }
     Ok(report)
+}
+
+pub(super) fn validated_personal(report: &Value) -> Option<PersonalReport> {
+    let personal = PersonalReport::deserialize(report).ok()?;
+    personal.validate().ok()?;
+    Some(personal)
 }
 
 fn read_native(raw: &str, fields: Fields) -> Option<Value> {

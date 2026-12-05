@@ -1,4 +1,4 @@
-use super::{terms, Fragment};
+use super::{terms, types::Fragment};
 use crate::reports::personal::{
     compact_ranges_label, context_visible, range_label, source_label, PersonalReport,
 };

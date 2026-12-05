@@ -1,4 +1,8 @@
-use super::{index_error, terms, ReportError, SearchKind, SearchOptions};
+use super::{
+    terms,
+    types::{index_error, SearchOptions},
+};
+use crate::{types::SearchKind, ReportError};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, collections::BinaryHeap};

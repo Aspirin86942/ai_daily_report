@@ -1,8 +1,5 @@
 use crate::{
-    infra::{
-        fs::{reject_redirects, write_synced},
-        locking::ReportLock,
-    },
+    infra::fs::{reject_redirects, write_synced},
     reports::personal::{Selection, DAILY_COMPACT_PROMPT, DAILY_PROMPT, DAILY_RENDER_TEMPLATE},
     run::App,
     scan::Scanner,
@@ -79,11 +76,7 @@ pub fn doctor(app: &App, check_model: bool, now: DateTime<Utc>) -> Result<Value,
 
 pub fn model_check(app: &App, now: DateTime<Utc>) -> Result<Value, ReportError> {
     use crate::model::ModelRunner;
-    let _lock = ReportLock::acquire(
-        &app.store.path,
-        &app.config.report.scope_id,
-        Duration::from_secs(5),
-    )?;
+    let _lock = app.acquire_report_lock()?;
     let context = types::RunContext::new(
         types::new_run_id(),
         now,

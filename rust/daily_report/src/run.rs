@@ -93,24 +93,18 @@ impl App {
                 (started + PERSONAL_WORK_BUDGET).min(Instant::now() + Duration::from_secs(2)),
             )?;
         }
-        let snapshot_root = config.run_snapshots_dir();
-        let snapshots = if maintain {
-            SnapshotStore::new(
-                snapshot_root,
-                config
-                    .retention
-                    .snapshot_max_mib
-                    .saturating_mul(1024 * 1024),
-            )?
+        let open_snapshots = if maintain {
+            SnapshotStore::new
         } else {
-            SnapshotStore::retained(
-                snapshot_root,
-                config
-                    .retention
-                    .snapshot_max_mib
-                    .saturating_mul(1024 * 1024),
-            )?
+            SnapshotStore::retained
         };
+        let snapshots = open_snapshots(
+            config.run_snapshots_dir(),
+            config
+                .retention
+                .snapshot_max_mib
+                .saturating_mul(1024 * 1024),
+        )?;
         let transport = Box::new(HttpTransport::new(&config));
         Ok(Self {
             processing,
@@ -121,6 +115,13 @@ impl App {
             transport,
             scanner: OnceLock::new(),
         })
+    }
+    pub fn acquire_report_lock(&self) -> Result<ReportLock, ReportError> {
+        ReportLock::acquire(
+            &self.store.path,
+            &self.config.report.scope_id,
+            Duration::from_secs(5),
+        )
     }
     pub fn fingerprint(&self, recovery: bool) -> Result<String, ReportError> {
         self.config.fingerprint(recovery)
@@ -188,11 +189,7 @@ pub fn repair_output(
     now: DateTime<Utc>,
 ) -> Result<ReportOutcome, ReportError> {
     crate::types::parse_date(date)?;
-    let _lock = ReportLock::acquire(
-        &app.store.path,
-        &app.config.report.scope_id,
-        Duration::from_secs_f64(app.config.recovery.lock_wait_seconds),
-    )?;
+    let _lock = app.acquire_report_lock()?;
     let run = app
         .store
         .pending(Some(date))?
@@ -203,10 +200,6 @@ pub fn repair_output(
     repair_run(app, &run.run_id, now)
 }
 pub fn repair_by_id(app: &App, id: &str, now: DateTime<Utc>) -> Result<ReportOutcome, ReportError> {
-    let _lock = ReportLock::acquire(
-        &app.store.path,
-        &app.config.report.scope_id,
-        Duration::from_secs_f64(app.config.recovery.lock_wait_seconds),
-    )?;
+    let _lock = app.acquire_report_lock()?;
     repair_run(app, id, now)
 }

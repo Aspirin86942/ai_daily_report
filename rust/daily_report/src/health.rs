@@ -8,9 +8,10 @@ use crate::{
         json::read_frozen_report_json,
         sqlite::{open_read_only, quick_check, quick_check_yielding, QuickCheckOutcome},
     },
+    publish::{daily_report_path, verify_attachment},
     store::queries::{
         active_report_runs, partial_daily_report_json, published_daily_report,
-        run_attention_counts, schema_migrations_present, PublishedDailyRow,
+        run_attention_counts, schema_migrations_present, PublishedDailyRow, RunAttentionCounts,
     },
     types, ReportError,
 };
@@ -89,14 +90,7 @@ fn open_read(path: &Path) -> Result<Connection, ReportError> {
 
 enum PublishedQuery {
     Resolved(HealthCheck),
-    VerifyFiles {
-        target: NaiveDate,
-        run_id: String,
-        quality: Option<String>,
-        output_path: Option<String>,
-        expected_sha256: Option<String>,
-        report_json: Option<String>,
-    },
+    VerifyFiles(PublishedDailyRow),
 }
 
 fn fetch_published_report(
@@ -106,75 +100,55 @@ fn fetch_published_report(
     now: DateTime<Utc>,
     active: &[(String, String)],
 ) -> Result<PublishedQuery, ReportError> {
-    let Some(PublishedDailyRow {
-        run_id,
-        quality,
-        output_path,
-        expected_sha256,
-        report_json,
-    }) = published_daily_report(connection, target)?
-    else {
-        let date = target.to_string();
-        if active.iter().any(|(_, target_date)| target_date == &date) {
-            return Ok(PublishedQuery::Resolved(HealthCheck::ok(
-                "REPORT_IN_PROGRESS",
-                format!("{target} 日报正在生成，仍在运行预算内"),
-            )));
-        }
-        let scheduled = types::utc_window(target)?.1
-            + Duration::seconds(i64::from(
-                config.schedule.due_time()?.num_seconds_from_midnight(),
-            ));
-        if now < scheduled
-            || (now - scheduled)
-                .to_std()
-                .is_ok_and(|elapsed| elapsed.as_secs() < config.recovery.run_budget_seconds)
-        {
-            return Ok(PublishedQuery::Resolved(HealthCheck::ok(
-                "REPORT_NOT_DUE",
-                format!(
-                    "{target} 日报尚未到应完成时间（计划 {}，运行预算 {} 秒）",
-                    scheduled
-                        .with_timezone(&types::shanghai())
-                        .format("%Y-%m-%d %H:%M"),
-                    config.recovery.run_budget_seconds
-                ),
-            )));
-        }
-        return Ok(PublishedQuery::Resolved(HealthCheck::error(
-            "REPORT_NOT_PUBLISHED",
-            format!("{target} 没有已发布的正式日报"),
-            json!({"target_date": target, "reports_dir": display_path(&config.paths.reports_dir)}),
+    if let Some(row) = published_daily_report(connection, target)? {
+        return Ok(PublishedQuery::VerifyFiles(row));
+    }
+    let date = target.to_string();
+    if active.iter().any(|(_, target_date)| target_date == &date) {
+        return Ok(PublishedQuery::Resolved(HealthCheck::ok(
+            "REPORT_IN_PROGRESS",
+            format!("{target} 日报正在生成，仍在运行预算内"),
         )));
-    };
-    Ok(PublishedQuery::VerifyFiles {
-        target,
-        run_id,
-        quality,
-        output_path,
-        expected_sha256,
-        report_json,
-    })
+    }
+    let scheduled = types::utc_window(target)?.1
+        + Duration::seconds(i64::from(
+            config.schedule.due_time()?.num_seconds_from_midnight(),
+        ));
+    if now < scheduled
+        || (now - scheduled)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed.as_secs() < config.recovery.run_budget_seconds)
+    {
+        return Ok(PublishedQuery::Resolved(HealthCheck::ok(
+            "REPORT_NOT_DUE",
+            format!(
+                "{target} 日报尚未到应完成时间（计划 {}，运行预算 {} 秒）",
+                scheduled
+                    .with_timezone(&types::shanghai())
+                    .format("%Y-%m-%d %H:%M"),
+                config.recovery.run_budget_seconds
+            ),
+        )));
+    }
+    Ok(PublishedQuery::Resolved(HealthCheck::error(
+        "REPORT_NOT_PUBLISHED",
+        format!("{target} 没有已发布的正式日报"),
+        json!({"target_date": target, "reports_dir": display_path(&config.paths.reports_dir)}),
+    )))
 }
 
 fn verify_published_files(
     config: &AppConfig,
-    query: PublishedQuery,
+    target: NaiveDate,
+    row: PublishedDailyRow,
 ) -> Result<HealthCheck, ReportError> {
-    let PublishedQuery::VerifyFiles {
-        target,
+    let PublishedDailyRow {
         run_id,
         quality,
         output_path,
         expected_sha256,
         report_json,
-    } = query
-    else {
-        let PublishedQuery::Resolved(check) = query else {
-            unreachable!()
-        };
-        return Ok(check);
-    };
+    } = row;
     let Some(expected) = expected_sha256 else {
         return Ok(HealthCheck::error(
             "REPORT_HASH_MISMATCH",
@@ -182,13 +156,10 @@ fn verify_published_files(
             json!({"run_id": run_id}),
         ));
     };
-    let path = output_path.map(PathBuf::from).unwrap_or_else(|| {
-        config
-            .paths
-            .reports_dir
-            .join(target.format("%Y-%m").to_string())
-            .join(format!("{target}.md"))
-    });
+    let path = match output_path {
+        Some(path) => PathBuf::from(path),
+        None => daily_report_path(&config.paths.reports_dir, &target.to_string())?,
+    };
     if !path.is_file() {
         return Ok(HealthCheck::error(
             "REPORT_HASH_MISMATCH",
@@ -203,9 +174,7 @@ fn verify_published_files(
             json!({"run_id": run_id, "path": display_path(&path)}),
         ));
     }
-    if let Err(error) =
-        crate::publish::verify_attachment(&path, report_json.as_deref().unwrap_or("{}"))
-    {
+    if let Err(error) = verify_attachment(&path, report_json.as_deref().unwrap_or("{}")) {
         return Ok(HealthCheck::error(
             "REPORT_EVIDENCE_MISMATCH",
             format!("{target} 日报依据附件未通过核对"),
@@ -258,13 +227,12 @@ fn run_attention(
     now: DateTime<Utc>,
     active: &[(String, String)],
 ) -> Result<HealthCheck, ReportError> {
-    let counts = run_attention_counts(connection, now, active)?;
-    let (pending, recent_failures, resolved_failures, failures) = (
-        counts.pending,
-        counts.recent_failures,
-        counts.resolved_failures,
-        counts.failures,
-    );
+    let RunAttentionCounts {
+        pending,
+        recent_failures,
+        resolved_failures,
+        failures,
+    } = run_attention_counts(connection, now, active)?;
     let mut evidence = json!({
         "pending": pending,
         "recent_failures": recent_failures,
@@ -314,15 +282,7 @@ fn disk_space(config: &AppConfig) -> HealthCheck {
 fn free_bytes(path: &std::path::Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut root = path.to_path_buf();
-    loop {
-        if root.exists() {
-            break;
-        }
-        if !root.pop() {
-            return None;
-        }
-    }
+    let root = path.ancestors().find(|parent| parent.exists())?;
     let wide: Vec<u16> = root
         .as_os_str()
         .encode_wide()
@@ -340,110 +300,100 @@ fn free_bytes(_path: &std::path::Path) -> Option<u64> {
     None
 }
 
+fn open_reports_db(config: &AppConfig) -> Result<Connection, HealthCheck> {
+    let path = config.reports_db_path();
+    let unavailable = |message| {
+        HealthCheck::error(
+            "DATABASE_INTEGRITY",
+            message,
+            json!({"path":display_path(&path)}),
+        )
+    };
+    let connection = open_read(&path).map_err(|_| unavailable("报告库不存在或无法只读打开"))?;
+    match quick_check_yielding(&connection, &path, &config.report.scope_id) {
+        QuickCheckOutcome::Ok => Ok(connection),
+        QuickCheckOutcome::Deferred if schema_migrations_present(&connection) => Ok(connection),
+        _ => Err(unavailable("报告库完整性检查未通过")),
+    }
+}
+
+fn run_state_unavailable(_: ReportError) -> HealthCheck {
+    HealthCheck::error(
+        "DATABASE_INTEGRITY",
+        "运行状态无法核对：报告库结构不可用",
+        json!({}),
+    )
+}
+
+fn observe_reports(
+    mut connection: Connection,
+    config: &AppConfig,
+    target: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<(PublishedQuery, Vec<HealthCheck>), ReportError> {
+    let tx = connection.transaction()?;
+    let active = active_report_runs(
+        &tx,
+        &config.report.scope_id,
+        config.recovery.run_budget_seconds,
+        now,
+    )?;
+    let published =
+        fetch_published_report(&tx, config, target, now, &active).unwrap_or_else(|_| {
+            PublishedQuery::Resolved(HealthCheck::error(
+                "DATABASE_INTEGRITY",
+                format!("{target} 日报无法核对：报告库结构不可用"),
+                json!({"target_date": target}),
+            ))
+        });
+    let mut attention =
+        vec![run_attention(&tx, now, &active).unwrap_or_else(run_state_unavailable)];
+    if config.report.profile == crate::config::ReportProfile::Personal {
+        attention.push(
+            historical_attention(&tx, config, now, &active).unwrap_or_else(|_| {
+                HealthCheck::error("DATABASE_INTEGRITY", "历史日报异常无法核对", json!({}))
+            }),
+        );
+    }
+    if let Some(report) = partial_daily_report_json(&tx, target) {
+        let report = read_frozen_report_json(&report).unwrap_or_default();
+        attention.push(HealthCheck::warning(
+            "REPORT_CONTENT_PARTIAL",
+            "日报已发布，内容仅部分可用",
+            json!({"quality":"partial","selection":report["selection"],"gaps":report["gaps"]}),
+        ));
+    }
+    Ok((published, attention))
+}
+
 fn check_reports_db(
     config: &AppConfig,
     target: NaiveDate,
     now: DateTime<Utc>,
     checks: &mut Vec<HealthCheck>,
 ) -> Result<(), ReportError> {
-    let reports_path = config.reports_db_path();
-    let reports = match open_read(&reports_path) {
-        Ok(connection) => {
-            match quick_check_yielding(&connection, &reports_path, &config.report.scope_id) {
-                QuickCheckOutcome::Ok => Some(connection),
-                QuickCheckOutcome::Deferred if schema_migrations_present(&connection) => {
-                    Some(connection)
-                }
-                QuickCheckOutcome::Deferred | QuickCheckOutcome::Failed => {
-                    checks.push(HealthCheck::error(
-                        "DATABASE_INTEGRITY",
-                        "报告库完整性检查未通过",
-                        json!({"path": display_path(&reports_path)}),
-                    ));
-                    None
-                }
-            }
-        }
-        Err(_) => {
+    let connection = match open_reports_db(config) {
+        Ok(connection) => connection,
+        Err(check) => {
+            checks.push(check);
             checks.push(HealthCheck::error(
-                "DATABASE_INTEGRITY",
-                "报告库不存在或无法只读打开",
-                json!({"path": display_path(&reports_path)}),
+                "REPORT_NOT_PUBLISHED",
+                format!("{target} 日报无法核对：报告库不可用"),
+                json!({"target_date": target}),
             ));
-            None
+            return Ok(());
         }
     };
-    let Some(connection) = reports else {
-        checks.push(HealthCheck::error(
-            "REPORT_NOT_PUBLISHED",
-            format!("{target} 日报无法核对：报告库不可用"),
-            json!({"target_date": target}),
-        ));
-        return Ok(());
-    };
-    let mut pending_published = None;
-    let mut published_err = None;
-    let mut after_published = Vec::new();
-    let observe = (|| -> Result<(), ReportError> {
-        let tx = connection.unchecked_transaction()?;
-        let active = active_report_runs(
-            &tx,
-            &config.report.scope_id,
-            config.recovery.run_budget_seconds,
-            now,
-        )?;
-        match fetch_published_report(&tx, config, target, now, &active) {
-            Ok(query) => pending_published = Some(query),
-            Err(_) => {
-                published_err = Some(HealthCheck::error(
-                    "DATABASE_INTEGRITY",
-                    format!("{target} 日报无法核对：报告库结构不可用"),
-                    json!({"target_date": target}),
-                ))
-            }
+    // Release the database snapshot before reading the published files.
+    match observe_reports(connection, config, target, now) {
+        Ok((published, attention)) => {
+            checks.push(match published {
+                PublishedQuery::Resolved(check) => check,
+                PublishedQuery::VerifyFiles(row) => verify_published_files(config, target, row)?,
+            });
+            checks.extend(attention);
         }
-        match run_attention(&tx, now, &active) {
-            Ok(check) => after_published.push(check),
-            Err(_) => after_published.push(HealthCheck::error(
-                "DATABASE_INTEGRITY",
-                "运行状态无法核对：报告库结构不可用",
-                json!({}),
-            )),
-        }
-        if config.report.profile == crate::config::ReportProfile::Personal {
-            match historical_attention(&tx, config, now, &active) {
-                Ok(check) => after_published.push(check),
-                Err(_) => after_published.push(HealthCheck::error(
-                    "DATABASE_INTEGRITY",
-                    "历史日报异常无法核对",
-                    json!({}),
-                )),
-            }
-        }
-        if let Some(report) = partial_daily_report_json(&tx, target) {
-            let report = read_frozen_report_json(&report).unwrap_or_default();
-            after_published.push(HealthCheck::warning(
-                "REPORT_CONTENT_PARTIAL",
-                "日报已发布，内容仅部分可用",
-                json!({"quality":"partial","selection":report["selection"],"gaps":report["gaps"]}),
-            ));
-        }
-        Ok(())
-    })();
-    drop(connection);
-    if observe.is_err() {
-        checks.push(HealthCheck::error(
-            "DATABASE_INTEGRITY",
-            "运行状态无法核对：报告库结构不可用",
-            json!({}),
-        ));
-    } else {
-        if let Some(err_check) = published_err {
-            checks.push(err_check);
-        } else if let Some(query) = pending_published {
-            checks.push(verify_published_files(config, query)?);
-        }
-        checks.extend(after_published);
+        Err(error) => checks.push(run_state_unavailable(error)),
     }
     Ok(())
 }
@@ -513,7 +463,7 @@ pub fn check(
         checks,
         task_names: TaskNames {
             daily: config.schedule.task_name.clone(),
-            health: format!("{} Health", config.schedule.task_name),
+            health: config.schedule.health_task_name(),
         },
         log_dir: display_path(&config.paths.log_dir),
         generated_at: now.to_rfc3339(),

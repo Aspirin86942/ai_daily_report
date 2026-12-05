@@ -54,6 +54,37 @@ pub(crate) fn write_synced(file: &mut File, bytes: &[u8]) -> std::io::Result<()>
     file.sync_all()
 }
 
+pub(crate) enum ImmutableInstall {
+    Created,
+    VerifiedExisting,
+}
+
+pub(crate) fn write_immutable_file(
+    path: &Path,
+    bytes: &[u8],
+    redirect_code: &'static str,
+    on_stage: impl FnOnce(&Path) -> Result<(), ReportError>,
+    verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
+) -> Result<ImmutableInstall, ReportError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    reject_redirects(path, redirect_code)?;
+    fs::create_dir_all(parent)?;
+    reject_redirects(path, redirect_code)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    on_stage(temporary.path())?;
+    write_synced(temporary.as_file_mut(), bytes)?;
+    reject_redirects(path, redirect_code)?;
+    match fs::hard_link(temporary.path(), path) {
+        Ok(()) => Ok(ImmutableInstall::Created),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            verify_existing(error).map(|()| ImmutableInstall::VerifiedExisting)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn read_bounded_bytes(
     path: &Path,
     limit: u64,

@@ -112,7 +112,7 @@ fn task_definition(
             let triggers = calendar_trigger("HealthMorning", date, "11:00")
                 + &calendar_trigger("HealthEvening", date, "23:00");
             (
-                format!("{} Health", schedule.task_name),
+                schedule.health_task_name(),
                 "powershell.exe",
                 arguments,
                 triggers,

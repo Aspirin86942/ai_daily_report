@@ -25,11 +25,27 @@ pub fn open_read_only(
     Ok(connection)
 }
 
-pub fn open_read_only_nolock(path: &Path) -> Result<Connection, rusqlite::Error> {
+pub(crate) fn check_db_path(path: &Path, code: &'static str) -> Result<(), ReportError> {
+    reject_redirects(path, code).map_err(|error| ReportError::new(code, error.message))
+}
+
+pub fn open_read_only_nolock(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
+}
+
+pub(crate) fn open_read_write_index(
+    path: &Path,
+    redirect_code: &'static str,
+    open_error: impl FnOnce(rusqlite::Error) -> ReportError,
+) -> Result<Connection, ReportError> {
+    check_db_path(path, redirect_code)?;
+    Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(open_error)
 }
 
 pub fn quick_check(connection: &Connection) -> bool {

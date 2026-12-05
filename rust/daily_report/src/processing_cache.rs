@@ -1,7 +1,9 @@
 //! One OS lock and one shared reservation pool for every personal processing writer.
 use crate::{
     infra::{
-        fs::{normalized_path, reject_redirects, write_synced},
+        fs::{
+            normalized_path, reject_redirects, write_immutable_file, write_synced, ImmutableInstall,
+        },
         locking::{is_lock_filename, ReportLock},
     },
     types::DAILY_CACHE_DIR,
@@ -449,6 +451,18 @@ impl CacheReservation {
         Ok(())
     }
 
+    fn commit_immutable(
+        mut self,
+        path: &Path,
+        installed: ImmutableInstall,
+    ) -> Result<(), ReportError> {
+        self.paths.get_mut(path).unwrap().1 = match installed {
+            ImmutableInstall::Created => TrackedPath::Owned,
+            ImmutableInstall::VerifiedExisting => TrackedPath::VerifiedExisting,
+        };
+        self.commit(&[path.to_owned()])
+    }
+
     pub fn commit(mut self, paths: &[PathBuf]) -> Result<(), ReportError> {
         let mut total = 0u64;
         let mut retained = 0u64;
@@ -529,35 +543,18 @@ pub(crate) fn write_immutable(
     if let Some(quota) = quota {
         quota.relative(path)?;
     }
-    let parent = path.parent().ok_or_else(full)?;
-    fs::create_dir_all(parent)?;
-    reject_redirects(path, redirect_code)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Some(reservation) = &mut reservation {
-        reservation.track_immutable(path, temporary.path())?;
-    }
-    write_synced(temporary.as_file_mut(), bytes)?;
-    install_immutable(path, reservation, temporary, verify_existing)
-}
-
-fn install_immutable(
-    path: &Path,
-    reservation: Option<CacheReservation>,
-    temporary: tempfile::NamedTempFile,
-    verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
-) -> Result<(), ReportError> {
-    let installed = match fs::hard_link(temporary.path(), path) {
-        Ok(()) => Ok(TrackedPath::Owned),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_existing(error).map(|()| TrackedPath::VerifiedExisting)
-        }
-        Err(error) => Err(error.into()),
-    };
-    drop(temporary);
-    let kind = installed?;
-    if let Some(mut reservation) = reservation {
-        reservation.paths.get_mut(path).unwrap().1 = kind;
-        reservation.commit(&[path.to_owned()])?;
+    let installed = write_immutable_file(
+        path,
+        bytes,
+        redirect_code,
+        |temporary| match &mut reservation {
+            Some(reservation) => reservation.track_immutable(path, temporary),
+            None => Ok(()),
+        },
+        verify_existing,
+    )?;
+    if let Some(reservation) = reservation {
+        reservation.commit_immutable(path, installed)?;
     }
     Ok(())
 }
@@ -644,14 +641,24 @@ mod tests {
         )
     }
 
-    fn stage(quota: &Arc<CacheQuota>, path: &Path) -> (tempfile::NamedTempFile, CacheReservation) {
-        let mut temporary = tempfile::NamedTempFile::new_in(&quota.root).unwrap();
-        let mut reservation = quota
-            .reserve(write_reservation_bytes(CONTENT.len() as u64))
-            .unwrap();
-        reservation.track_immutable(path, temporary.path()).unwrap();
-        write_synced(temporary.as_file_mut(), CONTENT).unwrap();
-        (temporary, reservation)
+    fn install_snapshot(
+        quota: &Arc<CacheQuota>,
+        path: &Path,
+        after_tracking: impl FnOnce(&Path) -> Result<(), ReportError>,
+        verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
+    ) -> Result<(), ReportError> {
+        let mut reservation = quota.reserve(write_reservation_bytes(CONTENT.len() as u64))?;
+        let installed = write_immutable_file(
+            path,
+            CONTENT,
+            "SNAPSHOT_PATH_REDIRECTED",
+            |temporary| {
+                reservation.track_immutable(path, temporary)?;
+                after_tracking(temporary)
+            },
+            verify_existing,
+        )?;
+        reservation.commit_immutable(path, installed)
     }
 
     #[test]
@@ -659,11 +666,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let quota = open(dir.path());
         let path = quota.root.join("snapshot.json");
-        let (temporary, reservation) = stage(&quota, &path);
-        fs::write(&path, b"external").unwrap();
-        let temporary_path = temporary.path().to_owned();
-        drop(temporary);
-        drop(reservation);
+        let mut temporary_path = PathBuf::new();
+        let error = install_snapshot(
+            &quota,
+            &path,
+            |temporary| {
+                temporary_path = temporary.to_owned();
+                fs::write(&path, b"external")?;
+                Err(full())
+            },
+            |_| panic!("staging failed before installation"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "PROCESSING_CACHE_FULL");
         assert!(!temporary_path.exists());
         assert_eq!(
             quota.remove(&path).unwrap_err().code,
@@ -678,11 +693,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let quota = open(dir.path());
         let path = quota.root.join("snapshot.json");
-        let (temporary, reservation) = stage(&quota, &path);
-        fs::create_dir(quota.root.join(".cache-ledger.next")).unwrap();
-        let error = install_immutable(&path, Some(reservation), temporary, |_| {
-            panic!("destination was vacant");
-        })
+        let error = install_snapshot(
+            &quota,
+            &path,
+            |_| Ok(fs::create_dir(quota.root.join(".cache-ledger.next"))?),
+            |_| panic!("destination was vacant"),
+        )
         .unwrap_err();
         assert_eq!(error.code, "IO_FAILED");
         assert!(!path.exists());
@@ -695,17 +711,23 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let quota = open(dir.path());
             let path = quota.root.join("snapshot.json");
-            let (temporary, reservation) = stage(&quota, &path);
-            let temporary_path = temporary.path().to_owned();
-            fs::write(&path, CONTENT).unwrap();
+            let mut temporary_path = PathBuf::new();
             let blocker = quota.root.join(".cache-ledger.next");
-            let result = install_immutable(&path, Some(reservation), temporary, |_| {
-                assert_eq!(fs::read(&path)?, CONTENT);
-                if fail_save {
-                    fs::create_dir(&blocker)?;
-                }
-                Ok(())
-            });
+            let result = install_snapshot(
+                &quota,
+                &path,
+                |temporary| {
+                    temporary_path = temporary.to_owned();
+                    Ok(fs::write(&path, CONTENT)?)
+                },
+                |_| {
+                    assert_eq!(fs::read(&path)?, CONTENT);
+                    if fail_save {
+                        fs::create_dir(&blocker)?;
+                    }
+                    Ok(())
+                },
+            );
             if fail_save {
                 assert_eq!(result.unwrap_err().code, "IO_FAILED");
                 fs::remove_dir(&blocker).unwrap();

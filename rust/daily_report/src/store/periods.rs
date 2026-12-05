@@ -84,7 +84,10 @@ pub(super) fn mark_published(
         ));
     }
     let (table, column) = table(&run.run_kind)?;
-    let fields = period::fields(&run.run_kind)?;
+    let fields: Vec<_> = period::fields(&run.run_kind)?
+        .iter()
+        .map(|&(name, _)| name)
+        .collect();
     let mut columns = fields.join(",");
     columns.push_str(",raw_json,updated_at");
     let marks = vec!["?"; fields.len() + 2].join(",");
