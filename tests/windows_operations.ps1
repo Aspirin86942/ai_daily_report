@@ -201,6 +201,58 @@ Assert-Test ($healthPlan.task_name -like '* Health') 'Health task name missing'
 $healthFields = Get-ReportTaskXmlFields -Xml $healthPlan.xml
 Assert-Test ($healthFields['calendar_times'] -eq '11:00;23:00') ('Health trigger times: ' + $healthFields['calendar_times'])
 Assert-Test ($healthFields['/t:Task/t:Settings/t:StartWhenAvailable'] -eq 'true') 'Health task must catch up after a missed schedule'
+function New-TestCalendarTrigger([string]$Start, [int]$Days = 1) {
+    $boundary = if ($Start) { "<StartBoundary>$Start</StartBoundary>" } else { '' }
+    "<CalendarTrigger>$boundary<ScheduleByDay><DaysInterval>$Days</DaysInterval></ScheduleByDay></CalendarTrigger>"
+}
+function Compare-TestCalendars([string[]]$Planned, [string[]]$Readback) {
+    $xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers>{0}</Triggers></Task>'
+    Get-ReportTaskDifferences -Plan @{ xml = ($xml -f ($Planned -join '')) } -Xml ($xml -f ($Readback -join ''))
+}
+$morning = New-TestCalendarTrigger '2026-12-06T11:00:00+08:00'
+$evening = New-TestCalendarTrigger '2026-12-06T23:00:00+08:00'
+$earlyMorning = $morning.Replace('12-06', '12-05')
+$lateMorning = $morning.Replace('12-06', '12-07')
+$lateEvening = $evening.Replace('12-06', '12-07')
+$pair = @($morning, $evening)
+$differences = @(Compare-TestCalendars $pair @($earlyMorning, $lateEvening))
+Assert-Test ($differences.Count -eq 1 -and $differences[0].Field -ceq 'calendar_dates' -and
+    $differences[0].Actual -ceq '2026-12-05;2026-12-07' -and $differences[0].Expected -ceq '2026-12-06') 'An earlier morning masked a late evening'
+Assert-Test (@(Compare-TestCalendars $pair @($evening, $earlyMorning)).Count -eq 0) 'Earlier starts and reordered triggers must match'
+$west = New-TestCalendarTrigger '2026-12-05T22:00:00-05:00'
+$east = New-TestCalendarTrigger '2026-12-07T01:00:00+10:00'
+Assert-Test (@(Compare-TestCalendars $pair @($east, $west)).Count -eq 0) 'Equivalent offsets must use the Shanghai date and time'
+
+# Same time, different recurrences: swapping just their dates must still be detected.
+$alternates = @(
+    (New-TestCalendarTrigger '2026-12-07T11:00:00+08:00' 2),
+    $lateMorning.Replace('<ScheduleByDay>', '<Repetition><Interval>PT15M</Interval><Duration>PT1H</Duration></Repetition><ScheduleByDay>')
+)
+foreach ($alternate in $alternates) {
+    $differences = @(Compare-TestCalendars @($earlyMorning, $alternate) @($alternate.Replace('12-07', '12-05'), $lateMorning))
+    Assert-Test ($differences.Count -eq 1 -and $differences[0].Field -ceq 'calendar_dates' -and
+        $differences[0].Actual -ceq $differences[0].Expected) 'Dates must follow their recurrence even when the displayed date sets match'
+}
+$differences = @(Compare-TestCalendars $pair @($morning, $morning))
+Assert-Test (($differences.Field -join ',') -ceq 'calendar_times,calendar_signatures') 'A duplicate morning must not replace the evening trigger'
+$duplicates = @($earlyMorning, $earlyMorning, $lateMorning)
+Assert-Test (@(Compare-TestCalendars $duplicates @($lateMorning, $earlyMorning, $earlyMorning)).Count -eq 0) 'Duplicate definitions are interchangeable in XML order'
+$differences = @(Compare-TestCalendars $duplicates @($earlyMorning, $lateMorning, $lateMorning))
+Assert-Test ($differences.Count -eq 1 -and $differences[0].Field -ceq 'calendar_dates') 'Each duplicate needs a distinct planned start'
+
+$noStart = New-TestCalendarTrigger ''
+Assert-Test (@(Compare-TestCalendars @($noStart) @($noStart)).Count -eq 0) 'Two absent boundaries must retain their existing comparison'
+$differences = @(Compare-TestCalendars @($morning) @($noStart))
+Assert-Test (($differences.Field -join ',') -ceq 'calendar_times,calendar_dates,calendar_signatures') 'A missing boundary changed the existing diagnostics'
+foreach ($badStart in @('', 'not-a-date')) {
+    $badXml = $morning.Replace('2026-12-06T11:00:00+08:00', $badStart)
+    $invalidDate = $false
+    try { Compare-TestCalendars @($morning) @($badXml) | Out-Null } catch {
+        $invalidDate = $_.Exception.GetBaseException() -is [FormatException] -and
+            $_.FullyQualifiedErrorId -ceq 'FormatException,Microsoft.PowerShell.Commands.ForEachObjectCommand'
+    }
+    Assert-Test $invalidDate 'An empty or invalid boundary must raise the date parse error'
+}
 $missedHealthXml = $healthPlan.xml.Replace('<StartWhenAvailable>true</StartWhenAvailable>', '')
 Assert-Test (@(Get-ReportTaskDifferences -Plan $healthPlan -Xml $missedHealthXml).Count -eq 1) 'Health readback must detect a missing catch-up setting'
 Assert-Test ($healthFields['/t:Task/t:Actions/t:Exec/t:Command'] -match 'powershell') 'Health action must use PowerShell'

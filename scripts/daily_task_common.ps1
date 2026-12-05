@@ -45,7 +45,7 @@ function Assert-ReportTaskContext {
     }
 }
 
-function Get-ReportTaskXmlFields {
+function ConvertFrom-ReportTaskXml {
     param([string]$Xml)
     [xml]$document = $Xml
     $ns = [Xml.XmlNamespaceManager]::new($document.NameTable)
@@ -95,37 +95,19 @@ function Get-ReportTaskXmlFields {
     }
     $fields['action_count'] = @($document.SelectNodes('/t:Task/t:Actions/*', $ns)).Count
     $fields['trigger_count'] = @($document.SelectNodes('/t:Task/t:Triggers/*', $ns)).Count
-    $calendar = @($document.SelectNodes('/t:Task/t:Triggers/t:CalendarTrigger', $ns))
-    $fields['calendar_count'] = $calendar.Count
-    $fields['calendar_times'] = (($calendar | ForEach-Object {
-        $boundary = $_.SelectSingleNode('t:StartBoundary', $ns)
-        if ($null -eq $boundary) { '' } else {
-            ([DateTimeOffset]::Parse($boundary.InnerText)).ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm')
-        }
-    }) | Sort-Object) -join ';'
-    $fields['calendar_days'] = (($calendar | ForEach-Object {
-        $days = $_.SelectSingleNode('t:ScheduleByDay/t:DaysInterval', $ns)
-        if ($null -eq $days -or $days.InnerText -eq '') { '1' } else { $days.InnerText }
-    }) | Sort-Object) -join ';'
-    $fields['calendar_dates'] = (($calendar | ForEach-Object {
-        $boundary = $_.SelectSingleNode('t:StartBoundary', $ns)
-        if ($null -eq $boundary) { '' } else {
-            ([DateTimeOffset]::Parse($boundary.InnerText)).ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
-        }
-    }) | Sort-Object -Unique) -join ';'
-    $fields['calendar_enabled'] = if (@($calendar | Where-Object {
-        $enabled = $_.SelectSingleNode('t:Enabled', $ns)
-        $null -ne $enabled -and $enabled.InnerText -ne '' -and $enabled.InnerText -ne 'true'
-    }).Count -eq 0) { 'true' } else { 'false' }
-    # Keep each time bound to its own recurrence, weekday mask and limits.
-    $fields['calendar_signatures'] = (($calendar | ForEach-Object {
+    $calendar = @($document.SelectNodes('/t:Task/t:Triggers/t:CalendarTrigger', $ns) | ForEach-Object {
         $trigger = $_
-        $values = [ordered]@{}
-        foreach ($path in @('StartBoundary','Enabled','EndBoundary','ExecutionTimeLimit','ScheduleByDay/DaysInterval','ScheduleByWeek/WeeksInterval','Repetition/Interval','Repetition/Duration','Repetition/StopAtDurationEnd')) {
+        $boundary = $trigger.SelectSingleNode('t:StartBoundary', $ns)
+        $start = if ($null -ne $boundary) {
+            ([DateTimeOffset]::Parse($boundary.InnerText)).ToOffset([TimeSpan]::FromHours(8))
+        }
+        $values = [ordered]@{
+            StartBoundary = if ($null -eq $start) { '' } else { $start.ToString('HH:mm:ss.fffffff') }
+        }
+        foreach ($path in @('Enabled','EndBoundary','ExecutionTimeLimit','ScheduleByDay/DaysInterval','ScheduleByWeek/WeeksInterval','Repetition/Interval','Repetition/Duration','Repetition/StopAtDurationEnd')) {
             $xpath = (($path.Split('/') | ForEach-Object { 't:' + $_ }) -join '/')
             $node = $trigger.SelectSingleNode($xpath, $ns)
             $value = if ($null -eq $node) { '' } else { $node.InnerText }
-            if ($path -eq 'StartBoundary' -and $value) { $value = ([DateTimeOffset]::Parse($value)).ToOffset([TimeSpan]::FromHours(8)).ToString('HH:mm:ss.fffffff') }
             if ($path -eq 'Enabled' -and -not $value) { $value = 'true' }
             if ($path -eq 'ScheduleByDay/DaysInterval' -and -not $value -and $trigger.SelectSingleNode('t:ScheduleByDay',$ns)) { $value = '1' }
             if ($path -eq 'ScheduleByWeek/WeeksInterval' -and -not $value -and $trigger.SelectSingleNode('t:ScheduleByWeek',$ns)) { $value = '1' }
@@ -134,9 +116,29 @@ function Get-ReportTaskXmlFields {
         }
         $values['recurrence'] = (@($trigger.ChildNodes | Where-Object { $_.LocalName.StartsWith('ScheduleBy') } | ForEach-Object { $_.LocalName }) | Sort-Object) -join ','
         $values['weekdays'] = (@($trigger.SelectNodes('t:ScheduleByWeek/t:DaysOfWeek/*',$ns) | ForEach-Object { $_.LocalName }) | Sort-Object) -join ','
-        $values | ConvertTo-Json -Compress
+        [pscustomobject]@{
+            Start = $start
+            Days = if ($values['ScheduleByDay/DaysInterval']) { $values['ScheduleByDay/DaysInterval'] } else { '1' }
+            Enabled = $values['Enabled']
+            Signature = ($values | ConvertTo-Json -Compress)
+        }
+    })
+    $fields['calendar_count'] = $calendar.Count
+    $fields['calendar_times'] = (($calendar | ForEach-Object {
+        if ($null -eq $_.Start) { '' } else { $_.Start.ToString('HH:mm') }
     }) | Sort-Object) -join ';'
-    return $fields
+    $fields['calendar_days'] = ($calendar | ForEach-Object { $_.Days } | Sort-Object) -join ';'
+    $fields['calendar_dates'] = (($calendar | ForEach-Object {
+        if ($null -eq $_.Start) { '' } else { $_.Start.ToString('yyyy-MM-dd') }
+    }) | Sort-Object -Unique) -join ';'
+    $fields['calendar_enabled'] = if (@($calendar | Where-Object { $_.Enabled -ne 'true' }).Count) { 'false' } else { 'true' }
+    $fields['calendar_signatures'] = ($calendar | ForEach-Object { $_.Signature } | Sort-Object) -join ';'
+    return [pscustomobject]@{ Fields = $fields; Calendar = $calendar }
+}
+
+function Get-ReportTaskXmlFields {
+    param([string]$Xml)
+    return (ConvertFrom-ReportTaskXml -Xml $Xml).Fields
 }
 
 function Assert-ReportTaskOwned {
@@ -147,15 +149,36 @@ function Assert-ReportTaskOwned {
     }
 }
 
+function Test-ReportTaskCalendarDates {
+    param($Actual, $Expected)
+    if ($Actual.Fields['calendar_signatures'] -cne $Expected.Fields['calendar_signatures']) {
+        # Changed definitions already have their own differences. Preserve their date diagnostic.
+        $actualDates = $Actual.Fields['calendar_dates']
+        $expectedDates = $Expected.Fields['calendar_dates']
+        return $actualDates -ceq $expectedDates -or ($actualDates -and $actualDates -cle $expectedDates)
+    }
+    # Match time and recurrence first. For identical definitions pair starts earliest to earliest.
+    $actualTriggers = @($Actual.Calendar | Sort-Object -Property Signature, Start -CaseSensitive)
+    $expectedTriggers = @($Expected.Calendar | Sort-Object -Property Signature, Start -CaseSensitive)
+    for ($i = 0; $i -lt $actualTriggers.Count; $i++) {
+        if ($actualTriggers[$i].Start -gt $expectedTriggers[$i].Start) { return $false }
+    }
+    return $true
+}
+
 function Get-ReportTaskDifferences {
     param($Plan, [string]$Xml)
-    $actual = Get-ReportTaskXmlFields -Xml $Xml
-    $expected = Get-ReportTaskXmlFields -Xml $Plan.xml
+    $actual = ConvertFrom-ReportTaskXml -Xml $Xml
+    $expected = ConvertFrom-ReportTaskXml -Xml $Plan.xml
     $differences = @()
-    foreach ($key in $expected.Keys) {
-        if ($key -eq 'calendar_dates' -and $actual[$key] -and [string]$actual[$key] -cle [string]$expected[$key]) { continue }
-        if ([string]$actual[$key] -cne [string]$expected[$key]) {
-            $differences += [pscustomobject]@{ Field = $key; Actual = $actual[$key]; Expected = $expected[$key] }
+    foreach ($key in $expected.Fields.Keys) {
+        $matchesPlan = if ($key -eq 'calendar_dates') {
+            Test-ReportTaskCalendarDates -Actual $actual -Expected $expected
+        } else {
+            [string]$actual.Fields[$key] -ceq [string]$expected.Fields[$key]
+        }
+        if (-not $matchesPlan) {
+            $differences += [pscustomobject]@{ Field = $key; Actual = $actual.Fields[$key]; Expected = $expected.Fields[$key] }
         }
     }
     return $differences
