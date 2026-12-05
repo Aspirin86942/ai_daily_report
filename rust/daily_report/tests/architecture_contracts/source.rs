@@ -30,6 +30,7 @@ pub(super) struct CrateGraph {
     pub(super) binary_entry: bool,
     pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
+    pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Reference {
@@ -96,6 +97,16 @@ pub(super) fn build_crate_graph(root_file: &Path, binary_entry: bool) -> CrateGr
             location,
             bare_name,
         } = reference;
+        if let [alias, member] = path.as_slice() {
+            for import in scan.names.renamed_imports(*scope, alias) {
+                let (file, _) = location.rsplit_once(':').unwrap();
+                scan.graph
+                    .aliased_paths
+                    .entry(file.into())
+                    .or_default()
+                    .insert(format!("{import}::{member}"));
+            }
+        }
         let targets = scan.names.owners(*scope, path, *bare_name);
         let external = path.first().is_some_and(|name| name == "::");
         let path = if external { &path[1..] } else { &path[..] };
@@ -319,6 +330,14 @@ pub(super) struct ProductionTokens {
 }
 
 impl ProductionTokens {
+    pub(super) fn uses_member(&self, member: &str, providers: &[&str]) -> bool {
+        self.associated_paths.contains(member)
+            || providers.iter().any(|provider| {
+                self.associated_paths
+                    .contains(&format!("{provider}::{member}"))
+            })
+    }
+
     pub(super) fn parse(production: &str) -> Self {
         let mut facts = Self::default();
         facts.collect(production.parse().expect("tokenize production Rust"));
@@ -683,6 +702,7 @@ impl SourceVisitor<'_, '_> {
             return;
         }
         let previous_span = std::mem::replace(&mut self.span, span);
+        let previous_namespace = self.scope.namespace;
         let previous_attributes = self.clap_attributes.len();
         visit(self);
         if self.disabled {
@@ -694,6 +714,7 @@ impl SourceVisitor<'_, '_> {
         }
         self.disabled = false;
         self.span = previous_span;
+        self.scope.namespace = previous_namespace;
     }
 
     fn queue_clap_attribute(&mut self, meta: &Meta) {
@@ -803,15 +824,54 @@ impl<'ast> Visit<'ast> for SourceVisitor<'_, '_> {
             return;
         }
         let outer = self.scope.namespace;
-        if block
+        let mut items = block
             .stmts
             .iter()
-            .any(|stmt| matches!(stmt, syn::Stmt::Item(Item::Use(_) | Item::ExternCrate(_))))
-        {
+            .filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item),
+                _ => None,
+            })
+            .peekable();
+        if items.peek().is_some() {
             self.scope.namespace = self.scan.names.new_block(outer);
+            for item in items.filter(|item| {
+                matches!(
+                    item,
+                    Item::Enum(_)
+                        | Item::Struct(_)
+                        | Item::Union(_)
+                        | Item::Type(_)
+                        | Item::Trait(_)
+                        | Item::TraitAlias(_)
+                )
+            }) {
+                if let Some((name, _)) = declaration(item) {
+                    self.scan.names.declare_item(
+                        self.scope.namespace,
+                        unraw(&name),
+                        &self.scope.owner,
+                        false,
+                    );
+                }
+            }
         }
         visit::visit_block(self, block);
         self.scope.namespace = outer;
+    }
+
+    fn visit_generics(&mut self, generics: &'ast syn::Generics) {
+        if !self.disabled && generics.type_params().next().is_some() {
+            self.scope.namespace = self.scan.names.new_block(self.scope.namespace);
+            for param in generics.type_params() {
+                self.scan.names.declare_item(
+                    self.scope.namespace,
+                    unraw(&param.ident.to_string()),
+                    &self.scope.owner,
+                    false,
+                );
+            }
+        }
+        visit::visit_generics(self, generics);
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {

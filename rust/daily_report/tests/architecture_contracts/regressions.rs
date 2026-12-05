@@ -551,6 +551,69 @@ mod a {
 }
 
 #[test]
+fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
+    let root = fixture(&[
+        ("lib.rs", "mod config { pub enum ReportProfile { Personal } } mod direct; mod grouped; mod allowed; mod values; mod relative;"),
+        ("direct.rs", r#"
+            use crate::config::ReportProfile as Profile;
+            fn gate(c: &AppConfig) { let _ = c.personal_scan(); let _ = c.report.profile == Profile::Personal; }
+        "#),
+        ("grouped.rs", r#"
+            fn gate(c: &AppConfig) {
+                use crate::{config::{ReportProfile as Profile}};
+                let _ = matches!(c.report.profile, Profile::Personal);
+                use rusqlite::Connection as Db;
+                let _ = Db::open("test");
+                use ::chrono::FixedOffset as Offset;
+                let _ = Offset::east_opt(0);
+            }
+        "#),
+        ("allowed.rs", r#"
+            use crate::config::ReportProfile as Profile;
+            fn gate(c: &AppConfig) { let personal = c.personal_scan(); if personal {} }
+            fn other() { use crate::other::Mode as Profile; let _ = Profile::Personal; }
+            fn local() { enum Profile { Personal } let _ = Profile::Personal; }
+            fn generic<Profile: Flag>(_: Profile::Personal) {}
+            mod config { pub enum ReportProfile { Personal } }
+            fn same_module() { use self::config::ReportProfile as Local; let _ = Local::Personal; }
+            fn unrelated() {
+                use crate::other::{Connection as Db, ReportProfile as P};
+                let _ = Db::open(); let _ = P::Personal;
+            }
+            mod inner { enum Profile { Personal } fn other() { let _ = Profile::Personal; } }
+        "#),
+        ("values.rs", r#"
+            use crate::config::ReportProfile as Mode;
+            fn check() { fn Mode() {} let _ = Mode::Personal; }
+        "#),
+        ("relative.rs", r#"
+            use super::config::ReportProfile as Profile;
+            fn gate() { let _ = Profile::Personal; }
+        "#),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    let facts_for = |file: &str| {
+        let mut facts = super::source::ProductionTokens::parse(&graph.non_test_files[file]);
+        facts
+            .associated_paths
+            .extend(graph.aliased_paths[file].iter().cloned());
+        facts
+    };
+    for file in ["direct.rs", "grouped.rs", "values.rs", "relative.rs"] {
+        assert!(
+            facts_for(file).uses_member("ReportProfile::Personal", &["crate::config"]),
+            "{file}"
+        );
+    }
+    let grouped = facts_for("grouped.rs");
+    assert!(grouped.uses_member("Connection::open", &["rusqlite"]));
+    assert!(grouped.uses_member("FixedOffset::east_opt", &["chrono"]));
+    let allowed = facts_for("allowed.rs");
+    assert!(!allowed.uses_member("ReportProfile::Personal", &["crate::config"]));
+    assert!(!allowed.uses_member("Connection::open", &["rusqlite"]));
+}
+
+#[test]
 fn ownership_checks_read_rust_tokens_and_template_macro_arguments() {
     let facts = super::source::ProductionTokens::parse(
         r##"

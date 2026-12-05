@@ -413,8 +413,13 @@ fn repo_root() -> &'static Path {
         .unwrap()
 }
 
-fn production_sources() -> &'static BTreeMap<String, &'static str> {
-    static FILES: OnceLock<BTreeMap<String, &str>> = OnceLock::new();
+struct ProductionFile {
+    lines: usize,
+    tokens: source::ProductionTokens,
+}
+
+fn production_sources() -> &'static BTreeMap<String, ProductionFile> {
+    static FILES: OnceLock<BTreeMap<String, ProductionFile>> = OnceLock::new();
     FILES.get_or_init(|| {
         let rust = repo_root().join("rust").canonicalize().unwrap();
         let mut files = BTreeMap::new();
@@ -428,20 +433,16 @@ fn production_sources() -> &'static BTreeMap<String, &'static str> {
                     .to_str()
                     .unwrap()
                     .replace('\\', "/");
-                files.insert(relative, production.as_str());
+                let file = files.entry(relative).or_insert_with(|| ProductionFile {
+                    lines: production.lines().count(),
+                    tokens: source::ProductionTokens::parse(production),
+                });
+                if let Some(paths) = graph.aliased_paths.get(rel) {
+                    file.tokens.associated_paths.extend(paths.iter().cloned());
+                }
             }
         }
         files
-    })
-}
-
-fn production_tokens() -> &'static BTreeMap<String, source::ProductionTokens> {
-    static TOKENS: OnceLock<BTreeMap<String, source::ProductionTokens>> = OnceLock::new();
-    TOKENS.get_or_init(|| {
-        production_sources()
-            .iter()
-            .map(|(path, text)| (path.clone(), source::ProductionTokens::parse(text)))
-            .collect()
     })
 }
 
@@ -451,11 +452,11 @@ fn assert_owners(
     allowed: &[&str],
     matches: impl Fn(&source::ProductionTokens) -> bool,
 ) {
-    let owners: Vec<_> = production_tokens()
+    let owners: Vec<_> = production_sources()
         .iter()
-        .filter_map(|(path, tokens)| {
+        .filter_map(|(path, file)| {
             let relative = path.strip_prefix(scope)?;
-            matches(tokens).then_some(relative)
+            matches(&file.tokens).then_some(relative)
         })
         .collect();
     assert!(!owners.is_empty(), "missing production owner for {label}");
@@ -473,10 +474,13 @@ fn assert_owners(
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
     assert_owners("FixedOffset::east_opt", report, &["types.rs"], |tokens| {
-        tokens.associated_paths.contains("FixedOffset::east_opt")
+        tokens.uses_member("FixedOffset::east_opt", &["chrono"])
     });
     assert_owners("personal report profile", report, &["config/*"], |tokens| {
-        tokens.associated_paths.contains("ReportProfile::Personal")
+        tokens.uses_member(
+            "ReportProfile::Personal",
+            &["crate::config", "ai_daily_report::config"],
+        )
     });
     assert_owners(
         "verbatim UNC prefix",
@@ -522,7 +526,7 @@ fn single_source_of_truth_invariants() {
         ),
     ] {
         assert_owners(call, report, owners, |tokens| {
-            tokens.associated_paths.contains(call)
+            tokens.uses_member(call, &["rusqlite"])
         });
     }
     for name in [".cache-ledger.json", ".cache-ledger.next"] {
@@ -749,10 +753,10 @@ fn active_templates_match_release_manifest() {
             contents.as_bytes(),
             "packaged template bytes for {name}"
         );
-        let owners: Vec<_> = production_tokens()
+        let owners: Vec<_> = production_sources()
             .iter()
-            .flat_map(|(path, facts)| {
-                facts
+            .flat_map(|(path, file)| {
+                file.tokens
                     .embeddings
                     .iter()
                     .filter(move |file| *file == name)
@@ -837,7 +841,7 @@ fn workspace_non_test_line_ceiling() {
     const CEILING: usize = 31_800;
 
     let files = production_sources();
-    let total: usize = files.values().map(|source| source.lines().count()).sum();
+    let total: usize = files.values().map(|file| file.lines).sum();
     println!(
         "Production source: {total} lines across {} files (limit {CEILING})",
         files.len()

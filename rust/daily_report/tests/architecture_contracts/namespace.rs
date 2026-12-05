@@ -96,6 +96,42 @@ impl Names {
             .push((public, binding));
     }
 
+    // A block inherits imports from its parent. An inner module starts a new namespace.
+    pub(super) fn renamed_imports(&self, mut scope: usize, name: &str) -> Vec<String> {
+        let bindings = loop {
+            let ns = &self.0[scope];
+            if let Some(bindings) = ns.names.get(name) {
+                break Some(bindings);
+            }
+            if scope == ns.module {
+                break None;
+            }
+            scope = ns.parent.unwrap();
+        };
+        let mut imports = Vec::new();
+        for (_, binding) in bindings.into_iter().flatten() {
+            let Binding::Imported(path) = binding else {
+                continue;
+            };
+            let Some((original, provider)) = path.split_last().filter(|(ty, _)| *ty != name) else {
+                continue;
+            };
+            let before = imports.len();
+            for symbol in self.resolve(scope, provider, &mut BTreeSet::new(), None) {
+                if let Symbol::Module(id) = symbol {
+                    imports.push(match self.module_name(id) {
+                        ROOT => format!("crate::{original}"),
+                        module => format!("crate::{module}::{original}"),
+                    });
+                }
+            }
+            if imports.len() == before {
+                imports.push(path.join("::").trim_start_matches(':').to_owned());
+            }
+        }
+        imports
+    }
+
     pub(super) fn owners(
         &self,
         scope: usize,
