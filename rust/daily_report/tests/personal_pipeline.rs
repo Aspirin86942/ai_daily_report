@@ -9,7 +9,7 @@ use ai_daily_report::{
         EvidenceAttachment, Material, Selection, MAX_FILE_CHARS, MAX_REPORT_BYTES, MAX_USER_CHARS,
     },
     run::{
-        personal::{finish, PersonalInput},
+        personal::{resume_pending, PersonalInput},
         run_daily, App,
     },
     snapshots::{digest, SnapshotStore},
@@ -44,7 +44,6 @@ impl ModelTransport for Model {
         }]});
         Ok(HttpResponse {
             status: 200,
-            retry_after: None,
             body: serde_json::to_vec(&json!({
                 "choices":[{"finish_reason":"stop","message":{"content":report.to_string()}}],
                 "usage":{"prompt_tokens":100,"completion_tokens":100}
@@ -125,8 +124,12 @@ fn finish_frozen_v5(app: &App, request: ReportRequest) -> Result<ReportOutcome, 
         &[json!(input.selection.materials[0].source)],
         now,
     )?;
-    let started = Instant::now();
-    finish(app, id, started, started + Duration::from_secs(60))
+    let lock = ai_daily_report::infra::locking::ReportLock::acquire(
+        &app.store.path,
+        &app.config.report.scope_id,
+        Duration::from_secs(5),
+    )?;
+    resume_pending(app, &app.store.get(id)?, &lock, Instant::now())
 }
 
 #[test]
@@ -905,7 +908,6 @@ impl ModelTransport for CompactionModel {
         }
         Ok(HttpResponse {
             status: 200,
-            retry_after: None,
             body: serde_json::to_vec(&json!({"choices":[{"finish_reason":"stop","message":{"content":report.to_string()}}],"usage":{"prompt_tokens":100,"completion_tokens":100}})).unwrap(),
         })
     }
@@ -1060,7 +1062,6 @@ impl ModelTransport for StaticDraftModel {
         self.sent.fetch_add(1, Ordering::SeqCst);
         Ok(HttpResponse {
             status: 200,
-            retry_after: None,
             body: serde_json::to_vec(&json!({
                 "choices":[{"finish_reason":"stop","message":{"content":self.draft.to_string()}}],
                 "usage":{"prompt_tokens":100,"completion_tokens":100}

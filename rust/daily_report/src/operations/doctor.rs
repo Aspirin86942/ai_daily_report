@@ -3,6 +3,7 @@ use crate::{
         fs::{reject_redirects, write_synced},
         locking::ReportLock,
     },
+    reports::personal::{Selection, DAILY_COMPACT_PROMPT, DAILY_PROMPT, DAILY_RENDER_TEMPLATE},
     run::App,
     scan::Scanner,
     types, ReportError,
@@ -14,20 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const TEMPLATES: &[(&str, &str)] = &[
-    (
-        "daily_prompt.md",
-        include_str!("../../../../templates/daily_prompt.md"),
-    ),
-    (
-        "daily_compact_prompt.md",
-        include_str!("../../../../templates/daily_compact_prompt.md"),
-    ),
-    (
-        "daily_render_template.md",
-        include_str!("../../../../templates/daily_render_template.md"),
-    ),
-];
+pub const TEMPLATES: &[(&str, &str)] = &[DAILY_PROMPT, DAILY_COMPACT_PROMPT, DAILY_RENDER_TEMPLATE];
 
 pub fn doctor(app: &App, check_model: bool, now: DateTime<Utc>) -> Result<Value, ReportError> {
     if !app.config.paths.work_dir.is_dir() {
@@ -90,13 +78,7 @@ pub fn doctor(app: &App, check_model: bool, now: DateTime<Utc>) -> Result<Value,
 }
 
 pub fn model_check(app: &App, now: DateTime<Utc>) -> Result<Value, ReportError> {
-    use crate::{
-        model::ModelRunner,
-        reports::{
-            data::ReportSource,
-            personal::{Material, Selection},
-        },
-    };
+    use crate::model::ModelRunner;
     let _lock = ReportLock::acquire(
         &app.store.path,
         &app.config.report.scope_id,
@@ -109,14 +91,7 @@ pub fn model_check(app: &App, now: DateTime<Utc>) -> Result<Value, ReportError> 
         app.fingerprint(false)?,
     )?;
     let text = "这是虚构的接口检查材料：一份采购审批方案处于待评审草稿状态，尚未生效。";
-    let mut selection = Selection::default();
-    selection.summary.selected_chars = text.chars().count();
-    selection.materials.push(Material {
-        source: ReportSource::user(text, now),
-        text: text.into(),
-        evidence: vec![],
-        priority: 0,
-    });
+    let selection = Selection::from_user_note(text.into(), now);
     let plan = crate::run::personal::prepare_model_check(app, &context, selection)?;
     let personal_snapshots = app
         .processing

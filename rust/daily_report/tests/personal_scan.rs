@@ -25,7 +25,6 @@ fn model_response(items: Vec<Value>) -> HttpResponse {
     let response = json!({"schema_version":5,"items":items});
     HttpResponse {
         status: 200,
-        retry_after: None,
         body: serde_json::to_vec(&json!({
             "choices":[{"finish_reason":"stop","message":{"content":response.to_string()}}],
             "usage":{"prompt_tokens":100,"completion_tokens":100}
@@ -1090,7 +1089,7 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
         infra::json::fingerprint,
         model::{personal::prepare_detailed_scan, ModelRunner},
         reports::personal::{Selection, DETAILED_SCAN_TEMPLATE},
-        run::personal::{finish, PersonalInput},
+        run::personal::PersonalInput,
         snapshots::SnapshotStore,
     };
     use std::time::Instant;
@@ -1240,16 +1239,8 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
         different_path.paths.work_dir = different_path.paths.work_dir.join("other-work");
         for changed in [restricted, different_model, different_path] {
             f.app.config = changed;
-            let started = Instant::now();
             assert_eq!(
-                finish(
-                    &f.app,
-                    &run.run_id,
-                    started,
-                    started + Duration::from_secs(60)
-                )
-                .unwrap_err()
-                .code,
+                run_daily(f.request(), &f.app).unwrap_err().code,
                 "SNAPSHOT_CONTEXT_MISMATCH"
             );
         }
@@ -1374,7 +1365,7 @@ fn material_checkpoint_resumes_before_selection_and_replays_the_committed_reques
                 "statement_kind":"observed","source_ids":[file["source_id"]]
             }]});
             self.sent.lock().unwrap().push(payload);
-            Ok(HttpResponse { status:200, retry_after:None, body:serde_json::to_vec(
+            Ok(HttpResponse { status:200, body:serde_json::to_vec(
                 &json!({"choices":[{"finish_reason":"stop","message":{"content":output.to_string()}}]})
             ).unwrap() })
         }

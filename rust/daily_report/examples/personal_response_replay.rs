@@ -47,7 +47,6 @@ impl ModelTransport for SavedResponse {
             .ok_or(TransportFailure::Configuration)?;
         Ok(HttpResponse {
             status: 200,
-            retry_after: None,
             body: response.clone(),
         })
     }

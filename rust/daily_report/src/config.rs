@@ -7,6 +7,7 @@ use daily_parsers::settings::ScannerSettings;
 pub use evidence::ArchiveSettings;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+pub(crate) use validate::valid_endpoint_url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

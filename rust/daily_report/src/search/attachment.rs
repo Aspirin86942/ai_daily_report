@@ -1,9 +1,11 @@
 use super::{terms, Fragment};
-use crate::reports::personal::{compact_ranges_label, range_label, PersonalReport};
+use crate::reports::personal::{
+    compact_ranges_label, context_visible, range_label, source_label, PersonalReport,
+};
 use daily_parsers::contract::SourceRange;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 // Keep positions in the immutable, hash-verified publication. The report may also
 // contain source blocks that were omitted from the published attachment.
@@ -23,11 +25,14 @@ fn anchor(line: &str) -> Option<&str> {
 }
 
 fn source_index(anchor: &str, report: &PersonalReport) -> Option<usize> {
-    let label = anchor.split('-').next()?.strip_prefix('s')?;
-    let number = label.parse::<usize>().ok()?;
-    (number <= report.sources.len() && label == format!("{number:03}"))
-        .then_some(number)?
-        .checked_sub(1)
+    let label = anchor.split('-').next()?;
+    let index = label
+        .strip_prefix('s')?
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)?;
+    (index < report.sources.len() && label == source_label(index).to_ascii_lowercase())
+        .then_some(index)
 }
 
 fn caption_kind(line: &str) -> &str {
@@ -65,22 +70,12 @@ fn markdown_text(text: &str) -> String {
 
 fn visible_contexts(report: &PersonalReport, index: usize) -> Vec<&Value> {
     let source = &report.sources[index];
-    let lines: BTreeSet<_> = report
-        .evidence
-        .get(&source.source_id)
-        .into_iter()
-        .flatten()
-        .flat_map(|r| r.quote.lines().map(str::trim))
-        .collect();
+    let visible = context_visible(report.references(source));
     source.coverage_limits["personal"]["context"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| {
-            c["text"]
-                .as_str()
-                .is_some_and(|text| !text.lines().all(|line| lines.contains(line.trim())))
-        })
+        .filter(|c| c["text"].as_str().is_some_and(&visible))
         .collect()
 }
 
@@ -105,10 +100,7 @@ fn context_literal<'a>(
     if actual_range != label && actual_range != compact {
         return None;
     }
-    let raw = context["text"]
-        .as_str()?
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let raw = crate::reports::normalize_newlines(context["text"].as_str()?);
     let literal = if displayed == raw {
         displayed
     } else if linked && displayed.trim() == raw.trim() {
@@ -259,7 +251,7 @@ impl Section<'_> {
         let body = if let Some((before, literal, after)) = literal_block {
             let literal = verbatim_html_text(literal);
             if let Some(r) =
-                reference.filter(|r| r.quote.replace("\r\n", "\n").replace('\r', "\n") == literal)
+                reference.filter(|r| crate::reports::normalize_newlines(&r.quote) == literal)
             {
                 source_ranges = Some(json!(r.ranges));
             } else if let Some(c) = self.context {
@@ -279,7 +271,7 @@ impl Section<'_> {
         } else if let Some((target, quote, ranges)) = target.and_then(|id| {
             let displayed = printed.get(id)?.as_str();
             let (quote, ranges) = if let Some(r) = reference {
-                (r.quote.replace("\r\n", "\n").replace('\r', "\n") == displayed)
+                (crate::reports::normalize_newlines(&r.quote) == displayed)
                     .then(|| (displayed, json!(r.ranges)))?
             } else {
                 context_literal(self.context?, displayed, range.as_deref(), true)?
@@ -316,10 +308,7 @@ impl Section<'_> {
             terms::append_literal(&mut literals, &visible);
             visible
         };
-        let label = self
-            .source
-            .map(|i| format!("S{:03}", i + 1))
-            .unwrap_or_default();
+        let label = self.source.map(source_label).unwrap_or_default();
         let title = source.map_or_else(
             || "完整依据".to_owned(),
             |source| {

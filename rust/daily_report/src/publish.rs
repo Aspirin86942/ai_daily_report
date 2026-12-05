@@ -15,13 +15,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const OUTPUT_PATH_REDIRECTED: &str = "OUTPUT_PATH_REDIRECTED";
+
 pub struct Publisher<'a> {
     pub root: PathBuf,
     pub store: &'a Store,
 }
 
 fn output_hash(path: &Path) -> Result<Option<String>, ReportError> {
-    optional_file_sha256(path, "OUTPUT_PATH_REDIRECTED")
+    optional_file_sha256(path, OUTPUT_PATH_REDIRECTED)
 }
 
 fn attachment(
@@ -43,7 +45,7 @@ fn attachment(
 
 pub(crate) fn verify_attachment(target: &Path, report_json: &str) -> Result<(), ReportError> {
     if let Some((date, evidence)) = attachment(report_json, |report| {
-        reject_redirects(target, "OUTPUT_PATH_REDIRECTED")?;
+        reject_redirects(target, OUTPUT_PATH_REDIRECTED)?;
         report.validate_output_size(fs::metadata(target)?.len())?;
         report.validate_output(&fs::read_to_string(target)?)
     })? {
@@ -54,6 +56,25 @@ pub(crate) fn verify_attachment(target: &Path, report_json: &str) -> Result<(), 
         verify_attachment_file(&path, &evidence.sha256)?;
     }
     Ok(())
+}
+
+fn validate_staged_attachment(
+    run: &RunRecord,
+    markdown: &str,
+    config: Option<&crate::config::AppConfig>,
+) -> Result<Option<(String, EvidenceAttachment)>, ReportError> {
+    attachment(run.report_json.as_deref().unwrap_or("{}"), |report| {
+        report.validate_output(markdown)?;
+        if run.phase == RunPhase::DbCommitted
+            && report.sources.iter().any(|s| s.source_kind == "file")
+        {
+            let config = config.ok_or_else(crate::evidence::permission_denied)?;
+            if !crate::evidence::denied_sources(config, report.sources.iter())?.is_empty() {
+                return Err(crate::evidence::permission_denied());
+            }
+        }
+        Ok(())
+    })
 }
 
 fn verify_attachment_file(path: &Path, expected: &str) -> Result<(), ReportError> {
@@ -80,7 +101,7 @@ fn plain_path(path: &Path) -> Result<PathBuf, ReportError> {
 
 impl<'a> Publisher<'a> {
     pub fn new(root: &Path, store: &'a Store) -> Result<Self, ReportError> {
-        reject_redirects(root, "OUTPUT_PATH_REDIRECTED")?;
+        reject_redirects(root, OUTPUT_PATH_REDIRECTED)?;
         fs::create_dir_all(root)?;
         Ok(Self {
             root: plain_path(&fs::canonicalize(root)?)?,
@@ -113,7 +134,7 @@ impl<'a> Publisher<'a> {
                 "报告路径超出输出目录",
             ));
         }
-        reject_redirects(path, "OUTPUT_PATH_REDIRECTED")
+        reject_redirects(path, OUTPUT_PATH_REDIRECTED)
     }
 
     fn conflict(&self, run: &RunRecord, body: &[u8]) -> Result<(), ReportError> {
@@ -134,7 +155,7 @@ impl<'a> Publisher<'a> {
         if path.exists() {
             return verify();
         }
-        write_immutable(&path, body, None, "OUTPUT_PATH_REDIRECTED", |_| verify())
+        write_immutable(&path, body, None, OUTPUT_PATH_REDIRECTED, |_| verify())
     }
 
     fn publish_attachment(
@@ -160,7 +181,7 @@ impl<'a> Publisher<'a> {
             &path,
             evidence.markdown.as_bytes(),
             None,
-            "OUTPUT_PATH_REDIRECTED",
+            OUTPUT_PATH_REDIRECTED,
             |_| Ok(()),
         )?;
         verify_attachment_file(&path, &evidence.sha256)
@@ -192,6 +213,44 @@ impl<'a> Publisher<'a> {
             .as_deref()
             .filter(|body| !body.is_empty() && (staged || run.phase == RunPhase::Published))
             .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "报告正文尚未提交数据库"))?;
+        let body = markdown.as_bytes();
+        let expected = digest(body);
+        let (target, period_label) = self.resolve_target_and_verify_staged(&run, &expected)?;
+        let evidence = match period_label {
+            Some(_) => None,
+            None => validate_staged_attachment(&run, markdown, config)?,
+        };
+        let existing = output_hash(&target)?;
+        let already_written = existing == run.expected_sha256;
+        if already_written && run.error_code.as_deref() == Some("OUTPUT_CONFLICT_CAPTURED") {
+            return Err(ReportError::new(
+                "OUTPUT_CONFLICT_CAPTURED",
+                "替换期间的外部修改已保存，需先处理冲突",
+            ));
+        }
+        if !already_written && existing.is_some() && !(staged && existing == run.previous_sha256) {
+            self.conflict(&run, body)?;
+            return Err(ReportError::new(
+                "OUTPUT_CONFLICT",
+                "已有报告被外部修改，候选正文已保存到冲突目录",
+            ));
+        }
+        // Publish the attachment first; a visible summary must have usable evidence.
+        self.publish_attachment(&evidence, &target)?;
+        if !already_written {
+            self.write_summary(&run, &target, body, existing, now)?;
+        }
+        if staged {
+            self.store.mark_published(run_id, &expected, now)?;
+        }
+        Ok(target)
+    }
+
+    fn resolve_target_and_verify_staged(
+        &self,
+        run: &RunRecord,
+        expected: &str,
+    ) -> Result<(PathBuf, Option<String>), ReportError> {
         let period_label = if matches!(run.run_kind.as_str(), "weekly" | "monthly") {
             let raw = run
                 .report_json
@@ -224,9 +283,7 @@ impl<'a> Publisher<'a> {
                 "报告目录与已提交记录不一致",
             ));
         }
-        let body = markdown.as_bytes();
-        let expected = digest(body);
-        if run.expected_sha256.as_deref() != Some(&expected) {
+        if run.expected_sha256.as_deref() != Some(expected) {
             return Err(ReportError::new(
                 "STAGED_REPORT_HASH_MISMATCH",
                 "已提交报告正文的哈希不符",
@@ -234,11 +291,11 @@ impl<'a> Publisher<'a> {
         }
         let current = self
             .store
-            .publication_pointer(&run, period_label.as_deref())?;
-        let expected_current = if staged {
+            .publication_pointer(run, period_label.as_deref())?;
+        let expected_current = if run.phase == RunPhase::DbCommitted {
             run.previous_run_id.as_deref()
         } else {
-            Some(run_id)
+            Some(run.run_id.as_str())
         };
         if current.as_deref() != expected_current {
             return Err(ReportError::new(
@@ -246,44 +303,7 @@ impl<'a> Publisher<'a> {
                 "正式报告版本已经变化",
             ));
         }
-        let evidence = if period_label.is_some() {
-            None
-        } else {
-            attachment(run.report_json.as_deref().unwrap_or("{}"), |report| {
-                report.validate_output(markdown)?;
-                if staged && report.sources.iter().any(|s| s.source_kind == "file") {
-                    let config = config.ok_or_else(crate::evidence::permission_denied)?;
-                    if !crate::evidence::denied_sources(config, report.sources.iter())?.is_empty() {
-                        return Err(crate::evidence::permission_denied());
-                    }
-                }
-                Ok(())
-            })?
-        };
-        let existing = output_hash(&target)?;
-        let already_written = existing == run.expected_sha256;
-        if already_written && run.error_code.as_deref() == Some("OUTPUT_CONFLICT_CAPTURED") {
-            return Err(ReportError::new(
-                "OUTPUT_CONFLICT_CAPTURED",
-                "替换期间的外部修改已保存，需先处理冲突",
-            ));
-        }
-        if !already_written && existing.is_some() && !(staged && existing == run.previous_sha256) {
-            self.conflict(&run, body)?;
-            return Err(ReportError::new(
-                "OUTPUT_CONFLICT",
-                "已有报告被外部修改，候选正文已保存到冲突目录",
-            ));
-        }
-        // Publish the attachment first; a visible summary must have usable evidence.
-        self.publish_attachment(&evidence, &target)?;
-        if !already_written {
-            self.write_summary(&run, &target, body, existing, now)?;
-        }
-        if staged {
-            self.store.mark_published(run_id, &expected, now)?;
-        }
-        Ok(target)
+        Ok((target, period_label))
     }
 
     fn write_summary(

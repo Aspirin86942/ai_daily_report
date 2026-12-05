@@ -1,9 +1,10 @@
-use super::{PersonalItem, Selection, MAX_BODY_CHARS};
 use crate::{
-    infra::json::valid_hash,
     reports::{
         environment,
-        personal::{bounded_body, compile_template},
+        personal::{
+            bounded_body, compile_template, EvidenceAttachment, PersonalItem, Selection,
+            MAX_BODY_CHARS,
+        },
     },
     ReportError,
 };
@@ -33,11 +34,7 @@ impl PublicationRules {
             && !self.prompts.summary.trim().is_empty()
             && !self.prompts.compaction.trim().is_empty()
             && !self.template.trim().is_empty()
-            && self
-                .evidence_link
-                .strip_prefix(&format!("attachments/{date}."))
-                .and_then(|link| link.strip_suffix(".md"))
-                .is_some_and(valid_hash)
+            && EvidenceAttachment::is_valid_link(&self.evidence_link, date)
             && selection
                 .materials
                 .iter()

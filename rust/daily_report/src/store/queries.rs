@@ -47,6 +47,18 @@ pub(crate) fn personal_run_key(run_id: &str) -> String {
     format!("{PERSONAL_RUN_PREFIX}{run_id}")
 }
 
+pub(crate) fn parse_personal_calls_used(
+    record: Option<&str>,
+    invalid_message: &str,
+) -> Result<u64, ReportError> {
+    let Some(record) = record else {
+        return Ok(0);
+    };
+    serde_json::from_str::<serde_json::Value>(record)?["used"]
+        .as_u64()
+        .ok_or_else(|| ReportError::new("PERSONAL_CALL_RECORD_INVALID", invalid_message))
+}
+
 pub(crate) fn personal_calls_key(scope: &str, date: &str) -> String {
     format!("{PERSONAL_CALLS_PREFIX}{scope}:{date}")
 }

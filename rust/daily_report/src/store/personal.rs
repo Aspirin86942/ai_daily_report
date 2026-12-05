@@ -2,7 +2,8 @@
 use super::{
     metadata,
     queries::{
-        clear_snapshot_refs, personal_calls_key, personal_run_key, personal_summary_key, read_run,
+        clear_snapshot_refs, parse_personal_calls_used, personal_calls_key, personal_run_key,
+        personal_summary_key, read_run,
     },
     timestamp, RunRecord, RunStatus, Store, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER,
     PERSONAL_RUN_PREFIX,
@@ -286,12 +287,7 @@ fn update_personal_summary(
 }
 
 fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
-    match metadata(conn, key)? {
-        None => Ok(0),
-        Some(value) => serde_json::from_str::<Value>(&value)?["used"]
-            .as_u64()
-            .ok_or_else(|| ReportError::new("PERSONAL_CALL_RECORD_INVALID", "调用计数记录无效")),
-    }
+    parse_personal_calls_used(metadata(conn, key)?.as_deref(), "调用计数记录无效")
 }
 
 pub(super) fn record_call(conn: &Connection, run: &Value) -> Result<(), ReportError> {

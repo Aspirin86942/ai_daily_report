@@ -1,7 +1,10 @@
 use super::{fragment, invalid, PersonalReport};
-use crate::{reports::data::ReportSource, ReportError};
+use crate::{
+    reports::data::{EvidenceRef, ReportSource},
+    ReportError,
+};
 use daily_parsers::contract::{SourceRange, SourceRangeUnit};
-use minijinja::{context, Template};
+use minijinja::{context, Template, Value};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 
@@ -56,73 +59,25 @@ impl<'a> MaterialRenderer<'a> {
         source: &'a ReportSource,
         label: &str,
     ) -> Result<String, ReportError> {
-        let refs = self
-            .report
-            .evidence
-            .get(&source.source_id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let refs = self.report.references(source);
         let contexts = block_context(source)?;
-        let mut parts = Vec::new();
-        let anchor = label.to_ascii_lowercase();
-        let path = source.relative_path.as_deref().unwrap_or("");
-        let mut originals = Vec::new();
-        let mut add = |kind: &str, text: &'a str, ranges: &[SourceRange], shared: Option<&str>| {
-            let part_anchor = format!("{anchor}-p{}", parts.len() + 1);
-            let previous = if self.dedup_shared {
-                shared.or_else(|| self.seen.get(text).map(String::as_str))
-            } else {
-                None
-            };
-            let printed_at = previous.unwrap_or(&part_anchor).to_owned();
-            let mut range = if self.complete {
-                compact_ranges_label(ranges)
-            } else {
-                ranges
-                    .iter()
-                    .map(range_label)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            };
-            if range.is_empty() && kind == "本次读取" {
-                let metadata = &source.coverage_limits["personal"];
-                if let (Some(start), Some(end)) = (
-                    metadata["excerpt_start"].as_u64(),
-                    metadata["excerpt_end"].as_u64(),
-                ) {
-                    range = format!("摘录字符 [{start}, {end})");
-                }
-            }
-            parts.push(context! {
-                kind, range => &range, anchor => &part_anchor, previous,
-                text => if previous.is_none() { text } else { "" },
-            });
-            if self.complete {
-                originals.push((
-                    part_anchor.clone(),
-                    previous.map(str::to_owned),
-                    text,
-                    range,
-                ));
-            }
-            if self.dedup_shared && previous.is_none() {
-                self.seen.insert(text, part_anchor);
-            }
-            printed_at
+        let mut parts = BlockParts {
+            source,
+            anchor: label.to_ascii_lowercase(),
+            seen: &mut self.seen,
+            complete: self.complete,
+            dedup_shared: self.dedup_shared,
+            parts: Vec::new(),
         };
+        let path = source.relative_path.as_deref().unwrap_or("");
         if !contexts.is_empty() {
-            let lines: BTreeSet<_> = refs
-                .iter()
-                .flat_map(|r| r.quote.lines().map(str::trim))
-                .collect();
-            for context in contexts {
-                if !context.text.lines().all(|line| lines.contains(line.trim())) {
-                    let shared = self
-                        .headings
-                        .get(&(path, context.text.trim()))
-                        .and_then(Option::as_deref);
-                    add("表头、标题或单位", context.text, &context.ranges, shared);
-                }
+            let visible = context_visible(refs);
+            for context in contexts.into_iter().filter(|c| visible(c.text)) {
+                let shared = self
+                    .headings
+                    .get(&(path, context.text.trim()))
+                    .and_then(Option::as_deref);
+                parts.add("表头、标题或单位", context.text, &context.ranges, shared);
             }
         }
         for reference in refs {
@@ -131,7 +86,7 @@ impl<'a> MaterialRenderer<'a> {
                 "after" => "变更后",
                 _ => "本次读取",
             };
-            let printed_at = add(kind, &reference.quote, &reference.ranges, None);
+            let printed_at = parts.add(kind, &reference.quote, &reference.ranges, None);
             for line in reference.quote.lines() {
                 if let Some(location) = self.headings.get_mut(&(path, line.trim())) {
                     location.get_or_insert_with(|| printed_at.clone());
@@ -139,11 +94,11 @@ impl<'a> MaterialRenderer<'a> {
             }
         }
         if source.source_kind == "user_statement" {
-            add("用户陈述", &self.report.user_notes, &[], None);
+            parts.add("用户陈述", &self.report.user_notes, &[], None);
         }
         let mut view = context! {
-            section => "material", label, anchor => &anchor, path => source.relative_path.as_deref(),
-            observed => &source.observed_at_utc, unverified => source.unverified(), parts,
+            section => "material", label, anchor => &parts.anchor, path => source.relative_path.as_deref(),
+            observed => &source.observed_at_utc, unverified => source.unverified(), parts => parts.parts.iter().map(MaterialPart::view).collect::<Vec<_>>(),
         };
         let omitted;
         if self.complete {
@@ -151,26 +106,113 @@ impl<'a> MaterialRenderer<'a> {
             view = context! { omitted => &omitted, ..view };
         }
         let block = fragment(template, view)?;
-        if self.complete
-            && (!block
-                .lines()
-                .any(|line| line == format!("<a id=\"{anchor}\"></a>"))
-                || originals.into_iter().any(|(part, previous, text, range)| {
-                    let body_ok = if let Some(prev) = previous {
-                        block.contains(&format!("[查看相同原文](#{prev})"))
-                    } else {
-                        block.contains(&format!(
-                            "<a id=\"{part}\"></a>\n<pre><code>{}</code></pre>",
-                            crate::reports::source_verbatim(text)
-                        ))
-                    };
-                    !body_ok || !block.contains(&crate::reports::markdown_inline(&range))
-                }))
-        {
-            return Err(invalid("依据模板缺少原文、位置或引用锚点"));
+        if self.complete {
+            parts.verify_bounded_block(&block)?;
         }
         Ok(block)
     }
+}
+
+struct BlockParts<'a, 'seen> {
+    source: &'a ReportSource,
+    anchor: String,
+    seen: &'seen mut HashMap<&'a str, String>,
+    complete: bool,
+    dedup_shared: bool,
+    parts: Vec<MaterialPart<'a>>,
+}
+
+struct MaterialPart<'a> {
+    kind: &'static str,
+    range: String,
+    anchor: String,
+    previous: Option<String>,
+    text: &'a str,
+}
+
+impl MaterialPart<'_> {
+    fn view(&self) -> Value {
+        context! {kind => self.kind, range => &self.range, anchor => &self.anchor, previous => &self.previous,
+        text => if self.previous.is_none() { self.text } else { "" }}
+    }
+
+    fn published_in(&self, block: &str) -> bool {
+        let literal = match &self.previous {
+            Some(prev) => format!("[查看相同原文](#{prev})"),
+            None => format!(
+                "<a id=\"{}\"></a>\n<pre><code>{}</code></pre>",
+                self.anchor,
+                crate::reports::source_verbatim(self.text)
+            ),
+        };
+        block.contains(&literal) && block.contains(&crate::reports::markdown_inline(&self.range))
+    }
+}
+
+impl<'a> BlockParts<'a, '_> {
+    fn add(
+        &mut self,
+        kind: &'static str,
+        text: &'a str,
+        ranges: &[SourceRange],
+        shared: Option<&str>,
+    ) -> String {
+        let part_anchor = format!("{}-p{}", self.anchor, self.parts.len() + 1);
+        let previous = if self.dedup_shared {
+            shared.or_else(|| self.seen.get(text).map(String::as_str))
+        } else {
+            None
+        };
+        let printed_at = previous.unwrap_or(&part_anchor).to_owned();
+        let mut range = if self.complete {
+            compact_ranges_label(ranges)
+        } else {
+            ranges
+                .iter()
+                .map(range_label)
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        if range.is_empty() && kind == "本次读取" {
+            let metadata = &self.source.coverage_limits["personal"];
+            if let (Some(start), Some(end)) = (
+                metadata["excerpt_start"].as_u64(),
+                metadata["excerpt_end"].as_u64(),
+            ) {
+                range = format!("摘录字符 [{start}, {end})");
+            }
+        }
+        let previous = previous.map(str::to_owned);
+        if self.dedup_shared && previous.is_none() {
+            self.seen.insert(text, part_anchor.clone());
+        }
+        self.parts.push(MaterialPart {
+            kind,
+            text,
+            range,
+            anchor: part_anchor,
+            previous,
+        });
+        printed_at
+    }
+
+    fn verify_bounded_block(&self, block: &str) -> Result<(), ReportError> {
+        let anchor = format!("<a id=\"{}\"></a>", self.anchor);
+        if !block.lines().any(|line| line == anchor)
+            || self.parts.iter().any(|part| !part.published_in(block))
+        {
+            return Err(invalid("依据模板缺少原文、位置或引用锚点"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn context_visible(refs: &[EvidenceRef]) -> impl Fn(&str) -> bool + '_ {
+    let lines: BTreeSet<_> = refs
+        .iter()
+        .flat_map(|r| r.quote.lines().map(str::trim))
+        .collect();
+    move |text| !text.lines().all(|line| lines.contains(line.trim()))
 }
 
 #[derive(Deserialize)]
@@ -230,90 +272,52 @@ fn unit_label(unit: SourceRangeUnit) -> &'static str {
 }
 
 pub(crate) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
-    if ranges.is_empty() {
-        return String::new();
-    }
     struct Group {
-        label: Option<String>,
-        unit: SourceRangeUnit,
-        start: u64,
-        end: u64,
-        cols: Vec<(u64, u64)>,
+        span: SourceRange,
+        columns: Vec<(u64, u64)>,
     }
-    let mut groups: Vec<Group> = Vec::new();
-    for r in ranges {
-        let label = r
-            .label
-            .as_deref()
-            .map(|text| text.replace(['\r', '\n'], " "));
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|g| g.label == label && g.unit == r.unit && g.start == r.start && g.end == r.end)
-        {
-            if let (Some(cs), Some(ce)) = (r.column_start, r.column_end) {
-                group.cols.push((cs, ce));
-            }
+    let mut groups = Vec::<Group>::new();
+    for range in ranges {
+        let mut span = range.clone();
+        let column = span.column_start.take().zip(span.column_end.take());
+        span.label = span.label.map(|label| label.replace(['\r', '\n'], " "));
+        if let Some(group) = groups.iter_mut().find(|group| group.span == span) {
+            group.columns.extend(column);
         } else {
-            let cols = match (r.column_start, r.column_end) {
-                (Some(cs), Some(ce)) => vec![(cs, ce)],
-                _ => Vec::new(),
-            };
             groups.push(Group {
-                label,
-                unit: r.unit,
-                start: r.start,
-                end: r.end,
-                cols,
+                span,
+                columns: column.into_iter().collect(),
             });
         }
     }
     for group in &mut groups {
-        group.cols = merge_spans(std::mem::take(&mut group.cols));
+        group.columns = merge_spans(std::mem::take(&mut group.columns));
     }
-    let mut merged: Vec<Group> = Vec::new();
-    for group in groups {
-        if let Some(prev) = merged.last_mut().filter(|prev| {
-            prev.label == group.label
-                && prev.unit == group.unit
-                && prev.cols == group.cols
-                && group.start <= prev.end
-                && prev.start <= group.end
-        }) {
-            prev.start = prev.start.min(group.start);
-            prev.end = prev.end.max(group.end);
-        } else {
-            merged.push(group);
+    groups.dedup_by(|next, prev| {
+        if next.span.label != prev.span.label
+            || next.span.unit != prev.span.unit
+            || next.columns != prev.columns
+            || next.span.start > prev.span.end
+            || prev.span.start > next.span.end
+        {
+            return false;
         }
-    }
-    merged
+        prev.span.start = prev.span.start.min(next.span.start);
+        prev.span.end = prev.span.end.max(next.span.end);
+        true
+    });
+    groups
         .into_iter()
-        .map(|g| {
-            let unit = unit_label(g.unit);
-            let mut location = match g.unit {
-                SourceRangeUnit::TextChar | SourceRangeUnit::Byte => {
-                    format!("{unit} [{}, {})", g.start, g.end)
-                }
-                _ => format!("第 {} {unit}", format_positions(g.start, g.end)),
-            };
-            if !g.cols.is_empty() {
-                let cols = g
-                    .cols
-                    .into_iter()
-                    .map(|(cs, ce)| format_positions(cs, ce))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                location.push_str(&format!("，第 {cols} 列"));
-            }
-            if let Some(label) = g.label {
-                location = format!("{label} · {location}");
-            }
-            location
-        })
+        .map(|group| format_range(&group.span, group.columns))
         .collect::<Vec<_>>()
         .join("、")
 }
 
 pub(crate) fn range_label(range: &SourceRange) -> String {
+    format_range(range, range.column_start.zip(range.column_end))
+}
+
+fn format_range(range: &SourceRange, columns: impl IntoIterator<Item = (u64, u64)>) -> String {
     // Stored ranges are half-open. Display page, row and column numbers inclusively.
     let unit = unit_label(range.unit);
     let mut location = match range.unit {
@@ -322,8 +326,13 @@ pub(crate) fn range_label(range: &SourceRange) -> String {
         }
         _ => format!("第 {} {unit}", format_positions(range.start, range.end)),
     };
-    if let (Some(start), Some(end)) = (range.column_start, range.column_end) {
-        location.push_str(&format!("，第 {} 列", format_positions(start, end)));
+    let cols = columns
+        .into_iter()
+        .map(|(a, b)| format_positions(a, b))
+        .collect::<Vec<_>>()
+        .join("、");
+    if !cols.is_empty() {
+        location.push_str(&format!("，第 {cols} 列"));
     }
     if let Some(label) = &range.label {
         location = format!("{label} · {location}");
@@ -333,27 +342,23 @@ pub(crate) fn range_label(range: &SourceRange) -> String {
 
 fn omitted_ranges(source: &ReportSource) -> Result<Vec<String>, ReportError> {
     let raw = &source.coverage_limits["evidence_audit"]["omitted_ranges"];
-    let mut parsed = Vec::new();
+    let mut groups: Vec<Vec<SourceRange>> = Vec::new();
     for value in raw.as_array().into_iter().flatten() {
         let range = SourceRange::deserialize(value).map_err(|_| invalid("未覆盖范围格式无效"))?;
         range
             .validate()
             .map_err(|_| invalid("未覆盖范围位置无效"))?;
-        parsed.push(range);
-    }
-    let mut groups: Vec<(Option<String>, SourceRangeUnit, Vec<SourceRange>)> = Vec::new();
-    for range in parsed {
-        if let Some((_, _, list)) = groups
+        if let Some(group) = groups
             .iter_mut()
-            .find(|(label, unit, _)| *label == range.label && *unit == range.unit)
+            .find(|group| group[0].label == range.label && group[0].unit == range.unit)
         {
-            list.push(range);
+            group.push(range);
         } else {
-            groups.push((range.label.clone(), range.unit, vec![range]));
+            groups.push(vec![range]);
         }
     }
     let mut gaps = Vec::new();
-    for (_, _, mut list) in groups {
+    for mut list in groups {
         list.sort_by_key(|range| (range.start, range.end));
         let mut merged: Vec<SourceRange> = Vec::new();
         for range in list {

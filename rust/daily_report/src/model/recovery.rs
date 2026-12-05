@@ -2,25 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FrozenCall {
-    pub version: u32,
-    pub call_id: i64,
-    pub run_id: String,
-    pub generation_id: String,
-    pub config_fingerprint: String,
-    pub logical_step: String,
-    pub status: String,
-    pub request_fingerprint: String,
-    pub request_path: String,
-    pub request_sha256: String,
-    pub response_path: Option<String>,
-    pub response_sha256: Option<String>,
-    pub row_sha256: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,31 +12,27 @@ pub struct JobContext {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "legacy_field",
-        rename = "tokens_limit"
+        deserialize_with = "legacy_field"
     )]
-    _tokens_limit: Option<Value>,
+    tokens_limit: Option<Value>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "legacy_field",
-        rename = "calls_limit"
+        deserialize_with = "legacy_field"
     )]
-    _calls_limit: Option<Value>,
+    calls_limit: Option<Value>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "legacy_field",
-        rename = "cost_limit_microunits"
+        deserialize_with = "legacy_field"
     )]
-    _cost_limit_microunits: Option<Value>,
+    cost_limit_microunits: Option<Value>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "legacy_field",
-        rename = "revision_sha256"
+        deserialize_with = "legacy_field"
     )]
-    _revision_sha256: Option<Value>,
+    revision_sha256: Option<Value>,
 }
 
 fn legacy_field<'de, D: serde::Deserializer<'de>>(
@@ -68,18 +45,10 @@ impl JobContext {
     pub fn new(job_id: String) -> Self {
         Self {
             job_id,
-            _tokens_limit: None,
-            _calls_limit: None,
-            _cost_limit_microunits: None,
-            _revision_sha256: None,
+            tokens_limit: None,
+            calls_limit: None,
+            cost_limit_microunits: None,
+            revision_sha256: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryInputs {
-    pub job_budget: Option<JobContext>,
-    pub reused_calls: BTreeMap<String, FrozenCall>,
-    pub prior_calls: Vec<FrozenCall>,
 }

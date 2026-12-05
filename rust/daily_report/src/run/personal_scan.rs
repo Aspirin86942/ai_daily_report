@@ -62,24 +62,11 @@ fn short_text_has_gap(units: &[ContentUnit], excerpt: &AllocatedExcerpt) -> bool
     })
 }
 
-fn materials(
-    source: ReportSource,
+fn validate_excerpt_layout(
+    units: &[ContentUnit],
     excerpt: &AllocatedExcerpt,
-    path: &Path,
-    run_id: &str,
-) -> Result<Vec<Material>, ReportError> {
-    let text = &excerpt.text;
-    let file_id = source.source_id.clone();
-    let raw_hash = source.content_sha256.clone().ok_or_else(invalid_units)?;
-    let extraction_id = format!("scan:{run_id}:{file_id}");
-    let version_id = format!("scan-content:{raw_hash}");
-    let units = excerpt.units.as_deref().unwrap_or_default();
-    let offsets: Vec<_> = text
-        .char_indices()
-        .map(|(byte, _)| byte)
-        .chain([text.len()])
-        .collect();
-    let total = offsets.len() - 1;
+    total: usize,
+) -> Result<(), ReportError> {
     if units
         .iter()
         .any(|u| u.text_start >= u.text_end || u.text_end > total as u64)
@@ -98,8 +85,16 @@ fn materials(
         return Err(invalid_units());
     }
 
-    // Keep a continuous short note and its qualifiers together.
-    let continuous_note = total <= 512
+    Ok(())
+}
+
+fn is_continuous_short_note(
+    source: &ReportSource,
+    units: &[ContentUnit],
+    excerpt: &AllocatedExcerpt,
+    total: usize,
+) -> bool {
+    total <= 512
         && matches!(
             source.extension.as_deref(),
             Some(".md" | ".txt" | ".log" | ".json")
@@ -110,37 +105,43 @@ fn materials(
                 ContentUnitKind::Heading | ContentUnitKind::Paragraph | ContentUnitKind::Text
             )
         })
-        && !short_text_has_gap(units, excerpt);
-    let file_block = ExcerptBlock {
-        end: units.len(),
-        inherited: Vec::new(),
-    };
-    let blocks = if excerpt.blocks.is_empty() || continuous_note {
-        std::slice::from_ref(&file_block)
-    } else {
-        &excerpt.blocks
-    };
+        && !short_text_has_gap(units, excerpt)
+}
 
-    let mut result = Vec::with_capacity(blocks.len());
-    let (mut first, mut start_char) = (0, 0);
-    for boundary in blocks {
-        let end = boundary.end;
-        let end_char = units.get(end).map_or(total, |u| u.text_start as usize);
-        if end_char <= start_char {
-            return Err(invalid_units());
-        }
+struct ExcerptFile<'a> {
+    source: &'a ReportSource,
+    excerpt: &'a AllocatedExcerpt,
+    path: &'a Path,
+    raw_hash: &'a str,
+    offsets: Vec<usize>,
+    extraction_id: String,
+    version_id: String,
+}
+
+impl ExcerptFile<'_> {
+    fn build_block_material(
+        &self,
+        first: usize,
+        boundary: &ExcerptBlock,
+        start_char: usize,
+        end_char: usize,
+    ) -> Result<Material, ReportError> {
+        let text = &self.excerpt.text;
+        let offsets = &self.offsets;
         let quote = &text[offsets[start_char]..offsets[end_char]];
         let quote_hash = digest(quote.as_bytes());
-        let mut block = source.clone();
+        let mut block = self.source.clone();
+        let file_id = &self.source.source_id;
         if first != 0 {
             block.source_id = format!(
                 "src_{}",
                 digest(format!("{file_id}/{start_char}").as_bytes())
             );
         }
-        let block_units = &units[first..end];
+        let units = self.excerpt.units.as_deref().unwrap_or_default();
+        let block_units = &units[first..boundary.end];
         let ranges = if units.is_empty() {
-            excerpt.ranges.clone().unwrap_or_default()
+            self.excerpt.ranges.clone().unwrap_or_default()
         } else {
             ranges_for(block_units)
         };
@@ -152,7 +153,7 @@ fn materials(
             }))
         }).collect::<Result<_, ReportError>>()?;
         block.coverage_limits["personal"] = json!({
-            "absolute_path": path, "input_mode": "scan", "selection_basis": "modified_at",
+            "absolute_path": self.path, "input_mode": "scan", "selection_basis": "modified_at",
             "file_source_id": file_id, "excerpt_start": start_char, "excerpt_end": end_char,
             "context": context,
         });
@@ -161,11 +162,11 @@ fn materials(
         block.excerpt_sha256 = quote_hash.clone();
         let evidence = EvidenceRef {
             source_id: block.source_id.clone(),
-            version_id: version_id.clone(),
-            extraction_id: extraction_id.clone(),
+            version_id: self.version_id.clone(),
+            extraction_id: self.extraction_id.clone(),
             unit_id: format!("scan-excerpt:{quote_hash}"),
             side: "current".into(),
-            raw_sha256: raw_hash.clone(),
+            raw_sha256: self.raw_hash.into(),
             unit_sha256: quote_hash.clone(),
             quote: quote.to_owned(),
             quote_sha256: quote_hash,
@@ -179,12 +180,59 @@ fn materials(
         } else {
             2
         };
-        result.push(Material {
+        Ok(Material {
             source: block,
             text: quote.to_owned(),
             evidence: vec![evidence],
             priority,
-        });
+        })
+    }
+}
+
+fn materials(
+    source: ReportSource,
+    excerpt: &AllocatedExcerpt,
+    path: &Path,
+    run_id: &str,
+) -> Result<Vec<Material>, ReportError> {
+    let raw_hash = source.content_sha256.as_deref().ok_or_else(invalid_units)?;
+    let file = ExcerptFile {
+        extraction_id: format!("scan:{run_id}:{}", source.source_id),
+        version_id: format!("scan-content:{raw_hash}"),
+        source: &source,
+        excerpt,
+        raw_hash,
+        path,
+        offsets: excerpt
+            .text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain([excerpt.text.len()])
+            .collect(),
+    };
+    let units = excerpt.units.as_deref().unwrap_or_default();
+    let total = file.offsets.len() - 1;
+    validate_excerpt_layout(units, excerpt, total)?;
+    let file_block = ExcerptBlock {
+        end: units.len(),
+        inherited: Vec::new(),
+    };
+    let blocks =
+        if excerpt.blocks.is_empty() || is_continuous_short_note(&source, units, excerpt, total) {
+            std::slice::from_ref(&file_block)
+        } else {
+            &excerpt.blocks
+        };
+
+    let mut result = Vec::with_capacity(blocks.len());
+    let (mut first, mut start_char) = (0, 0);
+    for boundary in blocks {
+        let end = boundary.end;
+        let end_char = units.get(end).map_or(total, |u| u.text_start as usize);
+        if end_char <= start_char {
+            return Err(invalid_units());
+        }
+        result.push(file.build_block_material(first, boundary, start_char, end_char)?);
         (first, start_char) = (end, end_char);
     }
     // File-wide ranges travel with the first block.
@@ -193,21 +241,12 @@ fn materials(
 }
 
 pub fn prepare(app: &App, request: &ReportRequest) -> Result<Selection, ReportError> {
-    let mut selection = Selection::default();
     let notes = input::personal_notes(
         &app.config.report.notes_dir,
         request.context.target_date,
         &request.input,
     )?;
-    if !notes.is_empty() {
-        selection.summary.selected_chars = notes.chars().count();
-        selection.materials.push(Material {
-            source: ReportSource::user(&notes, request.context.started_at),
-            text: notes,
-            evidence: vec![],
-            priority: 0,
-        });
-    }
+    let selection = Selection::from_user_note(notes, request.context.started_at);
     select_files(
         &app.config,
         &request.context.run_id,
@@ -235,7 +274,7 @@ fn select_files(
     let mut file_chars = 0;
     for file in scan.files {
         let mut source = input::report_source(&file, &scan.source_profile)?;
-        let tags = input::file_gaps(&file, &mut selection.gaps);
+        let (tags, omission) = input::file_gaps(&file, &mut selection.gaps);
         selection.summary.inspected_files += 1;
         let path = &file.relative_path;
         let absolute = config.paths.work_dir.join(path);
@@ -256,20 +295,7 @@ fn select_files(
             continue;
         }
         if !source.usable() {
-            let (reason, message) = match file.reason {
-                Some("file_size_policy") => {
-                    ("file_size_policy", "超过单文件大小限制，未读取正文。")
-                }
-                Some("office_content_missing") => {
-                    ("office_content_missing", "缺少可提取的 Office 正文。")
-                }
-                Some(
-                    "pdf_image_ocr_file_quota_exhausted" | "pdf_image_ocr_page_quota_exhausted",
-                ) => ("ocr_budget", "图片内容的识别额度不足，未采纳。"),
-                _ if source.parse_status == "success" => ("no_usable_text", "未取得可用的文字。"),
-                _ => ("read_failed", "无法读取或确认稳定的文件版本，未采纳。"),
-            };
-            omit(reason, message);
+            omit(omission.0, omission.1);
             continue;
         }
         let chars = source.excerpt_chars;

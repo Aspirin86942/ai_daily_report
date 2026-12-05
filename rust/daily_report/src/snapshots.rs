@@ -69,7 +69,8 @@ pub struct SnapshotStore {
     quota: Option<Arc<crate::processing_cache::CacheQuota>>,
 }
 
-pub(crate) const RESPONSE_RESERVATION_BYTES: u64 = write_reservation_bytes(1024 * 1024);
+pub(crate) const RESPONSE_RESERVATION_BYTES: u64 =
+    write_reservation_bytes(crate::types::MAX_HTTP_RESPONSE_BYTES as u64);
 
 impl SnapshotStore {
     /// Open saved snapshots without creating directories or pruning content.

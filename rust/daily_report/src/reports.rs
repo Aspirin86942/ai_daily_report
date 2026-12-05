@@ -53,10 +53,12 @@ fn markdown_inline(value: &str) -> String {
     output
 }
 
+pub(crate) fn normalize_newlines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn markdown_lines(value: &str) -> String {
-    value
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
+    normalize_newlines(value)
         .split('\n')
         .map(markdown_inline)
         .collect::<Vec<_>>()

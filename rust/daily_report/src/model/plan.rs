@@ -1,5 +1,4 @@
 //! Frozen personal requests retain their existing serialized shape and hashes.
-use super::personal::FrozenStep;
 use crate::{
     config::Llm,
     infra::json::{canonical_json, fingerprint},
@@ -97,43 +96,6 @@ impl PlannedStep {
     }
     pub fn identity(&self) -> Result<String, ReportError> {
         fingerprint(&serde_json::to_value(self)?)
-    }
-    pub fn validate(&self, llm: &Llm) -> Result<(), ReportError> {
-        self.validate_identity(llm)?;
-        self.check_capacity(llm)
-    }
-    pub fn validate_identity(&self, llm: &Llm) -> Result<(), ReportError> {
-        self.checked(llm).map(|_| ())
-    }
-    pub(super) fn checked(&self, llm: &Llm) -> Result<FrozenStep<'_>, ReportError> {
-        if !matches!(
-            self.version,
-            6 | DETAILED_PLAN_VERSION | BOUNDED_PLAN_VERSION
-        ) || self.kind != StepKind::PersonalSummary
-            || self.revision > 1
-            || self.logical_step.is_empty()
-            || self.logical_step.len() > 128
-        {
-            return Err(ReportError::new(
-                "MODEL_PLAN_INVALID",
-                "模型计划版本或步骤无效",
-            ));
-        }
-        // A completed call keeps its original output allowance even if today's
-        // verified capacity is lower. Model identity and payload fields still match.
-        let tokens = self.frozen_output_tokens()?;
-        let frozen = FrozenStep::read(self)?;
-        let (prompt_hash, schema_hash, request) = frozen.request(llm, tokens)?;
-        if prompt_hash != self.prompt_sha256
-            || schema_hash != self.schema_sha256
-            || canonical_json(&request)? != self.bytes()?
-        {
-            return Err(ReportError::new(
-                "MODEL_PLAN_IDENTITY_MISMATCH",
-                "模型计划与提示词、配置或输入不一致",
-            ));
-        }
-        Ok(frozen)
     }
     pub(super) fn frozen_output_tokens(&self) -> Result<u64, ReportError> {
         let tokens = match (

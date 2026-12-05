@@ -17,6 +17,11 @@ pub mod snapshots;
 pub mod store;
 pub mod types;
 
+pub(crate) const MODEL_TIMEOUT: &str = "MODEL_TIMEOUT";
+pub(crate) const MODEL_CONNECT_TIMEOUT: &str = "MODEL_CONNECT_TIMEOUT";
+pub(crate) const MODEL_CONNECTION_FAILED: &str = "MODEL_CONNECTION_FAILED";
+pub(crate) const MODEL_RESPONSE_INTERRUPTED: &str = "MODEL_RESPONSE_INTERRUPTED";
+
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct ReportError {
@@ -28,15 +33,13 @@ impl ReportError {
     pub fn retryable(&self) -> bool {
         matches!(
             self.code,
-            // MODEL_CONNECTION_FAILED, MODEL_CONNECT_TIMEOUT, MODEL_RESPONSE_INTERRUPTED, and MODEL_TIMEOUT
-            // are emitted dynamically by model::transport::TransportFailure::code().
             "REPORT_ALREADY_RUNNING"
                 | "IO_FAILED"
                 | "PROCESSING_READ_FAILED"
-                | "MODEL_CONNECTION_FAILED"
-                | "MODEL_CONNECT_TIMEOUT"
-                | "MODEL_RESPONSE_INTERRUPTED"
-                | "MODEL_TIMEOUT"
+                | MODEL_CONNECTION_FAILED
+                | MODEL_CONNECT_TIMEOUT
+                | MODEL_RESPONSE_INTERRUPTED
+                | MODEL_TIMEOUT
         )
     }
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {

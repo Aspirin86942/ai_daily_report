@@ -1,0 +1,332 @@
+use super::bounded::PublicationRules;
+use crate::{
+    config::Llm,
+    infra::json::{canonical_json, digest, valid_hash},
+    model::plan::{payload, PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION},
+    reports::personal::{
+        body_chars, source_map, validate_item_sources, Material, PersonalItem, Selection,
+        MAX_REPORT_BYTES, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED, MAX_SUMMARY_ITEMS,
+    },
+    ReportError,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+
+const LEGACY_PROMPT: &str = include_str!("../../../../../templates/personal_daily_prompt_v5.md");
+const PROMPT: &str = include_str!("../../../../../templates/personal_daily_prompt_v5_compact.md");
+const SCAN_PROMPT: &str = include_str!("../../../../../templates/personal_daily_scan_prompt_v5.md");
+const SCAN_COMPACT_PROMPT: &str =
+    include_str!("../../../../../templates/personal_daily_scan_prompt_v6.md");
+const COMPACT_PROMPT: &str =
+    include_str!("../../../../../templates/personal_daily_compact_prompt_v6.md");
+/// Prompt versions 6/7 keep the 420–560 target but allow the 1,500-character ceiling.
+const SCAN_PROMPT_EXTENDED: &str =
+    include_str!("../../../../../templates/personal_daily_scan_prompt_v7.md");
+const COMPACT_PROMPT_EXTENDED: &str =
+    include_str!("../../../../../templates/personal_daily_compact_prompt_v7.md");
+pub const SCAN_PROMPT_DETAILED: &str =
+    include_str!("../../../../../templates/personal_daily_scan_prompt_v8.md");
+pub(super) const DETAILED_PROMPT_VERSION: u32 = 8;
+pub(super) const BOUNDED_PROMPT_VERSION: u32 = 9;
+pub(super) const SUMMARY_STEP: &str = "personal_summary";
+const COMPACTION_STEP: &str = "personal_summary.compact";
+
+use invalid_response as invalid;
+
+fn historical_prompt<'a>(template: &'a str, request: &Value) -> Cow<'a, str> {
+    let frozen_crlf = request["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|system| system.contains("\r\n"));
+    if frozen_crlf {
+        Cow::Owned(template.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else if template.contains("\r\n") {
+        Cow::Owned(template.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(template)
+    }
+}
+
+fn schema() -> Value {
+    json!({"schema_version":5,"items":[{"title":"简短标题","text":"事项正文",
+        "kind":"progress|attention|next_step","statement_kind":"observed|user_statement|uncertain|suggestion","source_ids":["输入来源编号"]}]})
+}
+
+pub(crate) fn legacy_compaction_prompt(plan: &PlannedStep) -> Option<u64> {
+    match plan.target["summary_prompt_version"].as_u64() {
+        Some(4) => Some(5),
+        Some(6) => Some(7),
+        _ => None,
+    }
+}
+
+pub(super) fn request_source(material: &Material, detailed: bool) -> Value {
+    let source = &material.source;
+    let mut value = json!({
+        "source_id":source.source_id,"path":source.relative_path,"source_kind":source.source_kind,
+        "text_unverified":source.unverified(),"text":material.text,
+        "parts":material.evidence.iter().map(|e| json!({"side":e.side,"start":e.input_start,
+            "end":e.input_end,"ranges":e.ranges})).collect::<Vec<_>>()
+    });
+    if detailed {
+        if let Some(context) = source.coverage_limits["personal"].get("context") {
+            value["context"] = context.clone();
+        }
+    }
+    value
+}
+
+pub(super) fn freeze_request(
+    step: &mut PlannedStep,
+    llm: &Llm,
+    output_tokens: u64,
+) -> Result<(), ReportError> {
+    (step.prompt_sha256, step.schema_sha256, step.request) =
+        FrozenStep::read(step)?.request(llm, output_tokens)?;
+    Ok(())
+}
+
+/// Decode the same evidence and draft for request identity, response validation and replay.
+pub(in crate::model) struct FrozenStep<'a> {
+    pub(in crate::model) plan: &'a PlannedStep,
+    pub(super) selection: Selection,
+    pub(super) publication: Option<PublicationRules>,
+    pub(super) draft: Option<Vec<PersonalItem>>,
+}
+
+impl<'a> FrozenStep<'a> {
+    pub(super) fn read(plan: &'a PlannedStep) -> Result<Self, ReportError> {
+        let selection = Selection::deserialize(&plan.target["selection"])?;
+        selection.validate()?;
+        let sources = source_map(selection.sources());
+        if plan.source_map != serde_json::to_value(&sources)?
+            || !plan.entries.is_empty()
+            || !plan.facts.is_empty()
+        {
+            return Err(ReportError::new(
+                "MODEL_PLAN_IDENTITY_MISMATCH",
+                "个人日报来源与冻结材料不一致",
+            ));
+        }
+        let compacting = match plan.version {
+            6 => matches!(plan.target["summary_prompt_version"].as_u64(), Some(5 | 7)),
+            BOUNDED_PLAN_VERSION => plan.logical_step == COMPACTION_STEP,
+            _ => false,
+        };
+        let publication = if plan.version == 6 {
+            None
+        } else {
+            validate_shape(plan, &selection, compacting)?
+        };
+        let draft = if compacting {
+            let items = Vec::<PersonalItem>::deserialize(&plan.target["summary_draft"])?;
+            validate_item_sources(&items, &sources)?;
+            if items.is_empty() || publication.is_none() && items.len() > MAX_SUMMARY_ITEMS {
+                return Err(invalid());
+            }
+            Some(items)
+        } else {
+            None
+        };
+        Ok(Self {
+            plan,
+            selection,
+            publication,
+            draft,
+        })
+    }
+
+    fn prompt_version(&self) -> Option<u64> {
+        self.plan.target["summary_prompt_version"].as_u64()
+    }
+
+    pub(super) fn cap(&self) -> Option<usize> {
+        match self.prompt_version() {
+            Some(4 | 5) => Some(MAX_SUMMARY_CHARS),
+            Some(6 | 7) => Some(MAX_SUMMARY_CHARS_EXTENDED),
+            _ => self.publication.as_ref().map(|rules| rules.max_chars),
+        }
+    }
+
+    pub(super) fn measure(&self, items: &[PersonalItem]) -> Result<usize, ReportError> {
+        self.publication
+            .as_ref()
+            .map_or_else(|| Ok(body_chars(items)), |rules| rules.body_chars(items))
+    }
+
+    fn prompt(&self) -> Result<Cow<'_, str>, ReportError> {
+        if let Some(rules) = &self.publication {
+            return Ok(Cow::Borrowed(if self.draft.is_some() {
+                &rules.prompts.compaction
+            } else {
+                &rules.prompts.summary
+            }));
+        }
+        let template = match (self.plan.version, self.prompt_version()) {
+            (DETAILED_PLAN_VERSION, _) => SCAN_PROMPT_DETAILED,
+            (_, None) if self.plan.target.get("summary_prompt_version").is_none() => LEGACY_PROMPT,
+            (_, Some(2)) => PROMPT,
+            (_, Some(3)) => SCAN_PROMPT,
+            (_, Some(4)) => SCAN_COMPACT_PROMPT,
+            (_, Some(5)) => COMPACT_PROMPT,
+            (_, Some(6)) => SCAN_PROMPT_EXTENDED,
+            (_, Some(7)) => COMPACT_PROMPT_EXTENDED,
+            _ => {
+                return Err(ReportError::new(
+                    "MODEL_PLAN_INVALID",
+                    "个人日报提示词版本无效",
+                ))
+            }
+        };
+        Ok(historical_prompt(template, &self.plan.request))
+    }
+
+    pub(super) fn request(
+        &self,
+        llm: &Llm,
+        output_tokens: u64,
+    ) -> Result<(String, String, Value), ReportError> {
+        let prompt = self.prompt()?;
+        let mut response_schema = schema();
+        let mut input = json!({"date":self.plan.target["date"]});
+        if let Some(draft) = &self.draft {
+            response_schema["items"][0]["item_id"] = json!(1);
+            let mut identified = serde_json::to_value(draft)?;
+            for (index, item) in identified.as_array_mut().unwrap().iter_mut().enumerate() {
+                item["item_id"] = json!(index + 1);
+            }
+            let draft_chars = self.measure(draft)?;
+            let cap = self.cap().ok_or_else(invalid)?;
+            if self.publication.is_some() && draft_chars <= cap {
+                return Err(invalid());
+            }
+            input["draft_items"] = identified;
+            input["draft_chars"] = json!(draft_chars);
+            input["max_chars"] = json!(cap);
+            if self.publication.is_none() {
+                input["target_chars"] = json!(560);
+            }
+        } else {
+            input["sources"] = Value::Array(
+                self.selection
+                    .materials
+                    .iter()
+                    .map(|material| request_source(material, self.plan.version != 6))
+                    .collect(),
+            );
+            if let Some(rules) = &self.publication {
+                input["max_chars"] = json!(rules.max_chars);
+            }
+        }
+        Ok((
+            digest(prompt.as_bytes()),
+            digest(&canonical_json(&response_schema)?),
+            payload(
+                llm,
+                format!("{prompt}\n{response_schema}"),
+                input,
+                output_tokens,
+            )?,
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub struct PersonalOutput {
+    pub items: Vec<PersonalItem>,
+    pub omitted: usize,
+    pub compaction_error: Option<&'static str>,
+}
+
+fn validate_shape(
+    step: &PlannedStep,
+    selection: &Selection,
+    compacting: bool,
+) -> Result<Option<PublicationRules>, ReportError> {
+    let bounded = step.version == BOUNDED_PLAN_VERSION;
+    let prompt = if bounded {
+        BOUNDED_PROMPT_VERSION
+    } else {
+        DETAILED_PROMPT_VERSION
+    };
+    let fields = 5 + usize::from(bounded) + usize::from(compacting);
+    let invalid = || {
+        ReportError::new(
+            "MODEL_PLAN_INVALID",
+            if bounded {
+                "限长日报的冻结模型计划无效"
+            } else {
+                "详细日报的冻结模型计划无效"
+            },
+        )
+    };
+    let date = step.target["date"].as_str().ok_or_else(invalid)?;
+    if step.target["summary_prompt_version"] != prompt
+        || step
+            .target
+            .as_object()
+            .is_none_or(|target| target.len() != fields)
+        || ["window_start_utc", "window_end_utc"]
+            .iter()
+            .any(|key| !step.target[key].is_string())
+        || if compacting {
+            !step.target["summary_draft"].is_array()
+                || !step.parent_sha256.as_deref().is_some_and(valid_hash)
+        } else {
+            step.logical_step != SUMMARY_STEP || step.parent_sha256.is_some()
+        }
+        || step.revision != 0
+        || step.coverage != json!({})
+        || step.output_capacity_bytes != MAX_REPORT_BYTES
+    {
+        return Err(invalid());
+    }
+    let publication = bounded
+        .then(|| PublicationRules::deserialize(&step.target["publication"]))
+        .transpose()
+        .map_err(|_| invalid())?;
+    if publication
+        .as_ref()
+        .is_some_and(|rules| !rules.valid_for(date, selection))
+    {
+        return Err(invalid());
+    }
+    Ok(publication)
+}
+
+pub fn invalid_response() -> ReportError {
+    ReportError::new("MODEL_RESPONSE_INVALID", "模型响应结构、内容范围或引用无效")
+}
+
+impl FrozenStep<'_> {
+    pub(in crate::model) fn needs_compaction(
+        &self,
+        items: &[PersonalItem],
+    ) -> Result<Option<usize>, ReportError> {
+        let Some(cap) = self
+            .cap()
+            .filter(|_| self.draft.is_none() && !items.is_empty())
+        else {
+            return Ok(None);
+        };
+        Ok((self.measure(items)? > cap).then_some(cap))
+    }
+
+    pub(in crate::model) fn compaction_step(
+        &self,
+        llm: &Llm,
+        items: &[PersonalItem],
+    ) -> Result<PlannedStep, ReportError> {
+        let plan = self.plan;
+        let mut compact = plan.clone();
+        compact.logical_step = format!("{}.compact", plan.logical_step);
+        compact.parent_sha256 = Some(plan.identity()?);
+        if let Some(prompt) = legacy_compaction_prompt(plan) {
+            compact.target["summary_prompt_version"] = json!(prompt);
+        }
+        compact.target["summary_draft"] = serde_json::to_value(items)?;
+        // Derive the same child request on recovery. execute checks live limits before sending.
+        freeze_request(&mut compact, llm, plan.frozen_output_tokens()?)?;
+        Ok(compact)
+    }
+}

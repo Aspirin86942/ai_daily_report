@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_SCOPE_ID: &str = "personal_work";
 pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
 pub const MAX_FILE_CHARS: usize = 180_000;
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_USER_CHARS: usize = 2_000;
 pub const REPORTS_DB_FILENAME: &str = "reports.sqlite3";
 pub const SEARCH_DB_FILENAME: &str = "report_search.sqlite3";

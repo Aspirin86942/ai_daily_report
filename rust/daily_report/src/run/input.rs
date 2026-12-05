@@ -42,50 +42,68 @@ pub(super) fn file_gap(file: &ScannedFile, code: &str, stage: &str, message: &st
     gap
 }
 
+type Omission = (&'static str, &'static str);
+
 pub(super) fn file_gaps<'a>(
     file: &'a ScannedFile,
     gaps: &mut Vec<CoverageGap>,
-) -> BTreeSet<&'a str> {
+) -> (BTreeSet<&'a str>, Omission) {
     let mut tags: BTreeSet<_> = file.ocr_tag.as_deref().into_iter().collect();
     let mut tag_gap = |code: &'static str, stage: &str, message: &str| {
         tags.insert(code);
         gaps.push(file_gap(file, code, stage, message));
     };
+    let fallback = if file.parse_status == ParseStatus::Success {
+        ("no_usable_text", "未取得可用的文字。")
+    } else {
+        ("read_failed", "无法读取或确认稳定的文件版本，未采纳。")
+    };
+    let ocr_budget = ("ocr_budget", "图片内容的识别额度不足，未采纳。");
+    let size_message;
+    let (code, message, omission) = match file.reason {
+        Some("office_content_missing") => (
+            "OFFICE_CONTENT_MISSING",
+            "Office 文件仅含包元数据，缺少可提取的文档正文。",
+            ("office_content_missing", "缺少可提取的 Office 正文。"),
+        ),
+        Some("file_size_policy") => {
+            let limit = file
+                .max_file_size_bytes
+                .map(|n| format!(" {n} 字节"))
+                .unwrap_or_default();
+            size_message = format!(
+                "文件为 {} 字节，超过本次扫描的单文件上限{limit}，未进入解析。",
+                file.size_bytes
+            );
+            (
+                "FILE_SIZE_LIMIT",
+                size_message.as_str(),
+                ("file_size_policy", "超过单文件大小限制，未读取正文。"),
+            )
+        }
+        Some("pdf_image_ocr_file_quota_exhausted") => (
+            "OCR_BUDGET",
+            "已确认整份 PDF 为纯图，本次扫描的识字文件额度已用完。",
+            ocr_budget,
+        ),
+        Some("pdf_image_ocr_page_quota_exhausted") => (
+            "OCR_BUDGET",
+            "已确认整份 PDF 为纯图，本次扫描的识字页数额度已用完。",
+            ocr_budget,
+        ),
+        Some("pdf_image_ocr_timeout") => ("OCR_TIMEOUT", "纯图 PDF 的本地识字已到时限。", fallback),
+        Some("pdf_image_ocr_failed") => (
+            "OCR_UNAVAILABLE",
+            "纯图 PDF 本地识字失败，详见扫描诊断。",
+            fallback,
+        ),
+        _ => (
+            "SOURCE_UNAVAILABLE",
+            "文件未能成功读取或无法确认其稳定版本。",
+            fallback,
+        ),
+    };
     if file.parse_status != ParseStatus::Success {
-        let size_message;
-        let (code, message) = match file.reason {
-            Some("office_content_missing") => (
-                "OFFICE_CONTENT_MISSING",
-                "Office 文件仅含包元数据，缺少可提取的文档正文。",
-            ),
-            Some("file_size_policy") => {
-                let limit = file
-                    .max_file_size_bytes
-                    .map(|n| format!(" {n} 字节"))
-                    .unwrap_or_default();
-                size_message = format!(
-                    "文件为 {} 字节，超过本次扫描的单文件上限{limit}，未进入解析。",
-                    file.size_bytes
-                );
-                ("FILE_SIZE_LIMIT", size_message.as_str())
-            }
-            Some("pdf_image_ocr_file_quota_exhausted") => (
-                "OCR_BUDGET",
-                "已确认整份 PDF 为纯图，本次扫描的识字文件额度已用完。",
-            ),
-            Some("pdf_image_ocr_page_quota_exhausted") => (
-                "OCR_BUDGET",
-                "已确认整份 PDF 为纯图，本次扫描的识字页数额度已用完。",
-            ),
-            Some("pdf_image_ocr_timeout") => ("OCR_TIMEOUT", "纯图 PDF 的本地识字已到时限。"),
-            Some("pdf_image_ocr_failed") => {
-                ("OCR_UNAVAILABLE", "纯图 PDF 本地识字失败，详见扫描诊断。")
-            }
-            _ => (
-                "SOURCE_UNAVAILABLE",
-                "文件未能成功读取或无法确认其稳定版本。",
-            ),
-        };
         tag_gap(code, "parse", message);
     }
     if file.parse_truncated {
@@ -129,7 +147,7 @@ pub(super) fn file_gaps<'a>(
             });
         }
     }
-    tags
+    (tags, omission)
 }
 
 pub(super) fn sort_gaps(gaps: &mut Vec<CoverageGap>) {
@@ -175,7 +193,7 @@ pub(super) fn report_source(
     Ok(source)
 }
 
-pub(crate) fn personal_notes(
+pub(super) fn personal_notes(
     notes_dir: &Path,
     target_date: NaiveDate,
     input: &str,
@@ -204,7 +222,7 @@ pub(crate) fn personal_notes(
     let mut seen = BTreeSet::new();
     let mut paragraphs = Vec::new();
     for text in [input, file_text.trim_start_matches(BOM)] {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = crate::reports::normalize_newlines(text);
         for paragraph in normalized
             .split("\n\n")
             .map(str::trim)

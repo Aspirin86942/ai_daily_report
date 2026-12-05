@@ -1,4 +1,12 @@
 //! Bounded personal summaries keep their evidence in the published report.
+mod bounded;
+mod detailed;
+mod material;
+mod views;
+pub(crate) use bounded::bounded_body;
+use material::block_context;
+pub(crate) use material::{compact_ranges_label, context_visible, range_label};
+
 use super::data::{CoverageGap, EvidenceRef, ReportSource};
 use crate::{
     infra::json::{digest, valid_hash},
@@ -6,9 +14,8 @@ use crate::{
     ReportError,
 };
 use chrono::{DateTime, Utc};
-use minijinja::{context, Environment, Template, Value};
+use minijinja::{Environment, Template, Value};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::types::{MAX_FILE_CHARS, MAX_USER_CHARS};
@@ -28,7 +35,18 @@ pub const SCAN_TEMPLATE: &str =
     include_str!("../../../../templates/personal_daily_scan_template_v5.md");
 pub const DETAILED_SCAN_TEMPLATE: &str =
     include_str!("../../../../templates/personal_daily_scan_template_v6.md");
-pub const SCAN_TEMPLATE_V7: &str = include_str!("../../../../templates/daily_render_template.md");
+macro_rules! active_template {
+    ($name:literal) => {
+        (
+            $name,
+            include_str!(concat!("../../../../templates/", $name)),
+        )
+    };
+}
+pub(crate) const DAILY_PROMPT: (&str, &str) = active_template!("daily_prompt.md");
+pub(crate) const DAILY_COMPACT_PROMPT: (&str, &str) = active_template!("daily_compact_prompt.md");
+pub(crate) const DAILY_RENDER_TEMPLATE: (&str, &str) = active_template!("daily_render_template.md");
+pub const SCAN_TEMPLATE_V7: &str = DAILY_RENDER_TEMPLATE.1;
 const ATTACHMENT_REDUCED: &str = "PERSONAL_EVIDENCE_REDUCED";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +102,21 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub(crate) fn from_user_note(text: String, observed: DateTime<Utc>) -> Self {
+        let mut selection = Self::default();
+        if !text.is_empty() {
+            let source = ReportSource::user(&text, observed);
+            selection.summary.selected_chars = source.excerpt_chars;
+            selection.materials.push(Material {
+                source,
+                text,
+                evidence: vec![],
+                priority: 0,
+            });
+        }
+        selection
+    }
+
     pub(crate) fn sources(&self) -> impl Iterator<Item = &ReportSource> {
         self.materials.iter().map(|material| &material.source)
     }
@@ -197,6 +230,13 @@ pub(crate) fn validate_item_sources(
     Ok(())
 }
 
+fn cited_ids(items: &[PersonalItem]) -> BTreeSet<&str> {
+    items
+        .iter()
+        .flat_map(|item| item.source_ids.iter().map(String::as_str))
+        .collect()
+}
+
 pub fn body_chars(items: &[PersonalItem]) -> usize {
     items
         .iter()
@@ -204,7 +244,7 @@ pub fn body_chars(items: &[PersonalItem]) -> usize {
         .sum()
 }
 
-pub fn evidence_text(refs: &[EvidenceRef]) -> String {
+fn join_evidence_quotes(refs: &[EvidenceRef]) -> String {
     refs.iter()
         .map(|r| r.quote.as_str())
         .collect::<Vec<_>>()
@@ -228,7 +268,7 @@ fn validate_evidence(
         }
         return Ok(());
     }
-    if refs.is_empty() || evidence_text(refs) != text {
+    if refs.is_empty() || join_evidence_quotes(refs) != text {
         return Err(invalid("来源缺少独立依据"));
     }
     let mut offset = 0;
@@ -266,6 +306,10 @@ pub struct EvidenceAttachment {
     pub sha256: String,
 }
 
+fn valid_published_markdown(markdown: &str) -> bool {
+    !markdown.is_empty() && !markdown.contains('\r') && !markdown.starts_with('\u{feff}')
+}
+
 impl EvidenceAttachment {
     fn new(markdown: String) -> Self {
         Self {
@@ -275,14 +319,26 @@ impl EvidenceAttachment {
     }
 
     pub fn link(&self, date: &str) -> String {
-        format!("attachments/{date}.{}.md", self.sha256)
+        Self::link_for(date, &self.sha256)
+    }
+
+    fn link_for(date: &str, hash: &str) -> String {
+        format!("attachments/{date}.{hash}.md")
+    }
+
+    pub(crate) fn is_valid_link(link: &str, date: &str) -> bool {
+        link.rsplit('.')
+            .nth(1)
+            .is_some_and(|hash| valid_hash(hash) && link == Self::link_for(date, hash))
+    }
+
+    pub(crate) fn placeholder_link(date: &str) -> String {
+        Self::link_for(date, &"0".repeat(64))
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {
-        if self.markdown.is_empty()
+        if !valid_published_markdown(&self.markdown)
             || self.markdown.len() > MAX_REPORT_BYTES
-            || self.markdown.contains('\r')
-            || self.markdown.starts_with('\u{feff}')
             || digest(self.markdown.as_bytes()) != self.sha256
         {
             return Err(invalid("依据附件内容或指纹无效"));
@@ -348,6 +404,13 @@ impl PersonalReport {
             user_notes: selection.user_notes(),
             evidence_attachment: None,
         }
+    }
+
+    pub(crate) fn references(&self, source: &ReportSource) -> &[EvidenceRef] {
+        self.evidence
+            .get(&source.source_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {
@@ -420,15 +483,11 @@ impl PersonalReport {
             if !ids.insert(source.source_id.clone()) {
                 return Err(invalid("来源编号重复"));
             }
-            let refs = self
-                .evidence
-                .get(&source.source_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let refs = self.references(source);
             let text = if source.source_kind == "user_statement" {
                 self.user_notes.clone()
             } else {
-                evidence_text(refs)
+                join_evidence_quotes(refs)
             };
             if !matches_excerpt(source, &text) {
                 return Err(invalid("长期依据与来源指纹不一致"));
@@ -459,9 +518,7 @@ impl PersonalReport {
 
     pub(crate) fn validate_output(&self, markdown: &str) -> Result<(), ReportError> {
         self.validate_saved()?;
-        if self.schema_version == 6
-            && (markdown.is_empty() || markdown.contains('\r') || markdown.starts_with('\u{feff}'))
-        {
+        if self.schema_version == 6 && !valid_published_markdown(markdown) {
             return Err(invalid("已保存的详细日报正文格式无效"));
         }
         self.validate_output_size(markdown.len() as u64)?;
@@ -480,128 +537,14 @@ impl PersonalReport {
 
     /// Keep whole items and all their evidence together when reducing the output.
     pub fn retain_cited(&mut self) {
-        let ids: BTreeSet<_> = self
-            .items
-            .iter()
-            .flat_map(|i| i.source_ids.iter())
-            .cloned()
-            .collect();
+        let ids = cited_ids(&self.items);
         self.sources
-            .retain(|s| ids.contains(&s.source_id) || s.source_id == "user_input");
-        self.evidence.retain(|id, _| ids.contains(id));
-    }
-
-    pub fn render(&self, template: &str) -> Result<String, ReportError> {
-        if self.schema_version == 6 {
-            if let Some(attachment) = &self.evidence_attachment {
-                let body = self.detailed_body(template, &attachment.link(&self.date))?;
-                self.validate_output(&body)?;
-                return Ok(body);
-            }
-            return self.clone().render_detailed_output(template);
-        }
-        let link = match &self.evidence_attachment {
-            Some(attachment) => attachment.link(&self.date),
-            None => self
-                .render_attachment(template)?
-                .map_or_else(String::new, |attachment| attachment.link(&self.date)),
-        };
-        self.render_view(template, false, &link)
-    }
-
-    /// Both views use the same frozen template. Old inline templates stay inline.
-    pub fn render_attachment(
-        &self,
-        template: &str,
-    ) -> Result<Option<EvidenceAttachment>, ReportError> {
-        if self.schema_version == 6 {
-            if let Some(attachment) = &self.evidence_attachment {
-                self.validate()?;
-                return Ok(Some(attachment.clone()));
-            }
-            let mut report = self.clone();
-            report.render_detailed_output(template)?;
-            return Ok(report.evidence_attachment);
-        }
-        if !template.starts_with("{% if evidence_only %}") {
-            return Ok(None);
-        }
-        Ok(Some(EvidenceAttachment::new(
-            self.render_view(template, true, "")?,
-        )))
-    }
-
-    pub fn output_bytes(&self, markdown: &str) -> usize {
-        markdown.len()
-            + self
-                .evidence_attachment
-                .as_ref()
-                .map_or(0, |a| a.markdown.len())
-    }
-
-    /// A no-save preview has no files to link to, so carry its evidence inline.
-    pub fn render_preview(&self, template: &str) -> Result<String, ReportError> {
-        let body = if self.schema_version == 6 {
-            if self.evidence_attachment.is_none() {
-                let mut report = self.clone();
-                report.render_detailed_output(template)?;
-                return report.render_preview(template);
-            }
-            self.validate()?;
-            let body = self.detailed_body(template, "")?;
-            self.validate_output_size((body.len() + 1) as u64)?;
-            body
-        } else {
-            self.render_view(template, false, "")?
-        };
-        Ok(match &self.evidence_attachment {
-            Some(attachment) => format!("{body}\n{}", attachment.markdown),
-            None => body,
-        })
-    }
-
-    fn render_view(
-        &self,
-        template: &str,
-        evidence_only: bool,
-        evidence_link: &str,
-    ) -> Result<String, ReportError> {
-        self.validate()?;
-        let mut value = serde_json::to_value(self)?;
-        value["evidence_only"] = json!(evidence_only);
-        value["evidence_link"] = json!(evidence_link);
-        let mut gaps = Vec::<serde_json::Value>::new();
-        for gap in &self.gaps {
-            if let Some(group) = gaps.iter_mut().find(|g| g["message"] == gap.message) {
-                group["count"] = json!(group["count"].as_u64().unwrap_or(0) + 1);
-            } else {
-                gaps.push(json!({"message":gap.message,"count":1}));
-            }
-        }
-        value["gaps_grouped"] = json!(gaps);
-        value["sources_view"] = json!(self
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                json!({"id":source.source_id,"label":source_label(index),
-                "path":source.relative_path.as_deref().unwrap_or("用户补充"),
-                "observed":source.observed_at_utc,
-                "refs":self.evidence.get(&source.source_id)})
-            })
-            .collect::<Vec<_>>());
-        let mut env = super::environment();
-        env.add_template("personal", template)
-            .map_err(|_| invalid("个人日报模板无效"))?;
-        let body = env
-            .get_template("personal")
-            .and_then(|t| t.render(super::template_value(&value)))
-            .map_err(|_| invalid("个人日报排版失败"))?;
-        Ok(format!("{}\n", body.replace("\r\n", "\n").trim_end()))
+            .retain(|s| ids.contains(s.source_id.as_str()) || s.source_id == "user_input");
+        self.evidence.retain(|id, _| ids.contains(id.as_str()));
     }
 }
 
-fn source_label(index: usize) -> String {
+pub(crate) fn source_label(index: usize) -> String {
     format!("S{:03}", index + 1)
 }
 
@@ -617,10 +560,7 @@ fn fragment(template: &Template<'_, '_>, view: Value) -> Result<String, ReportEr
     let text = template
         .render(view)
         .map_err(|_| invalid("个人日报排版失败"))?;
-    Ok(format!(
-        "{}\n",
-        text.replace("\r\n", "\n").replace('\r', "\n").trim_end()
-    ))
+    Ok(format!("{}\n", super::normalize_newlines(&text).trim_end()))
 }
 
 fn validate_attachment_link(markdown: &str, link: &str) -> Result<(), ReportError> {
@@ -650,10 +590,3 @@ fn too_large() -> ReportError {
         "正文及必要依据超过 1,000,000 字节",
     )
 }
-
-mod bounded;
-mod detailed;
-mod material;
-pub(crate) use bounded::bounded_body;
-use material::block_context;
-pub(crate) use material::{compact_ranges_label, range_label};

@@ -1,18 +1,62 @@
 use super::{
-    request_source, summary_step, Material, PlannedStep, PublicationRules, Selection,
-    BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION, DETAILED_PROMPT_VERSION, SUMMARY_STEP,
+    bounded::PublicationRules,
+    step::{
+        freeze_request, request_source, BOUNDED_PROMPT_VERSION, DETAILED_PROMPT_VERSION,
+        SUMMARY_STEP,
+    },
 };
 use crate::{
     config::Llm,
-    infra::json::{canonical_json, valid_hash},
-    model::plan::request_too_large,
-    reports::personal::MAX_REPORT_BYTES,
+    infra::json::canonical_json,
+    model::plan::{
+        request_too_large, PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION,
+    },
+    reports::personal::{source_map, Material, Selection, MAX_REPORT_BYTES},
     types::RunContext,
     ReportError,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+fn summary_step(
+    llm: &Llm,
+    context: &RunContext,
+    selection: &Selection,
+    publication: Option<&PublicationRules>,
+) -> Result<PlannedStep, ReportError> {
+    let (version, prompt_version) = if publication.is_some() {
+        (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
+    } else {
+        (DETAILED_PLAN_VERSION, DETAILED_PROMPT_VERSION)
+    };
+    let mut target = json!({"date":context.target_date,"window_start_utc":context.window_start_utc,
+        "window_end_utc":context.window_end_utc,"selection":selection,
+        "summary_prompt_version":prompt_version});
+    if let Some(publication) = publication {
+        target["publication"] = serde_json::to_value(publication)?;
+    }
+    let mut step = PlannedStep {
+        version,
+        kind: StepKind::PersonalSummary,
+        logical_step: SUMMARY_STEP.into(),
+        revision: 0,
+        parent_sha256: None,
+        prompt_sha256: String::new(),
+        schema_sha256: String::new(),
+        target,
+        entries: vec![],
+        facts: vec![],
+        source_map: serde_json::to_value(source_map(selection.sources()))?,
+        coverage: json!({}),
+        output_capacity_bytes: MAX_REPORT_BYTES,
+        request: Value::Null,
+    };
+    let output_tokens = llm
+        .max_tokens
+        .min(llm.verified_max_output_tokens.unwrap_or(llm.max_tokens));
+    freeze_request(&mut step, llm, output_tokens)?;
+    Ok(step)
+}
 
 /// Freeze the complete evidence blocks that actually fit one detailed summary request.
 pub fn prepare_detailed_scan(
@@ -154,60 +198,4 @@ fn source_bytes(material: &Material) -> Result<usize, ReportError> {
         .filter(|&&byte| matches!(byte, b'"' | b'\\'))
         .count();
     Ok(fragment.len() + escapes)
-}
-
-pub(super) fn validate_shape(
-    step: &PlannedStep,
-    selection: &Selection,
-    compacting: bool,
-) -> Result<Option<PublicationRules>, ReportError> {
-    let bounded = step.version == BOUNDED_PLAN_VERSION;
-    let prompt = if bounded {
-        BOUNDED_PROMPT_VERSION
-    } else {
-        DETAILED_PROMPT_VERSION
-    };
-    let fields = 5 + usize::from(bounded) + usize::from(compacting);
-    let invalid = || {
-        ReportError::new(
-            "MODEL_PLAN_INVALID",
-            if bounded {
-                "限长日报的冻结模型计划无效"
-            } else {
-                "详细日报的冻结模型计划无效"
-            },
-        )
-    };
-    let date = step.target["date"].as_str().ok_or_else(invalid)?;
-    if step.target["summary_prompt_version"] != prompt
-        || step
-            .target
-            .as_object()
-            .is_none_or(|target| target.len() != fields)
-        || ["window_start_utc", "window_end_utc"]
-            .iter()
-            .any(|key| !step.target[key].is_string())
-        || if compacting {
-            !step.target["summary_draft"].is_array()
-                || !step.parent_sha256.as_deref().is_some_and(valid_hash)
-        } else {
-            step.logical_step != SUMMARY_STEP || step.parent_sha256.is_some()
-        }
-        || step.revision != 0
-        || step.coverage != json!({})
-        || step.output_capacity_bytes != MAX_REPORT_BYTES
-    {
-        return Err(invalid());
-    }
-    let publication = bounded
-        .then(|| PublicationRules::deserialize(&step.target["publication"]))
-        .transpose()
-        .map_err(|_| invalid())?;
-    if publication
-        .as_ref()
-        .is_some_and(|rules| !rules.valid_for(date, selection))
-    {
-        return Err(invalid());
-    }
-    Ok(publication)
 }

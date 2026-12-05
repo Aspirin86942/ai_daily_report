@@ -1,7 +1,13 @@
 use super::{
+    compile_template, fragment, invalid,
     material::{MaterialRenderer, MaterialView},
-    *,
+    material_labels, too_large, validate_attachment_link, EvidenceAttachment, PersonalItem,
+    PersonalReport, MAX_BODY_CHARS, MAX_REPORT_BYTES,
 };
+use crate::ReportError;
+use minijinja::{context, Template};
+use serde_json::json;
+use std::collections::BTreeMap;
 
 pub(crate) fn bounded_body(
     template: &Template<'_, '_>,
@@ -148,7 +154,11 @@ fn check_attachment_budget(attachment: usize, wrappers: usize) -> Result<(), Rep
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::check_attachment_budget;
+    use crate::reports::personal::{
+        compact_ranges_label, Material, PersonalReport, Selection, SelectionSummary,
+        DETAILED_SCAN_TEMPLATE, MAX_BODY_CHARS, MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
+    };
     use crate::{
         infra::json::digest,
         reports::data::{EvidenceRef, ReportSource},
@@ -156,6 +166,7 @@ mod tests {
     };
     use chrono::Utc;
     use daily_parsers::contract::{SourceRange, SourceRangeUnit};
+    use serde_json::json;
 
     fn col_range(row: u64, col_start: u64, col_end: u64) -> SourceRange {
         let mut range =
@@ -323,15 +334,15 @@ mod tests {
             column_end: Some(4),
         };
         assert_eq!(
-            super::material::compact_ranges_label(&[range(16, 17), range(4, 5)]),
+            compact_ranges_label(&[range(16, 17), range(4, 5)]),
             "汇总 · 第 16 行，第 1–3 列、汇总 · 第 4 行，第 1–3 列"
         );
         assert_eq!(
-            super::material::compact_ranges_label(&[range(10, 15), range(8, 12)]),
+            compact_ranges_label(&[range(10, 15), range(8, 12)]),
             "汇总 · 第 8–14 行，第 1–3 列"
         );
         assert_eq!(
-            super::material::compact_ranges_label(&[range(1, 3), range(3, 5)]),
+            compact_ranges_label(&[range(1, 3), range(3, 5)]),
             "汇总 · 第 1–4 行，第 1–3 列"
         );
     }

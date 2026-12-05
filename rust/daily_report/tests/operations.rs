@@ -48,7 +48,6 @@ impl ModelTransport for Network {
         if !self.0 {
             return Ok(HttpResponse {
                 status: 400,
-                retry_after: None,
                 body: b"{}".to_vec(),
             });
         }
@@ -66,7 +65,7 @@ impl ModelTransport for Network {
             .unwrap()
             .contains("虚构"));
         let content = json!({"schema_version":5,"items":[{"title":"接口检查","text":"采购审批方案待评审。","kind":"attention","statement_kind":"user_statement","source_ids":["user_input"]}]});
-        Ok(HttpResponse{status:200,retry_after:None,body:json!({"choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}],"usage":{"total_tokens":123}}).to_string().into_bytes()})
+        Ok(HttpResponse{status:200,body:json!({"choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}],"usage":{"total_tokens":123}}).to_string().into_bytes()})
     }
 }
 struct OpenAiNetwork(Option<&'static str>);

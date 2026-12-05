@@ -123,7 +123,7 @@ impl ModelTransport for Reply {
     fn send(&self, request: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
         self.sent.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request, self.request);
-        Ok(HttpResponse {status: 200, retry_after: None, body: serde_json::to_vec(&json!({
+        Ok(HttpResponse {status: 200, body: serde_json::to_vec(&json!({
             "choices":[{"finish_reason":"stop","message":{"content":self.response.to_string()}}],
             "usage":{"prompt_tokens":1234,"completion_tokens":567}
         })).unwrap()})

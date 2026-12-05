@@ -1,11 +1,15 @@
-use crate::{config::AppConfig, ReportError};
+use crate::{
+    config::{valid_endpoint_url, AppConfig},
+    types::MAX_HTTP_RESPONSE_BYTES,
+    ReportError, MODEL_CONNECTION_FAILED, MODEL_CONNECT_TIMEOUT, MODEL_RESPONSE_INTERRUPTED,
+    MODEL_TIMEOUT,
+};
 use reqwest::{blocking::Client, redirect::Policy, retry};
 use std::{io::Read, sync::OnceLock, time::Duration};
 
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: u16,
-    pub retry_after: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -23,20 +27,14 @@ pub enum TransportFailure {
 impl TransportFailure {
     pub fn code(self) -> &'static str {
         match self {
-            Self::Timeout => "MODEL_TIMEOUT",
-            Self::ConnectTimeout => "MODEL_CONNECT_TIMEOUT",
-            Self::Connection => "MODEL_CONNECTION_FAILED",
-            Self::Interrupted => "MODEL_RESPONSE_INTERRUPTED",
+            Self::Timeout => MODEL_TIMEOUT,
+            Self::ConnectTimeout => MODEL_CONNECT_TIMEOUT,
+            Self::Connection => MODEL_CONNECTION_FAILED,
+            Self::Interrupted => MODEL_RESPONSE_INTERRUPTED,
             Self::InvalidResponse => "MODEL_RESPONSE_TOO_LARGE",
             Self::Configuration => "MODEL_TRANSPORT_INVALID",
             Self::PermissionDenied => "ARCHIVE_MODEL_PERMISSION_DENIED",
         }
-    }
-    pub fn retryable(self) -> bool {
-        matches!(
-            self,
-            Self::Timeout | Self::ConnectTimeout | Self::Connection | Self::Interrupted
-        )
     }
 }
 
@@ -93,13 +91,7 @@ impl ModelTransport for HttpTransport {
         if !self.https_proxy.is_empty() {
             builder = builder.proxy(reqwest::Proxy::https(&self.https_proxy).map_err(|_| error())?);
         }
-        let url = reqwest::Url::parse(&self.endpoint).map_err(|_| error())?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
+        if !valid_endpoint_url(&self.endpoint) {
             return Err(error());
         }
         let _ = self.client.set(builder.build().map_err(|_| error())?);
@@ -130,23 +122,14 @@ impl ModelTransport for HttpTransport {
                 }
             })?;
         let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .map(str::to_owned);
         let mut body = Vec::new();
         response
-            .take(1024 * 1024 + 1)
+            .take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
             .read_to_end(&mut body)
             .map_err(|_| TransportFailure::Interrupted)?;
-        if body.len() > 1024 * 1024 {
+        if body.len() > MAX_HTTP_RESPONSE_BYTES {
             return Err(TransportFailure::InvalidResponse);
         }
-        Ok(HttpResponse {
-            status,
-            retry_after,
-            body,
-        })
+        Ok(HttpResponse { status, body })
     }
 }

@@ -8,6 +8,17 @@ use chrono::Utc;
 use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
 
+pub(crate) fn valid_endpoint_url(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 impl super::AppConfig {
     pub fn fingerprint(&self, recovery: bool) -> Result<String, ReportError> {
         fingerprint(&self.fingerprint_fields(recovery)?)
@@ -141,14 +152,7 @@ impl super::AppConfig {
                 return Err(invalid("llm.reasoning_effort"));
             }
         }
-        let url = reqwest::Url::parse(&self.endpoint()).map_err(|_| invalid("llm.base_url"))?;
-        if !["https", "http"].contains(&url.scheme())
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
+        if !valid_endpoint_url(&self.endpoint()) {
             return Err(invalid("llm.base_url"));
         }
         let report = &self.report;
