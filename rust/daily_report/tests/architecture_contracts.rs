@@ -157,6 +157,15 @@ fn workspace_has_zero_submodule_cycles() {
             "{root}: {} module and root-definition nodes",
             graph.submodule_edges.len()
         );
+        // One JSON record per Cargo target. Each edge keeps its source location.
+        println!(
+            "{}",
+            serde_json::json!({
+                "target": root,
+                "module_dependencies": graph.submodule_edges,
+                "workspace_imports_by_top_level": graph.workspace_edges,
+            })
+        );
         violations.extend(cycle_diagnostics(root, &graph.submodule_edges));
     }
     assert!(

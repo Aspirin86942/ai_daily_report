@@ -7,6 +7,8 @@
 - Preserve user and other-task changes. Historical evidence is indexed in [docs/archive](docs/archive/README.md); it retains the status and measurements of each recorded date.
 
 ## Project Structure and Contracts
+
+- [架构地图](docs/architecture/deentropy-map.md)列出模块、状态所有者及完整依赖图的导出命令。[决策记录](docs/architecture/deentropy-adr.md)说明历史兼容边界，[治理任务池](docs/architecture/deentropy-progress.md)记录已验收的批次和待确认事项。
 - The v2 workspace has three members. `rust/daily_report` owns the CLI, daily workflow, scan scheduler and cache, business store, search and publication. `rust/daily_parsers` implements file discovery, in-process text and Office parsing, shared evidence types and PDF frames. `rust/pdf_worker` hosts PDFium and optional OCR.
 - `run_report` delegates personal daily generation to `run/personal.rs`. Evidence sending permissions, historical byte restoration, model accounting and frozen replay remain part of the report application.
 - Build both executables in one Cargo invocation. The framed PDF protocol is v1. The official phase-three release and older packages use their own matching workers. Keep the compiler, build profile, parser inputs, selected pages, parser quotas and PDFium identity in the relevant build or cache identities.

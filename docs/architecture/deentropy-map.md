@@ -26,23 +26,46 @@ flowchart LR
 
 | 范围 | 规则与状态所有者 | 可核对的边界 |
 | --- | --- | --- |
-| 输入、配置与身份 | `cli` 解析参数，`config`（含 `config/schema.rs`、`load.rs`、`validate.rs`）合并默认值、指定配置和环境变量，`scan::config` 生成解析配置 | 配置指纹保护恢复；模板、引擎、解析器各有构建身份，且 `example_config_loads_and_validates` 与 `build_inputs_matches_cargo_manifests` 门禁持续守卫 |
-| 扫描与解析 | `scan` 调度、分配摘录、记录遗漏与写缓存，`daily_parsers` 实现格式解析并定义证据（`AuditTextBuilder`、`ErrorCode`/`ParserBackend`、`discovery/{filter,file_identity}`），`pdf_worker` 管理 PDFium | 单文件解析字符、全部文件字符、输入字节、处理时限分别计量；三包共享跨包 verbatim 前缀剥离与 64 位小写 SHA-256 校验 |
-| 权限与外部服务 | `evidence` 判定材料可用范围，`run` 在发送与发布前复核，`model::transport` 执行网络请求（复用 `config::valid_endpoint_url` 与 4 项可重试错误码常量） | 检查失败、预览、已发请求和响应未知均有独立测试 |
-| 运行与恢复 | `run::personal/{mod,input,legacy,transport}` 按 `LegacyV5`/`DetailedV6`/`BoundedV7` 显式编排，`model/{plan,runner}` 与 `model/personal/{planner,step,validation}` 无环协作，`store` 持久化运行阶段与调用，`snapshots` 统一快照文件名语法 | 已冻结材料选材后提交最终输入；修复从保存的输入或报告恢复，`snapshots` 仅依赖 `{infra, processing_cache, types, ReportError}` |
+| 输入、配置与身份 | `cli` 解析参数，`config` 合并默认值、指定配置和环境变量。`AppConfig::personal_scan` 判定个人模式，`Recovery` 定义个人工作和收尾时限，`scan::config` 生成解析配置 | 配置与恢复指纹由固定样本验证。程序和解析器各有构建身份，解析器变更需配套构建工作进程 |
+| 扫描与解析 | `scan` 调度、分配摘录、记录遗漏并写缓存。`daily_parsers` 定义各格式的提取、范围和持久标签。`pdf_worker` 管理 PDFium | `PdfPageAudit` 核对计划内的页码和首个文字页。协议和缓存分别验证中断与完整性。61 个持久标签按历史样本双向验证 |
+| 权限与外部服务 | `evidence` 判定材料使用范围，`run` 在发送和发布前复核。`Llm::verified_token_limits` 提供容量信息，`model::plan` 计算请求预算，`model::transport` 执行网络请求 | 配置状态、任务计划和请求准入共用容量定义。预览、已发请求、结果未知和权限变化均有独立测试 |
+| 运行与恢复 | `run::personal` 编排冻结输入 v5、v6、v7。`model::personal::step` 选择历史提示词和精简规则，`model::runner` 执行计划。`store` 持久化运行阶段与调用，`snapshots` 拥有快照文件名 | 恢复使用保存的输入和调用台账。已落库待发布的运行优先恢复，历史提示词、正文和附件均有字节校验 |
 | 表现与检索 | `reports` 验证报告内容并渲染模板（`active_template!` 单点嵌入活动模板），`publish` 协调附件和正文，`search/{types,extract,render,attachment}` 建立可重建索引 | `reports` 不依赖 `scan`，`publish` 不依赖 `processing_cache`；历史模板与提示词按版本回放，搜索消费发布的文本与范围 |
-| 数据与并发 | `store`（`store/core.rs` + `queries.rs` + `personal.rs`）拥有报告库，`scan::cache`（含 `check_existing`）拥有扫描索引，`processing_cache` 封装 `.cache-ledger.json`、快照子目录与锁，`infra` 提供 `ReportLock`、`write_immutable_file` 与只读/读写防重定向 SQLite 入口 | SQLite 事务、OS 字节锁（原 `store/locking.rs` 已删除）、独立的 `logs/.health-publish.lock`（`File::try_lock()`）与不可变文件各有不同生命周期 |
-| 错误、日志与运维 | `ReportError` 保留对外错误码，`model` 管理调用重试，`health` 汇总诊断，`operations` 生成计划与日志，`main.rs` 保留退出码 `0/1/2/3` | PowerShell 读取既有任务和健康文件，调度替身用于验证；模型凭据只由配置与传输路径消费 |
-| 测试、构建与历史工具 | Cargo 管理两个程序和共享库，PowerShell（`scripts/release_common.ps1` 等 14 份纯 ASCII 无 BOM 脚本）打包与校验，Python（`scripts/_historical_artifact_common.py` 等标准库工具）验证身份、维护与恢复，Rust 集成测试共用 `tests/support/http_stub.rs` | 固定的 PDFium、协议配对、本地 HTTP 替身、历史字节夹具和数据库状态测试 |
+| 数据与并发 | `store` 拥有报告库，`store::queries` 拥有恢复、健康和回滚共用的待处理条件。`scan::cache` 拥有扫描索引，`processing_cache` 拥有临时配额账本、快照目录与处理锁 | 数据库事务、报告字节锁、健康文件独占锁和不可变文件各有自己的生存期。[状态载体与路径](#当前状态所有权) |
+| 错误、日志与运维 | `ReportError` 保留对外错误码，`model` 管理请求重试，`health` 汇总诊断，`operations` 生成任务定义和日志，`main` 返回退出码 0、1、2 或 3 | PowerShell 比对 Windows 任务的动作与各个触发器，调度替身验证与计划不符的情形 |
+| 测试、构建与历史工具 | Cargo 声明产品入口与依赖。PowerShell 脚本负责打包、校验与任务运维。Python 工具负责构建身份、合成材料和历史文件维护 | 架构检查读取实际编译目标与源码。历史压缩的清单扫描、回退预检及实际处理共用批次计数。去重按组检查 |
 
 模板拥有日报的可见版式。仓库中的 `.archify` 保存有日期的架构图，`outputs` 和受版本管理的 `.artifacts` 保存历史资料。当前产品、离线验收工具及历史资料按各自入口核对。[任务池](deentropy-progress.md)记录已核实的重复与治理结果，[决策记录](deentropy-adr.md)说明兼容边界与待确认事项。
 
+### 当前状态所有权
+
+| 状态载体 | 写入归属 | 恢复或核对入口 |
+| --- | --- | --- |
+| `reports.sqlite3` 中的运行、调用、报告和附件字节 | `store` 在事务中更新运行状态、调用台账和发布记录 | `run::personal` 续跑，`publish` 恢复输出，`health` 通过只读事务核对 |
+| `scan_cache_v4.sqlite3` 中的解析结果、负缓存和扫描快照 | `scan::cache` 校验身份、窗口及页观察后写入 | `scan` 在新一轮扫描中查询，健康检查验证索引结构 |
+| `report_search.sqlite3` 派生检索索引 | `search::refresh` 从已保存的报告重建或增量同步，`search::storage` 管理索引结构、片段与全文索引读写 | `search` 查询片段和位置，报告正文以业务库为准 |
+| `daily_cache` 配额与不可变输入 | `processing_cache` 管理锁、临时配额和保留期，`snapshots` 负责内容与哈希 | 个人续跑按已保存引用读取。历史 `run_snapshots` 使用原目录规则 |
+| 已发布的 Markdown 正文和附件 | `publish` 先安装不可变附件，再发布正文 | `repair-output` 从业务库恢复，外部修改的文件受冲突检查保护 |
+| 健康结果与调度日志 | `health` 写健康文件，PowerShell 加入任务读回，两者共用健康发布锁。`operations` 写调度事件 | `health_notify.ps1` 读取指定 UTF-8 文件，执行失败与通知失败单独记录 |
+| 历史归档与旧程序包 | 保留的版本拥有对应格式、工作进程和维护入口 | 查询与恢复按历史契约执行，临时扫描缓存的保留规则独立 |
+
 ### 如何复核当前依赖图
+
+架构检查通过离线 `cargo metadata` 取得工作区产品目标及其库或可执行程序类型，并与批准入口逐项比较。新建 `src/bin/*.rs` 或通过清单指定其他入口，会在测试中显示具体路径。自定义文件名的可执行入口同样按入口层检查。新增模块直接在已有产品入口的语法树中发现。
 
 在仓库根目录运行下面的命令。每行从调用方指向被引用的顶层模块、根定义或显式引用的工作区库；同时对全部四个编译入口的完整子模块图运行 Tarjan 强连通分量检查，并校验跨包单一真相来源、活动模板与发布清单一致性、`build-inputs.json` 与 `Cargo.toml` 版本同步、示例配置校验、14 份 PowerShell 脚本纯 ASCII 无 BOM 以及生产源码行数上限（`31,800` 行）。根文件中的 `ReportError`、`reader_sha256`、`valid_sha256` 等共享定义单列。没有依赖时，箭头右侧为空。测试失败时会列出违反约束的源码位置。
 
 ```powershell
 cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts -- --show-output
+```
+
+完整依赖图可导出为每行一条 JSON 记录。每条记录对应一个 Cargo 产品目标。`module_dependencies` 列出当前编译目标中各节点的直接依赖，包括没有出边的节点。`workspace_imports_by_top_level` 按调用方顶层模块列出对工作区库目标的显式引用。边值是相对于该编译入口目录的源文件和行号。下面的 PowerShell 命令可在任一工作树重新生成当前图。
+
+```powershell
+$records = cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts workspace_has_zero_submodule_cycles -- --exact --show-output
+if ($LASTEXITCODE -ne 0) { throw 'Architecture check failed' }
+$graph = [string[]]($records | Where-Object { $_.StartsWith('{') })
+[IO.File]::WriteAllLines((Join-Path $PWD 'module-dependencies.jsonl'), $graph, [Text.UTF8Encoding]::new($false))
 ```
 
 | 日报程序层级 | 模块 | 边界 |
@@ -58,7 +81,7 @@ cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test ar
 
 三轮治理验收（2026-12-05，分支 `Aspirin86942/arch-deentropy-20261205`）的四个编译入口实测如下。边按调用方与目标去重，根文件本身不计入顶层模块数，全部 156 个子模块及根定义节点均为 **0 环**，生产源码 **31,780 行 / 134 个文件**（上限 **31,800 行**）。
 
-| 编译入口 | 顶层模块 | 单列根定义 | 子模块及根定义节点（0 环） | 包内顶层依赖边 | 显式工作区跨包引用 |
+| 编译入口 | 顶层模块 | 单列根定义 | 子模块及根定义节点（0 环） | 编译目标内顶层依赖边 | 对工作区库目标的显式引用 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `daily_parsers/src/lib.rs` | 6 | 5 | 40 | 13 | 0 |
 | `daily_report/src/lib.rs` | 18 | 5 | 94 | 103 | 24 |
