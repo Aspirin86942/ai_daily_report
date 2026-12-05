@@ -25,6 +25,9 @@ jobs:
       - name: Run clippy with warnings denied
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
+      - name: Check the optional PDF worker OCR feature
+        run: cargo check --manifest-path rust/Cargo.toml -p pdf_worker --features ocr --all-targets --locked
+
       - name: Build workspace binaries and examples
         run: cargo build --manifest-path rust/Cargo.toml --workspace --locked --bins --examples
 
@@ -35,6 +38,38 @@ jobs:
 
       - name: Run locked workspace tests
         run: cargo test --manifest-path rust/Cargo.toml --workspace --locked --no-fail-fast
+
+      - name: Run workspace example tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --examples --locked
+
+      - name: Windows task operations with scheduler doubles
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_operations.ps1
+          -Program "$env:CARGO_TARGET_DIR/debug/ai-daily-report.exe"
+          -OutputDirectory "$env:RUNNER_TEMP/windows_operations"
+
+      - name: Windows health notifications with scheduler doubles
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_health_notify.ps1
+          -Program "$env:CARGO_TARGET_DIR/debug/ai-daily-report.exe"
+          -OutputDirectory "$env:RUNNER_TEMP/windows_health_notify"
+
+      - name: Windows daily scan with scheduler doubles
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_daily_scan.ps1
+          -OutputDirectory "$env:RUNNER_TEMP/windows_daily_scan"
+
+      - name: Personal task operations with scheduler doubles
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/personal_operations.ps1
+          -Program "$env:CARGO_TARGET_DIR/debug/ai-daily-report.exe"
+          -OutputDirectory "$env:RUNNER_TEMP/personal_operations"
+
+      - name: Windows kernel rollback with scheduler doubles
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/windows_kernel_rollback.ps1
+          -Program "$env:CARGO_TARGET_DIR/debug/ai-daily-report.exe"
+          -OutputDirectory "$env:RUNNER_TEMP/windows_kernel_rollback"
 
       - uses: actions/setup-python@v6
         with:

@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::Path,
+    process::Command,
     sync::OnceLock,
 };
 
@@ -9,7 +11,7 @@ mod regressions;
 #[path = "architecture_contracts/source.rs"]
 mod source;
 
-use source::{build_crate_graph, CrateGraph, ROOT};
+use source::{build_crate_graph, CrateGraph, Edges, ROOT};
 
 const CRATE_ROOTS: [&str; 4] = [
     "daily_report/src/lib.rs",
@@ -32,7 +34,7 @@ fn workspace_graphs() -> &'static BTreeMap<&'static str, CrateGraph> {
 }
 
 struct Tarjan<'a> {
-    edges: &'a BTreeMap<String, BTreeMap<String, String>>,
+    edges: &'a Edges,
     index: usize,
     indices: BTreeMap<String, usize>,
     lowlink: BTreeMap<String, usize>,
@@ -42,9 +44,9 @@ struct Tarjan<'a> {
 }
 
 impl<'a> Tarjan<'a> {
-    fn find_cycles(graph: &'a CrateGraph) -> Vec<Vec<String>> {
+    fn find_cycles(edges: &'a Edges) -> Vec<Vec<String>> {
         let mut solver = Self {
-            edges: &graph.edges,
+            edges,
             index: 0,
             indices: BTreeMap::new(),
             lowlink: BTreeMap::new(),
@@ -52,7 +54,7 @@ impl<'a> Tarjan<'a> {
             on_stack: BTreeSet::new(),
             sccs: Vec::new(),
         };
-        for node in graph.edges.keys() {
+        for node in edges.keys() {
             if !solver.indices.contains_key(node) {
                 solver.strong_connect(node);
             }
@@ -118,21 +120,45 @@ fn workspace_has_zero_module_cycles() {
                 .collect();
             println!("{root} | {owner} -> {}", targets.join(", "));
         }
-        for component in Tarjan::find_cycles(graph) {
+        violations.extend(cycle_diagnostics(root, &graph.edges));
+    }
+    assert!(
+        violations.is_empty(),
+        "module dependency cycles:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn cycle_diagnostics(root: &str, graph: &Edges) -> Vec<String> {
+    Tarjan::find_cycles(graph)
+        .into_iter()
+        .map(|component| {
             let mut edges = Vec::new();
             for module in &component {
-                for (target, location) in &graph.edges[module] {
+                for (target, location) in &graph[module] {
                     if component.contains(target) {
                         edges.push(format!("  {module} -> {target} ({location})"));
                     }
                 }
             }
-            violations.push(format!("{root} {component:?}\n{}", edges.join("\n")));
-        }
+            format!("{root} {component:?}\n{}", edges.join("\n"))
+        })
+        .collect()
+}
+
+#[test]
+fn workspace_has_zero_submodule_cycles() {
+    let mut violations = Vec::new();
+    for (root, graph) in workspace_graphs() {
+        println!(
+            "{root}: {} module and root-definition nodes",
+            graph.submodule_edges.len()
+        );
+        violations.extend(cycle_diagnostics(root, &graph.submodule_edges));
     }
     assert!(
         violations.is_empty(),
-        "module dependency cycles:\n{}",
+        "submodule dependency cycles:\n{}",
         violations.join("\n")
     );
 }
@@ -340,13 +366,22 @@ fn daily_report_and_parsers_layer_boundaries() {
         ("types", &["infra", REPORT_ERROR][..]),
         ("processing_cache", &["infra", "types", REPORT_ERROR][..]),
         ("scan", &["infra", "types", REPORT_ERROR][..]),
-        ("reports", &["infra", "scan", "types", REPORT_ERROR][..]),
+        ("reports", &["infra", "types", REPORT_ERROR][..]),
+        (
+            "snapshots",
+            &["infra", "processing_cache", "types", REPORT_ERROR][..],
+        ),
     ] {
         violations.extend(
             forbidden_dependencies(daily_report, module, allowed)
                 .into_iter()
                 .map(|edge| format!("daily_report::{edge}")),
         );
+    }
+    if let Some(location) = daily_report.edges["publish"].get("processing_cache") {
+        violations.push(format!(
+            "daily_report::publish -> processing_cache ({location})"
+        ));
     }
     if let Some(location) = daily_parsers.edges["settings"].get("contract") {
         violations.push(format!("daily_parsers::settings -> contract ({location})"));
@@ -358,73 +393,368 @@ fn daily_report_and_parsers_layer_boundaries() {
     );
 }
 
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+}
+
+fn production_tokens() -> &'static BTreeMap<String, source::ProductionTokens> {
+    static TOKENS: OnceLock<BTreeMap<String, source::ProductionTokens>> = OnceLock::new();
+    TOKENS.get_or_init(|| {
+        let mut files = BTreeMap::new();
+        for (root, graph) in workspace_graphs() {
+            let (src, _) = root.rsplit_once('/').unwrap();
+            for (rel, production) in &graph.non_test_files {
+                files
+                    .entry(format!("{src}/{rel}"))
+                    .or_insert_with(|| source::ProductionTokens::parse(production));
+            }
+        }
+        files
+    })
+}
+
+fn assert_owners(
+    label: &str,
+    scope: &str,
+    allowed: &[&str],
+    matches: impl Fn(&source::ProductionTokens) -> bool,
+) {
+    let owners: Vec<_> = production_tokens()
+        .iter()
+        .filter_map(|(path, tokens)| {
+            let relative = path.strip_prefix(scope)?;
+            matches(tokens).then_some(relative)
+        })
+        .collect();
+    assert!(!owners.is_empty(), "missing production owner for {label}");
+    for owner in owners {
+        assert!(
+            allowed.iter().any(|path| path
+                .strip_suffix('*')
+                .map_or(*path == owner, |prefix| owner.starts_with(prefix))),
+            "{label} in {scope}{owner}; expected an owner in {allowed:?}"
+        );
+    }
+}
+
 #[test]
 fn single_source_of_truth_invariants() {
-    let sources = ["daily_report/src/lib.rs", "daily_report/src/main.rs"]
-        .into_iter()
-        .flat_map(|root| &workspace_graphs()[root].non_test_files);
-
-    let assert_only_in = |needle: &str, allowed_files: &[&str]| {
-        let hits: BTreeSet<_> = sources
-            .clone()
-            .filter_map(|(rel, prod)| prod.contains(needle).then_some(rel.as_str()))
-            .collect();
-        assert!(
-            !hits.is_empty(),
-            "expected SSOT needle `{needle}` to appear in at least one file"
+    let report = "daily_report/src/";
+    assert_owners("FixedOffset::east_opt", report, &["types.rs"], |tokens| {
+        tokens.associated_paths.contains("FixedOffset::east_opt")
+    });
+    assert_owners(
+        "verbatim UNC prefix",
+        "",
+        &["daily_parsers/src/discovery/filter.rs"],
+        |tokens| {
+            tokens
+                .strings
+                .iter()
+                .any(|literal| literal.contains(r"\\?\UNC\"))
+        },
+    );
+    for filename in [
+        "reports.sqlite3",
+        "report_search.sqlite3",
+        "scan_cache_v4.sqlite3",
+    ] {
+        assert_owners(filename, report, &["types.rs"], |tokens| {
+            tokens.strings.contains(filename)
+        });
+    }
+    for marker in [
+        "personal_run:",
+        "personal_calls:",
+        "personal_summary:",
+        "personal_compacted:",
+    ] {
+        assert_owners(marker, "", &["daily_report/src/store/*"], |tokens| {
+            tokens
+                .strings
+                .iter()
+                .any(|literal| literal.contains(marker))
+        });
+    }
+    for (call, owners) in [
+        (
+            "Connection::open",
+            &["store/core.rs", "infra/sqlite.rs"][..],
+        ),
+        (
+            "Connection::open_with_flags",
+            &["infra/sqlite.rs", "scan/cache/storage.rs"][..],
+        ),
+    ] {
+        assert_owners(call, report, owners, |tokens| {
+            tokens.associated_paths.contains(call)
+        });
+    }
+    for name in [".cache-ledger.json", ".cache-ledger.next"] {
+        assert_owners(
+            name,
+            "",
+            &["daily_report/src/processing_cache.rs"],
+            |tokens| tokens.strings.iter().any(|literal| literal.contains(name)),
         );
-        let unexpected: Vec<_> = hits
+    }
+    let locking = &["daily_report/src/infra/locking.rs"];
+    assert_owners(".report-", "", locking, |tokens| {
+        tokens
+            .strings
             .iter()
-            .copied()
-            .filter(|rel| {
-                !allowed_files.iter().any(|allowed| {
-                    if let Some(prefix) = allowed.strip_suffix('*') {
-                        rel.starts_with(prefix)
-                    } else {
-                        *rel == *allowed
-                    }
-                })
+            .any(|literal| literal.contains(".report-"))
+    });
+    assert_owners(".lock", "", locking, |tokens| {
+        tokens.strings.contains(".lock")
+    });
+}
+
+#[test]
+fn build_inputs_matches_cargo_manifests() {
+    let rust = repo_root().join("rust");
+    let inputs: serde_json::Value =
+        serde_json::from_slice(&fs::read(rust.join("build-inputs.json")).unwrap()).unwrap();
+    // Cargo parses both manifests and resolves workspace-inherited dependency declarations.
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&rust)
+        .args([
+            "metadata",
+            "--manifest-path",
+            "Cargo.toml",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--locked",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let declared: Vec<_> = packages
+        .iter()
+        .flat_map(|package| package["dependencies"].as_array().unwrap())
+        .collect();
+    let selected = inputs["selected_dependencies"].as_array().unwrap();
+    assert!(!selected.is_empty());
+    let mut names = BTreeSet::new();
+    for dependency in selected {
+        let name = dependency["name"].as_str().unwrap();
+        let pin = format!("={}", dependency["version"].as_str().unwrap());
+        assert!(names.insert(name), "duplicate selected dependency {name}");
+        let requirements: BTreeSet<_> = declared
+            .iter()
+            .filter(|dep| dep["name"] == name)
+            .map(|dep| dep["req"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            requirements,
+            BTreeSet::from([pin.as_str()]),
+            "Cargo pins for {name}"
+        );
+    }
+    let worker = packages.iter().find(|p| p["name"] == "pdf_worker").unwrap();
+    let pdfium = worker["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dep| dep["name"] == "pdfium-render")
+        .unwrap();
+    assert_eq!(
+        pdfium["uses_default_features"], false,
+        "PDFium must select its binding explicitly"
+    );
+    let features: Vec<_> = pdfium["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|feature| feature.as_str().unwrap())
+        .filter(|feature| feature.starts_with("pdfium_"))
+        .collect();
+    assert_eq!(
+        features,
+        [inputs["pdfium"]["binding_feature"].as_str().unwrap()],
+        "PDFium binding feature"
+    );
+}
+
+fn release_template_names(repo: &Path) -> Vec<String> {
+    // Read the actual manifest value on the supported release platform. Sourcing
+    // this file only defines the release lists and functions.
+    if cfg!(windows) {
+        let output = Command::new("powershell.exe")
+            .current_dir(repo)
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); . ./scripts/release_common.ps1; ConvertTo-Json -Compress -InputObject @($ReleaseTemplates)"])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "read release manifest: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return serde_json::from_slice(&output.stdout).unwrap();
+    }
+    // Portable Rust development hosts can check this literal manifest without PowerShell.
+    let script = fs::read_to_string(repo.join("scripts/release_common.ps1")).unwrap();
+    // The release manifest is a literal PowerShell array. Reject additional assignments,
+    // including +=, so an appended filename cannot escape the comparison.
+    let folded = script.to_ascii_lowercase();
+    let mut assignments =
+        folded
+            .match_indices("$releasetemplates")
+            .filter_map(|(index, variable)| {
+                let tail = script[index + variable.len()..].trim_start();
+                tail.starts_with(['=', '+', '-']).then_some(tail)
+            });
+    let assignment = assignments.next().expect("missing $ReleaseTemplates");
+    assert!(
+        assignments.next().is_none(),
+        "multiple $ReleaseTemplates assignments"
+    );
+    let (list, rest) = assignment
+        .strip_prefix('=')
+        .unwrap()
+        .trim_start()
+        .strip_prefix("@(")
+        .and_then(|s| s.split_once(')'))
+        .expect("literal $ReleaseTemplates array");
+    let remainder = rest.lines().next().unwrap_or("").trim();
+    assert!(
+        remainder.is_empty() || remainder.starts_with('#'),
+        "unexpected expression after $ReleaseTemplates array"
+    );
+    list.split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            let quote = entry
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '\'' | '"'))
+                .expect("quoted template filename");
+            entry
+                .strip_prefix(quote)
+                .unwrap()
+                .strip_suffix(quote)
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn active_templates_match_release_manifest() {
+    let repo = repo_root();
+    let mut packaged = release_template_names(repo);
+    packaged.sort_unstable();
+    let mut active = Vec::new();
+    for &(name, contents) in ai_daily_report::operations::TEMPLATES {
+        assert_eq!(
+            Path::new(name).file_name().and_then(|base| base.to_str()),
+            Some(name),
+            "template basename"
+        );
+        active.push(name);
+        assert_eq!(
+            fs::read(repo.join("templates").join(name)).unwrap(),
+            contents.as_bytes(),
+            "packaged template bytes for {name}"
+        );
+        let owners: Vec<_> = production_tokens()
+            .iter()
+            .flat_map(|(path, facts)| {
+                facts
+                    .embeddings
+                    .iter()
+                    .filter(move |file| *file == name)
+                    .map(move |_| path.as_str())
             })
             .collect();
         assert!(
-            unexpected.is_empty(),
-            "SSOT needle `{needle}` leaked outside {allowed_files:?}: found in {unexpected:?}"
+            matches!(
+                owners.as_slice(),
+                ["daily_report/src/reports/personal.rs"
+                    | "daily_report/src/reports/personal/types.rs"]
+            ),
+            "{name} embedding sites: {owners:?}"
         );
-    };
+    }
+    active.sort_unstable();
+    assert!(
+        !active.is_empty() && active.windows(2).all(|pair| pair[0] != pair[1]),
+        "invalid doctor template list: {active:?}"
+    );
+    assert_eq!(packaged, active, "release and doctor template filenames");
+}
 
-    assert_only_in("FixedOffset::east_opt", &["types.rs"]);
-    let prefix_owners: BTreeSet<_> = workspace_graphs()
-        .iter()
-        .flat_map(|(root, graph)| {
-            let (src, _) = root.rsplit_once('/').unwrap();
-            graph
-                .non_test_files
-                .iter()
-                .filter(|(_, production)| production.contains(r#"\\?\UNC\"#))
-                .map(move |(file, _)| format!("{src}/{file}"))
-        })
-        .collect();
+#[test]
+fn example_config_loads_and_validates() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    fs::create_dir(&config).unwrap();
+    fs::create_dir(temp.path().join("work")).unwrap();
+    fs::copy(
+        repo_root().join("config/settings.example.yaml"),
+        config.join("settings.yaml"),
+    )
+    .unwrap();
+    let env = BTreeMap::from([
+        ("DAILY_REPORT_PATHS__WORK_DIR".into(), "work".into()),
+        ("DEEPSEEK_API_KEY".into(), "synthetic-test-key".into()),
+    ]);
+    let loaded =
+        ai_daily_report::config::AppConfig::load_with_env(temp.path(), Some(&config), &env)
+            .unwrap();
     assert_eq!(
-        prefix_owners,
-        BTreeSet::from(["daily_parsers/src/discovery/filter.rs".to_owned()])
+        loaded.paths.work_dir,
+        fs::canonicalize(temp.path()).unwrap().join("work")
     );
-    assert_only_in("\"reports.sqlite3\"", &["types.rs"]);
-    assert_only_in("\"report_search.sqlite3\"", &["types.rs"]);
-    assert_only_in("\"scan_cache_v4.sqlite3\"", &["types.rs"]);
-    assert_only_in("\"personal_run:\"", &["store/*"]);
-    assert_only_in("\"personal_calls:\"", &["store/*"]);
-    assert_only_in("\"personal_summary:\"", &["store/*"]);
-    assert_only_in("\"personal_compacted:\"", &["store/*"]);
-    assert_only_in(
-        "Connection::open_with_flags",
-        &["infra/sqlite.rs", "scan/cache/storage.rs"],
-    );
+    assert!(loaded.personal_scan());
+}
+
+#[test]
+fn powershell_scripts_are_ascii_without_bom() {
+    let scripts = repo_root().join("scripts");
+    let mut count = 0;
+    for entry in walkdir::WalkDir::new(scripts) {
+        let entry = entry.unwrap();
+        if !entry.file_type().is_file()
+            || !entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = fs::read(path).unwrap();
+        assert!(
+            !bytes.starts_with(&[0xef, 0xbb, 0xbf]),
+            "UTF-8 BOM in {}",
+            path.display()
+        );
+        if let Some(offset) = bytes.iter().position(|byte| !byte.is_ascii()) {
+            panic!("non-ASCII byte at offset {offset} in {}", path.display());
+        }
+        count += 1;
+    }
+    assert!(count > 0, "no PowerShell scripts checked");
+    println!("{count} ASCII PowerShell scripts without a BOM");
 }
 
 #[test]
 fn workspace_non_test_line_ceiling() {
-    // Use the same 927-line allowance measured on b6317659 under the original gate.
-    const CEILING: usize = 30_979 + (31_000 - 30_073);
+    // Batch 7 measured 31,780 production lines under the AST-based count.
+    const CEILING: usize = 31_800;
 
     let mut counted = BTreeSet::new();
     let mut total = 0;

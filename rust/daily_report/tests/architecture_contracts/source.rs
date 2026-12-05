@@ -15,19 +15,27 @@ use syn::{
 
 pub(super) const ROOT: &str = "<crate root>";
 
+#[path = "namespace.rs"]
+mod namespace;
+use namespace::Names;
+
+pub(super) type Edges = BTreeMap<String, BTreeMap<String, String>>;
+
 #[derive(Default)]
 pub(super) struct CrateGraph {
     // Each edge retains one production source location for diagnostics.
-    pub(super) edges: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) edges: Edges,
+    pub(super) submodule_edges: Edges,
     pub(super) root_definitions: BTreeMap<String, String>,
     pub(super) binary_entry: bool,
-    pub(super) workspace_edges: BTreeMap<String, BTreeMap<String, String>>,
+    pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
 }
 
 struct Reference {
+    scope: usize,
     owner: String,
-    target: String,
+    path: Vec<String>,
     location: String,
     bare_name: bool,
 }
@@ -36,10 +44,25 @@ struct SourceScan<'a> {
     src: &'a Path,
     graph: CrateGraph,
     references: Vec<Reference>,
-    root_imports: BTreeMap<String, BTreeSet<String>>,
-    root_aliases: BTreeSet<String>,
-    root_globs: BTreeSet<String>,
-    module_exports: BTreeMap<String, BTreeSet<String>>,
+    names: Names,
+}
+
+fn top_level(owner: &str) -> &str {
+    if owner.starts_with("crate::") {
+        owner // Independent root definitions share the root source file with the public facade.
+    } else {
+        owner.split("::").next().unwrap()
+    }
+}
+
+fn add_edge(edges: &mut Edges, owner: &str, target: &str, location: &str) {
+    if owner != target {
+        edges
+            .entry(owner.into())
+            .or_default()
+            .entry(target.into())
+            .or_insert_with(|| location.into());
+    }
 }
 
 pub(super) fn build_crate_graph(root_file: &Path) -> CrateGraph {
@@ -53,41 +76,69 @@ pub(super) fn build_crate_graph(root_file: &Path) -> CrateGraph {
             ..CrateGraph::default()
         },
         references: Vec::new(),
-        root_imports: BTreeMap::new(),
-        root_aliases: BTreeSet::new(),
-        root_globs: BTreeSet::new(),
-        module_exports: BTreeMap::new(),
+        names: Names::default(),
     };
-    scan.graph.edges.insert(ROOT.into(), BTreeMap::new());
+    let root = scan.names.new_module(None, ROOT);
     scan.read_file(
         root_file,
         ModuleScope {
             owner: ROOT.into(),
-            depth: 0,
+            namespace: root,
             dir: src.into(),
-            crate_aliases: BTreeSet::new(),
         },
     );
 
-    scan.bind_root_globs();
     for reference in &scan.references {
-        // A bare value/type name cannot refer to a module declaration. In particular,
-        // a local "text" in a library helper must not create an edge to mod text.
-        if reference.bare_name
-            && !scan.graph.root_definitions.contains_key(&reference.target)
-            && !scan.root_imports.contains_key(&reference.target)
-        {
-            continue;
-        }
-        for target in scan.module_targets(&reference.target) {
-            if target != reference.owner {
-                scan.graph
-                    .edges
-                    .get_mut(&reference.owner)
-                    .unwrap()
-                    .entry(target)
-                    .or_insert_with(|| reference.location.clone());
+        let Reference {
+            scope,
+            owner,
+            path,
+            location,
+            bare_name,
+        } = reference;
+        let targets = scan.names.owners(*scope, path, *bare_name);
+        let external = path.first().is_some_and(|name| name == "::");
+        let path = if external { &path[1..] } else { &path[..] };
+        if targets.is_empty() && !bare_name {
+            if let Some((name, rest)) = path.split_first().filter(|(name, _)| workspace_crate(name))
+            {
+                let target = rest
+                    .first()
+                    .map_or_else(|| name.clone(), |item| format!("{name}::{item}"));
+                add_edge(
+                    &mut scan.graph.workspace_edges,
+                    top_level(owner),
+                    &target,
+                    location,
+                );
             }
+        }
+        // Keep the written top-level API boundary even when its item is re-exported.
+        if !external && !bare_name {
+            let prefix = path
+                .iter()
+                .take_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+                .count()
+                + 1;
+            if let Some(prefix) = path.get(..prefix) {
+                for target in scan.names.owners(*scope, prefix, false) {
+                    add_edge(
+                        &mut scan.graph.edges,
+                        top_level(owner),
+                        top_level(&target),
+                        location,
+                    );
+                }
+            }
+        }
+        for target in targets {
+            add_edge(
+                &mut scan.graph.edges,
+                top_level(owner),
+                top_level(&target),
+                location,
+            );
+            add_edge(&mut scan.graph.submodule_edges, owner, &target, location);
         }
     }
     scan.graph
@@ -95,9 +146,8 @@ pub(super) fn build_crate_graph(root_file: &Path) -> CrateGraph {
 
 struct ModuleScope {
     owner: String,
-    depth: usize,
+    namespace: usize,
     dir: PathBuf,
-    crate_aliases: BTreeSet<String>,
 }
 
 impl SourceScan<'_> {
@@ -115,27 +165,6 @@ impl SourceScan<'_> {
             return false;
         }
 
-        if scope.depth == 0 {
-            for item in &syntax.items {
-                if matches!(item, Item::Mod(_)) {
-                    continue;
-                }
-                if let Some((ident, _)) = declaration(item) {
-                    let name = ident.to_string();
-                    let name = unraw(&name);
-                    // Definitions have their own owners. A facade re-export of a module
-                    // and a module's use of an unrelated root helper must not form a cycle.
-                    let owner = if self.graph.binary_entry && name == "main" {
-                        ROOT.to_owned()
-                    } else {
-                        format!("crate::{name}")
-                    };
-                    self.graph.edges.entry(owner.clone()).or_default();
-                    self.graph.root_definitions.insert(name.to_owned(), owner);
-                }
-            }
-        }
-
         let mut visitor = SourceVisitor {
             scan: self,
             rel: &rel,
@@ -150,54 +179,6 @@ impl SourceScan<'_> {
         let production = without_test_items(&raw, &mut visitor.test_spans);
         self.graph.non_test_files.entry(rel).or_insert(production);
         true
-    }
-
-    fn bind_root_globs(&mut self) {
-        // Index direct declarations and named re-exports of the top-level module.
-        // Nested, transitive, and macro-generated glob exports need compiler resolution.
-        let mut bindings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for glob in &self.root_globs {
-            for module in self.module_targets(glob) {
-                if let Some(exports) = self.module_exports.get(&module) {
-                    for exported in exports {
-                        bindings
-                            .entry(exported.clone())
-                            .or_default()
-                            .insert(module.clone());
-                    }
-                }
-            }
-        }
-        for (name, targets) in bindings {
-            self.root_imports.entry(name).or_insert(targets);
-        }
-    }
-
-    fn module_targets(&self, target: &str) -> BTreeSet<String> {
-        let mut modules = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![target];
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name) {
-                continue;
-            }
-            if name == "*" {
-                modules.extend(
-                    self.graph
-                        .edges
-                        .keys()
-                        .filter(|name| *name != ROOT)
-                        .cloned(),
-                );
-            } else if self.graph.edges.contains_key(name) {
-                modules.insert(name.to_owned());
-            } else if let Some(owner) = self.graph.root_definitions.get(name) {
-                modules.insert(owner.clone());
-            } else if let Some(imports) = self.root_imports.get(name) {
-                pending.extend(imports.iter().map(String::as_str));
-            }
-        }
-        modules
     }
 }
 
@@ -330,6 +311,88 @@ fn unraw(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
+#[derive(Default)]
+pub(super) struct ProductionTokens {
+    pub(super) strings: BTreeSet<String>,
+    pub(super) associated_paths: BTreeSet<String>,
+    pub(super) embeddings: Vec<String>,
+}
+
+impl ProductionTokens {
+    pub(super) fn parse(production: &str) -> Self {
+        let mut facts = Self::default();
+        facts.collect(production.parse().expect("tokenize production Rust"));
+        facts
+    }
+
+    fn collect(&mut self, stream: TokenStream) {
+        let tokens: Vec<_> = stream.into_iter().collect();
+        for (index, token) in tokens.iter().enumerate() {
+            match token {
+                TokenTree::Literal(literal) => {
+                    if let Ok(literal) =
+                        syn::parse2::<syn::LitStr>(TokenTree::Literal(literal.clone()).into())
+                    {
+                        self.strings.insert(literal.value());
+                    }
+                }
+                TokenTree::Group(group) => self.collect(group.stream()),
+                TokenTree::Ident(name) => match &tokens[index + 1..] {
+                    [TokenTree::Punct(a), TokenTree::Punct(b), TokenTree::Ident(method), ..]
+                        if a.as_char() == ':' && b.as_char() == ':' =>
+                    {
+                        self.associated_paths.insert(format!("{name}::{method}"));
+                    }
+                    [TokenTree::Punct(bang), TokenTree::Group(args), ..]
+                        if bang.as_char() == '!'
+                            && (name == "include_str" || name == "active_template") =>
+                    {
+                        if let Ok(expr) = syn::parse2::<Expr>(args.stream()) {
+                            let suffix = literal_suffix(&expr);
+                            if let Some(filename) =
+                                suffix.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+                            {
+                                self.embeddings.push(filename.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+// include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/", "daily_prompt.md"))
+// still has a known filename. An unknown component discards only its preceding prefix.
+fn literal_suffix(expr: &Expr) -> String {
+    fn append(expr: &Expr, suffix: &mut String) {
+        match expr {
+            Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(value),
+                ..
+            }) => suffix.push_str(&value.value()),
+            Expr::Macro(call) if call.mac.path.is_ident("concat") => {
+                if let Ok(parts) = call
+                    .mac
+                    .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    for part in parts {
+                        append(&part, suffix);
+                    }
+                } else {
+                    suffix.clear();
+                }
+            }
+            _ => suffix.clear(),
+        }
+    }
+    let mut suffix = String::new();
+    append(expr, &mut suffix);
+    suffix
+}
+
 fn declaration(item: &Item) -> Option<(&syn::Ident, &syn::Visibility)> {
     let (name, attrs, vis): (_, &[Attribute], _) = match item {
         Item::Const(item) => (&item.ident, &item.attrs, &item.vis),
@@ -353,30 +416,6 @@ fn visible_from_parent(visibility: &syn::Visibility) -> bool {
         syn::Visibility::Restricted(restricted) => !restricted.path.is_ident("self"),
         syn::Visibility::Public(_) => true,
     }
-}
-
-fn namespace_aliases<'a>(items: impl Iterator<Item = &'a Item>) -> BTreeSet<String> {
-    let mut aliases = BTreeSet::new();
-    for item in items {
-        match item {
-            Item::Use(item) if item.leading_colon.is_none() && !test_only(&item.attrs) => {
-                use_paths(&item.tree, &mut Vec::new(), &mut |path, binding| {
-                    if matches!(path, [name] if name == "crate") {
-                        if let Some(alias) = binding.filter(|name| *name != "_") {
-                            aliases.insert(unraw(alias).to_owned());
-                        }
-                    }
-                });
-            }
-            Item::ExternCrate(item) if item.ident == "self" && !test_only(&item.attrs) => {
-                if let Some((_, alias)) = &item.rename {
-                    aliases.insert(unraw(&alias.to_string()).to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    aliases
 }
 
 fn matching_arguments(input: ParseStream<'_>) -> syn::Result<(Expr, syn::Pat, Option<Expr>)> {
@@ -437,96 +476,99 @@ struct SourceVisitor<'a, 'src> {
 
 impl SourceVisitor<'_, '_> {
     fn visit_module_items(&mut self, items: &[Item]) {
-        self.scope.crate_aliases = namespace_aliases(items.iter());
-        if self.scope.depth == 0 {
-            self.scan.root_aliases.clone_from(&self.scope.crate_aliases);
-        }
-        for item in items {
-            if self.scope.depth == 1 {
-                if let Some((ident, visibility)) = declaration(item) {
-                    if visible_from_parent(visibility) {
-                        self.export_name(&ident.to_string());
-                    }
-                }
-            }
-            match item {
-                Item::Mod(module) => self.visit_module(module, self.scope.depth == 0),
-                Item::Use(item) => self.visit_import(item, true),
-                _ => self.visit_owned_item(item),
-            }
-        }
-    }
-
-    fn export_name(&mut self, name: &str) {
+        let namespace = self.scope.namespace;
+        let module = self.scan.names.module_name(namespace).to_owned();
         self.scan
-            .module_exports
-            .entry(self.scope.owner.clone())
-            .or_default()
-            .insert(unraw(name).to_owned());
-    }
-
-    fn visit_owned_item(&mut self, item: &Item) {
-        let root_owner = if self.scope.depth == 0 {
-            self.root_item_owner(item).cloned()
-        } else {
-            None
-        };
-        if let Some(owner) = root_owner {
-            let previous = std::mem::replace(&mut self.scope.owner, owner);
-            self.visit_item(item);
-            self.scope.owner = previous;
-        } else {
-            self.visit_item(item);
+            .graph
+            .edges
+            .entry(top_level(&module).into())
+            .or_default();
+        self.scan
+            .graph
+            .submodule_edges
+            .entry(module.clone())
+            .or_default();
+        for item in items {
+            if matches!(item, Item::Mod(_)) {
+                continue;
+            }
+            if let Some((ident, visibility)) = declaration(item) {
+                let name = ident.to_string();
+                let name = unraw(&name);
+                let owner = if namespace == 0 {
+                    let owner = if self.scan.graph.binary_entry && name == "main" {
+                        ROOT.into()
+                    } else {
+                        format!("crate::{name}")
+                    };
+                    self.scan
+                        .graph
+                        .root_definitions
+                        .insert(name.into(), owner.clone());
+                    self.scan.graph.edges.entry(owner.clone()).or_default();
+                    self.scan
+                        .graph
+                        .submodule_edges
+                        .entry(owner.clone())
+                        .or_default();
+                    owner
+                } else {
+                    module.clone()
+                };
+                self.scan.names.declare_item(
+                    namespace,
+                    name,
+                    &owner,
+                    visible_from_parent(visibility),
+                );
+            }
+        }
+        // Register use aliases before assigning a root impl to its defining type.
+        let import = |item: &&Item| matches!(item, Item::Use(_) | Item::ExternCrate(_));
+        for item in items
+            .iter()
+            .filter(import)
+            .chain(items.iter().filter(|item| !import(item)))
+        {
+            if let Some(owner) = self.root_item_owner(item) {
+                let previous = std::mem::replace(&mut self.scope.owner, owner);
+                self.visit_item(item);
+                self.scope.owner = previous;
+            } else {
+                self.visit_item(item);
+            }
         }
     }
 
-    fn root_item_owner(&self, item: &Item) -> Option<&String> {
-        let name = if let Item::Impl(item) = item {
+    fn root_item_owner(&self, item: &Item) -> Option<String> {
+        if self.scope.namespace != 0 {
+            return None;
+        }
+        if let Item::Impl(item) = item {
             let syn::Type::Path(ty) = item.self_ty.as_ref() else {
                 return None;
             };
             if ty.qself.is_some() || ty.path.leading_colon.is_some() {
                 return None;
             }
-            let path: Vec<_> = ty
+            let path = ty
                 .path
                 .segments
                 .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
-            let [name] = self.root_path(&path)? else {
-                return None;
-            };
-            name.clone()
-        } else {
-            declaration(item)?.0.to_string()
-        };
-        self.scan.graph.root_definitions.get(unraw(&name))
+                .map(|s| unraw(&s.ident.to_string()).into())
+                .collect::<Vec<_>>();
+            return self
+                .scan
+                .names
+                .owners(0, &path, false)
+                .into_iter()
+                .find(|owner| owner.starts_with("crate::"));
+        }
+        let name = declaration(item)?.0.to_string();
+        self.scan.graph.root_definitions.get(unraw(&name)).cloned()
     }
 
-    fn root_path<'path>(&self, path: &'path [String]) -> Option<&'path [String]> {
-        let (head, rest) = path.split_first()?;
-        let alias_in_scope = |name: &str| self.scope.crate_aliases.contains(unraw(name));
-        let root = match head.as_str() {
-            "crate" => rest,
-            "self" if self.scope.depth == 0 => rest,
-            "self" if rest.first().is_some_and(|name| alias_in_scope(name)) => &rest[1..],
-            "super" => {
-                let parents = path.iter().take_while(|name| *name == "super").count();
-                (parents == self.scope.depth).then_some(&path[parents..])?
-            }
-            alias if alias_in_scope(alias) => rest,
-            _ if self.scope.depth == 0 => path,
-            _ => return None,
-        };
-        let aliases = root
-            .iter()
-            .take_while(|name| self.scan.root_aliases.contains(unraw(name)))
-            .count();
-        Some(&root[aliases..])
-    }
-
-    fn visit_module(&mut self, module: &ItemMod, top_level: bool) {
+    fn visit_module(&mut self, module: &ItemMod) {
         if self.disabled {
             return;
         }
@@ -546,15 +588,11 @@ impl SourceVisitor<'_, '_> {
             },
             _ => None,
         });
+        let namespace = self.scan.names.new_module(Some(self.scope.namespace), name);
         let mut child = ModuleScope {
-            owner: if top_level {
-                name.into()
-            } else {
-                self.scope.owner.clone()
-            },
-            depth: self.scope.depth + 1,
+            owner: self.scan.names.module_name(namespace).into(),
+            namespace,
             dir: self.scope.dir.join(name),
-            crate_aliases: BTreeSet::new(),
         };
         let active = if let Some((_, items)) = &module.content {
             if let Some(path) = override_path {
@@ -586,12 +624,17 @@ impl SourceVisitor<'_, '_> {
             };
             self.scan.read_file(&path, child)
         };
-        if active && top_level {
-            self.scan.graph.edges.entry(name.into()).or_default();
+        if active {
+            self.scan.names.declare_module(
+                self.scope.namespace,
+                name,
+                namespace,
+                visible_from_parent(&module.vis),
+            );
         }
     }
 
-    fn visit_import(&mut self, item: &ItemUse, module_level: bool) {
+    fn visit_import(&mut self, item: &ItemUse) {
         if self.disabled {
             return;
         }
@@ -599,55 +642,29 @@ impl SourceVisitor<'_, '_> {
             self.test_spans.push(item.span().byte_range());
             return;
         }
-        let external = item.leading_colon.is_some();
-        let span = item.span();
-        use_paths(&item.tree, &mut Vec::new(), &mut |path, binding| {
-            self.record_path(path, external, span);
-            if module_level && self.scope.depth == 0 && !external {
-                match self.root_path(path) {
-                    Some([provider, glob]) if glob == "*" => {
-                        self.scan.root_globs.insert(unraw(provider).to_owned());
-                    }
-                    Some([target, ..]) => {
-                        if let Some(name) = binding.filter(|name| *name != "_") {
-                            self.scan
-                                .root_imports
-                                .entry(unraw(name).to_owned())
-                                .or_default()
-                                .insert(unraw(target).to_owned());
-                        }
-                    }
-                    _ => {}
-                }
-            } else if module_level && self.scope.depth == 1 && visible_from_parent(&item.vis) {
-                if let Some(name) = binding.filter(|name| *name != "_") {
-                    self.export_name(name);
-                }
-            }
+        let mut prefix = Vec::new();
+        if item.leading_colon.is_some() {
+            prefix.push("::".into());
+        }
+        use_paths(&item.tree, &mut prefix, &mut |path, binding| {
+            self.record_path(path, item.span(), false);
+            self.scan.names.import(
+                self.scope.namespace,
+                binding.map(unraw),
+                path.iter().map(|name| unraw(name).into()).collect(),
+                visible_from_parent(&item.vis),
+            );
         });
     }
 
-    fn record_path(&mut self, path: &[String], external: bool, span: Span) {
-        if !external {
-            if let Some(target) = self.root_path(path).and_then(|path| path.first()) {
-                self.record(unraw(target), span, false);
-            }
-        }
-        if let Some((name, rest)) = path.split_first().filter(|(name, _)| {
-            workspace_crate(name) && (external || !self.scope.crate_aliases.contains(name.as_str()))
-        }) {
-            let target = match rest.first() {
-                Some(module) => format!("{name}::{module}"),
-                None => name.clone(),
-            };
-            self.scan
-                .graph
-                .workspace_edges
-                .entry(self.scope.owner.clone())
-                .or_default()
-                .entry(target)
-                .or_insert_with(|| format!("{}:{}", self.rel, span.start().line));
-        }
+    fn record_path(&mut self, path: &[String], span: Span, bare_name: bool) {
+        self.scan.references.push(Reference {
+            scope: self.scope.namespace,
+            owner: self.scope.owner.clone(),
+            path: path.iter().map(|name| unraw(name).into()).collect(),
+            location: format!("{}:{}", self.rel, span.start().line),
+            bare_name,
+        });
     }
 
     fn visit_cfg_scope(&mut self, span: Span, visit: impl FnOnce(&mut Self)) {
@@ -706,15 +723,6 @@ impl SourceVisitor<'_, '_> {
                 self.visit_expr(arg);
             }
         }
-    }
-
-    fn record(&mut self, target: &str, span: Span, bare_name: bool) {
-        self.scan.references.push(Reference {
-            owner: self.scope.owner.clone(),
-            target: target.into(),
-            location: format!("{}:{}", self.rel, span.start().line),
-            bare_name,
-        });
     }
 }
 
@@ -783,33 +791,51 @@ impl<'ast> Visit<'ast> for SourceVisitor<'_, '_> {
         if self.disabled {
             return;
         }
-        let outer = self.scope.crate_aliases.clone();
-        self.scope
-            .crate_aliases
-            .extend(namespace_aliases(block.stmts.iter().filter_map(
-                |stmt| match stmt {
-                    syn::Stmt::Item(item) => Some(item),
-                    _ => None,
-                },
-            )));
+        let outer = self.scope.namespace;
+        if block
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, syn::Stmt::Item(Item::Use(_) | Item::ExternCrate(_))))
+        {
+            self.scope.namespace = self.scan.names.new_block(outer);
+        }
         visit::visit_block(self, block);
-        self.scope.crate_aliases = outer;
+        self.scope.namespace = outer;
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
-        if !self.disabled && !test_only(&item.attrs) {
-            self.record_path(&[item.ident.to_string()], true, item.span());
-        } else if !self.disabled {
-            self.test_spans.push(item.span().byte_range());
+        if self.disabled {
+            return;
         }
+        if test_only(&item.attrs) {
+            self.test_spans.push(item.span().byte_range());
+            return;
+        }
+        let path = if item.ident == "self" {
+            vec!["crate".into()]
+        } else {
+            vec!["::".into(), item.ident.to_string()]
+        };
+        self.record_path(&path, item.span(), false);
+        let name = item
+            .rename
+            .as_ref()
+            .map_or(&item.ident, |(_, alias)| alias)
+            .to_string();
+        self.scan.names.import(
+            self.scope.namespace,
+            Some(unraw(&name)),
+            path,
+            visible_from_parent(&item.vis),
+        );
     }
 
     fn visit_item_mod(&mut self, module: &'ast ItemMod) {
-        self.visit_module(module, false);
+        self.visit_module(module);
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        self.visit_import(item, false);
+        self.visit_import(item);
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
@@ -868,17 +894,16 @@ impl<'ast> Visit<'ast> for SourceVisitor<'_, '_> {
         if self.disabled {
             return;
         }
-        if path.segments.len() > 1 || path.leading_colon.is_some() {
-            let segments: Vec<_> = path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
-            self.record_path(&segments, path.leading_colon.is_some(), path.span());
-        } else if self.scope.depth == 0 {
-            let name = path.segments.first().unwrap().ident.to_string();
-            self.record(unraw(&name), path.span(), true);
+        let mut segments = Vec::new();
+        if path.leading_colon.is_some() {
+            segments.push("::".into());
         }
+        segments.extend(
+            path.segments
+                .iter()
+                .map(|segment| segment.ident.to_string()),
+        );
+        self.record_path(&segments, path.span(), segments.len() == 1);
         visit::visit_path(self, path);
     }
 }

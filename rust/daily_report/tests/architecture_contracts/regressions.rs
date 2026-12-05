@@ -63,7 +63,7 @@ pub(crate) use super::super::{first::apply};
     assert_eq!(dependencies(&graph, "first"), ["base", "second"]);
     assert_eq!(dependencies(&graph, "second"), ["first"]);
     assert_eq!(dependencies(&graph, "reports"), ["base", "second"]);
-    assert_eq!(Tarjan::find_cycles(&graph), [vec!["first", "second"]]);
+    assert_eq!(Tarjan::find_cycles(&graph.edges), [vec!["first", "second"]]);
     assert_eq!(
         forbidden_dependencies(&graph, "first", &["base"]),
         ["first -> second (first.rs:1)"]
@@ -214,8 +214,8 @@ fn main() { run(); }
             .collect::<Vec<_>>(),
         ["ai_daily_report::config", "ai_daily_report::run"]
     );
-    assert!(Tarjan::find_cycles(&library).is_empty());
-    assert!(Tarjan::find_cycles(&binary).is_empty());
+    assert!(Tarjan::find_cycles(&library.edges).is_empty());
+    assert!(Tarjan::find_cycles(&binary.edges).is_empty());
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn root_definitions_and_glob_exports_preserve_real_cycles() {
         r#"
 pub struct Foundation;
 pub struct Wrapper;
-impl Wrapper {
+impl root_alias::Wrapper {
     pub fn visit() { leaf(); }
 }
 fn hex() -> &'static str {
@@ -313,7 +313,7 @@ mod from_root_definition {
         ["crate::Foundation", "crate::Wrapper"]
     );
     assert_eq!(
-        Tarjan::find_cycles(&graph),
+        Tarjan::find_cycles(&graph.edges),
         [vec!["crate::Wrapper", "upper"]]
     );
 }
@@ -333,7 +333,7 @@ fn main() { reader::start(); }
     let graph = build_crate_graph(&root.path().join("main.rs"));
     assert_eq!(dependencies(&graph, super::ROOT), ["reader"]);
     assert_eq!(dependencies(&graph, "reader"), ["crate::helper"]);
-    assert!(Tarjan::find_cycles(&graph).is_empty());
+    assert!(Tarjan::find_cycles(&graph.edges).is_empty());
     assert_eq!(
         super::layer_violations(&graph, &[&["reader"], &[super::ROOT]]),
         ["reader (L0) -> crate::helper (L1) (main.rs:2)"]
@@ -389,7 +389,7 @@ mod infra {
         forbidden_dependencies(&graph, "infra", &[]),
         ["infra -> types (lib.rs:11)"]
     );
-    assert!(Tarjan::find_cycles(&graph).is_empty());
+    assert!(Tarjan::find_cycles(&graph.edges).is_empty());
 }
 
 #[test]
@@ -426,5 +426,124 @@ mod lower {
     let graph = build_crate_graph(&root.path().join("lib.rs"));
     assert_eq!(dependencies(&graph, "lower"), ["format_args", "json_data"]);
     assert!(!graph.non_test_files["lib.rs"].contains("crate::upper::test_only"));
-    assert!(Tarjan::find_cycles(&graph).is_empty());
+    assert!(Tarjan::find_cycles(&graph.edges).is_empty());
+}
+
+#[test]
+fn sibling_cycle_is_visible_beneath_an_acyclic_top_level() {
+    let root = fixture(&[
+        ("lib.rs", "mod a;"),
+        ("a.rs", "mod x; mod y;"),
+        (
+            "a/x.rs",
+            "use super::y as peer; pub fn left() { peer::right(); }",
+        ),
+        ("a/y.rs", "pub fn right() { crate::a::x::left(); }"),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    assert!(Tarjan::find_cycles(&graph.edges).is_empty());
+    assert_eq!(
+        Tarjan::find_cycles(&graph.submodule_edges),
+        [vec!["a::x", "a::y"]]
+    );
+    assert_eq!(graph.submodule_edges["a::x"]["a::y"], "a/x.rs:1");
+    assert_eq!(graph.submodule_edges["a::y"]["a::x"], "a/y.rs:1");
+}
+
+#[test]
+fn nested_globs_and_aliases_resolve_to_the_defining_submodule() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+mod a {
+    pub mod leaf { pub fn fetch() {} }
+    mod middle { pub use super::leaf::*; }
+    mod api { pub use super::middle::*; }
+    mod consumer {
+        use super::api::*;
+        pub fn read() { fetch(); }
+    }
+    mod block_alias {
+        pub fn nested() { use super::super as base; base::a::leaf::fetch(); }
+    }
+    fn call() { self::consumer::read(); }
+    #[cfg(test)] mod reversed { fn test_only() { super::call(); } }
+}
+
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let edges = &graph.submodule_edges;
+    assert_eq!(
+        edges["a::consumer"].keys().collect::<Vec<_>>(),
+        ["a::api", "a::leaf"]
+    );
+    assert_eq!(edges["a"].keys().collect::<Vec<_>>(), ["a::consumer"]);
+    assert_eq!(
+        edges["a::block_alias"].keys().collect::<Vec<_>>(),
+        ["a::leaf"]
+    );
+    assert!(edges["a::leaf"].is_empty());
+    assert!(!edges.contains_key("a::reversed"));
+    assert!(Tarjan::find_cycles(edges).is_empty());
+}
+
+#[test]
+fn a_reexport_retains_both_the_named_api_and_the_defining_module() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+mod a {
+    mod x {
+        pub use super::leaf::{self as api, Task};
+        pub fn call() { super::y::back(); }
+    }
+    mod y { pub fn back() { super::x::Task::work(); } }
+    mod reader { pub fn call() { super::x::api::Task::work(); } }
+    pub mod leaf { pub struct Task; impl Task { pub fn work() {} } }
+}
+"#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"));
+    let edges = &graph.submodule_edges;
+    assert_eq!(
+        edges["a::y"].keys().collect::<Vec<_>>(),
+        ["a::leaf", "a::x"]
+    );
+    assert_eq!(
+        edges["a::reader"].keys().collect::<Vec<_>>(),
+        ["a::leaf", "a::x"]
+    );
+    assert_eq!(Tarjan::find_cycles(edges), [vec!["a::x", "a::y"]]);
+}
+
+#[test]
+fn ownership_checks_read_rust_tokens_and_template_macro_arguments() {
+    let facts = super::source::ProductionTokens::parse(
+        r##"
+        fn sample() {
+            let _ = rusqlite::Connection /* trivia */ :: open::<String>("db");
+            let _ = Connection::open_with_flags;
+            let _ = "embedded SQL with personal_run:123";
+            let _ = r#"\\?\UNC\"#;
+            let _ = include_str!(concat!(env!("ROOT"), "/templates/", concat!("daily_", "prompt.md")));
+            let _ = active_template!("daily_render_template.md");
+            let _ = "include_str!(\"daily_compact_prompt.md\")";
+            // include_str!("daily_compact_prompt.md")
+        }
+    "##,
+    );
+    assert!(facts.associated_paths.contains("Connection::open"));
+    assert!(facts
+        .associated_paths
+        .contains("Connection::open_with_flags"));
+    assert!(facts.strings.contains(r"\\?\UNC\"));
+    assert!(facts
+        .strings
+        .iter()
+        .any(|literal| literal.contains("personal_run:")));
+    assert_eq!(
+        facts.embeddings,
+        ["daily_prompt.md", "daily_render_template.md"]
+    );
 }

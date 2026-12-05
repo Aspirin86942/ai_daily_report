@@ -1,12 +1,14 @@
 # Native scanner domain contract
 
-This historical contract describes the retained Python/PyO3 scanner and its matching workers. The current Windows Rust release uses worker protocol v4. See [current scanner and parser interfaces](../scanner-backends.md).
+The current Windows Rust release (v2) uses framed PDF worker protocol v1 (`PDF_PROTOCOL_VERSION = 1`). See the [current scanner and parser interfaces](../scanner-backends.md).
+
+**Historical recovery contract.** This page and the v1 JSON schemas in `docs/contracts/*.schema.json` describe the archived Python/PyO3 scanner and its matching workers. Use them with the v1 recovery archives. The [v2 PDF frames](../../rust/daily_parsers/src/pdf_wire.rs) define the live worker protocol.
 
 ## Authority and transport
 
 The JSON Schemas in this directory and the matching Rust/Pydantic types define
-the scanner domain shapes. Production does not exchange JSON text: PyO3
-converts Rust structs directly to Python dictionaries, lists, and scalars.
+the archived scanner domain shapes. Its PyO3 adapter converts Rust structs
+directly to Python dictionaries, lists, and scalars.
 Schema filenames retain their stable domain version so fixtures can validate
 both languages against the same shapes.
 
