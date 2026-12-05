@@ -584,3 +584,126 @@ fn frozen_v6_request_bytes_and_response_rules_remain_authoritative() {
     detailed.target["summary_limits"] = json!({"max_chars":1500,"max_items":5});
     assert!(detailed.validate(&llm).is_err());
 }
+
+#[test]
+fn historical_v6_prompt_tags_rebuild_their_frozen_requests() {
+    let llm = llm();
+    let base: PlannedStep =
+        serde_json::from_str(include_str!("fixtures/retired/plan-v6-budget.json")).unwrap();
+    let system = base.request["messages"][0]["content"].as_str().unwrap();
+    let original_schema: Value = serde_json::from_str(system.rsplit_once('\n').unwrap().1).unwrap();
+    let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+    // Compare to independent LF digests from 99114f89 before checking either line ending.
+    for (tag, file, cap, compacting, expected_lf_hash) in [
+        (
+            None,
+            "personal_daily_prompt_v5.md",
+            600,
+            false,
+            "e336e7b504060a6d4da61f00691904401c26ebe3d34a5d629d18646eb7db0764",
+        ),
+        (
+            Some(2),
+            "personal_daily_prompt_v5_compact.md",
+            600,
+            false,
+            "23e4199f41a5192fa1eb18bbd326d1dffe4326483e206f3257b1e1dc5fc5ba31",
+        ),
+        (
+            Some(3),
+            "personal_daily_scan_prompt_v5.md",
+            600,
+            false,
+            "7f2b765f7d6ea0a38e25443afd0377f449ce533d10bf82ac043d061cef12a0b8",
+        ),
+        (
+            Some(4),
+            "personal_daily_scan_prompt_v6.md",
+            600,
+            false,
+            "5823d261a7d2ee7765d5dc6107907431fe8319b8e9327ecc111bc0194bab9b90",
+        ),
+        (
+            Some(5),
+            "personal_daily_compact_prompt_v6.md",
+            600,
+            true,
+            "dfde0238826af2e3214dfb1ea41f67dbb485aaaf1438eafca8cab9496c1e4da9",
+        ),
+        (
+            Some(6),
+            "personal_daily_scan_prompt_v7.md",
+            1500,
+            false,
+            "433a91bd9baf820215f6987957f72d7b58753dd2e0356b455a44bf3ef953e3a2",
+        ),
+        (
+            Some(7),
+            "personal_daily_compact_prompt_v7.md",
+            1500,
+            true,
+            "948010d9a716500c7642d3cd485e2dc44e1853cabfd42130387040ac5c0b47ba",
+        ),
+    ] {
+        let mut plan = base.clone();
+        plan.target
+            .as_object_mut()
+            .unwrap()
+            .remove("summary_prompt_version");
+        if let Some(tag) = tag {
+            plan.target["summary_prompt_version"] = json!(tag);
+        }
+        plan.target["summary_limits"]["max_chars"] = json!(cap);
+        let mut schema = original_schema.clone();
+        if compacting {
+            let mut claim = item(&notes("Budget 42"), "A");
+            claim["text"] = json!("字".repeat(cap));
+            plan.logical_step = "personal_summary.compact".into();
+            plan.target["summary_draft"] = json!([claim]);
+            claim["item_id"] = json!(1);
+            schema["items"][0]["item_id"] = json!(1);
+            let input = json!({"date":plan.target["date"], "draft_items":[claim],
+                "draft_chars":cap + 1, "max_chars":cap, "target_chars":560});
+            plan.request["messages"][1]["content"] = json!(input.to_string());
+        }
+        plan.schema_sha256 = digest(schema.to_string().as_bytes());
+        let lf = fs::read_to_string(templates.join(file))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(digest(lf.as_bytes()), expected_lf_hash, "{file}");
+        for prompt in [lf.clone(), lf.replace('\n', "\r\n")] {
+            plan.prompt_sha256 = digest(prompt.as_bytes());
+            plan.request["messages"][0]["content"] = json!(format!("{prompt}\n{schema}"));
+            plan.validate_identity(&llm)
+                .unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn explicit_invalid_legacy_prompt_tags_preserve_error_precedence() {
+    let llm = llm();
+    let mut plan: PlannedStep =
+        serde_json::from_str(include_str!("fixtures/retired/plan-v6-budget.json")).unwrap();
+    for tag in [
+        Value::Null,
+        json!("6"),
+        json!(4.0),
+        json!(-1),
+        json!(1),
+        json!(8),
+    ] {
+        plan.target["summary_prompt_version"] = tag;
+        let error = plan.validate_identity(&llm).unwrap_err();
+        assert_eq!(error.code, "MODEL_PLAN_INVALID");
+        assert_eq!(error.message, "个人日报提示词版本无效");
+    }
+    plan.source_map = json!({});
+    let error = plan.validate_identity(&llm).unwrap_err();
+    assert_eq!(error.code, "MODEL_PLAN_IDENTITY_MISMATCH");
+    assert_eq!(error.message, "个人日报来源与冻结材料不一致");
+    plan.request["max_tokens"] = json!(0);
+    let error = plan.validate_identity(&llm).unwrap_err();
+    assert_eq!(error.code, "MODEL_PLAN_IDENTITY_MISMATCH");
+    assert_eq!(error.message, "冻结模型请求缺少有效的输出上限");
+}

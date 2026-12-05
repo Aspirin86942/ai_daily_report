@@ -52,10 +52,32 @@ fn schema() -> Value {
         "kind":"progress|attention|next_step","statement_kind":"observed|user_statement|uncertain|suggestion","source_ids":["输入来源编号"]}]})
 }
 
+enum LegacyCompaction {
+    Disabled,
+    /// Character limit and the version of the corresponding compaction prompt.
+    Summary(usize, u64),
+    Draft(usize),
+}
+
+fn legacy_prompt(plan: &PlannedStep) -> Option<(&'static str, LegacyCompaction)> {
+    use LegacyCompaction::{Disabled, Draft, Summary};
+    let Some(tag) = plan.target.get("summary_prompt_version") else {
+        return Some((LEGACY_PROMPT, Disabled));
+    };
+    Some(match tag.as_u64()? {
+        2 => (PROMPT, Disabled),
+        3 => (SCAN_PROMPT, Disabled),
+        4 => (SCAN_COMPACT_PROMPT, Summary(MAX_SUMMARY_CHARS, 5)),
+        5 => (COMPACT_PROMPT, Draft(MAX_SUMMARY_CHARS)),
+        6 => (SCAN_PROMPT_EXTENDED, Summary(MAX_SUMMARY_CHARS_EXTENDED, 7)),
+        7 => (COMPACT_PROMPT_EXTENDED, Draft(MAX_SUMMARY_CHARS_EXTENDED)),
+        _ => return None,
+    })
+}
+
 pub(crate) fn legacy_compaction_prompt(plan: &PlannedStep) -> Option<u64> {
-    match plan.target["summary_prompt_version"].as_u64() {
-        Some(4) => Some(5),
-        Some(6) => Some(7),
+    match legacy_prompt(plan)? {
+        (_, LegacyCompaction::Summary(_, child)) => Some(child),
         _ => None,
     }
 }
@@ -90,6 +112,7 @@ pub(super) fn freeze_request(
 pub(in crate::model) struct FrozenStep<'a> {
     pub(in crate::model) plan: &'a PlannedStep,
     pub(super) selection: Selection,
+    legacy: Option<(&'static str, LegacyCompaction)>,
     pub(super) publication: Option<PublicationRules>,
     pub(super) draft: Option<Vec<PersonalItem>>,
 }
@@ -108,16 +131,15 @@ impl<'a> FrozenStep<'a> {
                 "个人日报来源与冻结材料不一致",
             ));
         }
-        let compacting = match plan.version {
-            6 => matches!(plan.target["summary_prompt_version"].as_u64(), Some(5 | 7)),
-            BOUNDED_PLAN_VERSION => plan.logical_step == COMPACTION_STEP,
-            _ => false,
-        };
-        let publication = if plan.version == 6 {
-            None
+        let bounded_compaction =
+            plan.version == BOUNDED_PLAN_VERSION && plan.logical_step == COMPACTION_STEP;
+        let (legacy, publication) = if plan.version == 6 {
+            (legacy_prompt(plan), None)
         } else {
-            validate_shape(plan, &selection, compacting)?
+            (None, validate_shape(plan, &selection, bounded_compaction)?)
         };
+        let compacting =
+            bounded_compaction || matches!(legacy, Some((_, LegacyCompaction::Draft(_))));
         let draft = if compacting {
             let items = Vec::<PersonalItem>::deserialize(&plan.target["summary_draft"])?;
             validate_item_sources(&items, &sources)?;
@@ -131,19 +153,17 @@ impl<'a> FrozenStep<'a> {
         Ok(Self {
             plan,
             selection,
+            legacy,
             publication,
             draft,
         })
     }
 
-    fn prompt_version(&self) -> Option<u64> {
-        self.plan.target["summary_prompt_version"].as_u64()
-    }
-
     pub(super) fn cap(&self) -> Option<usize> {
-        match self.prompt_version() {
-            Some(4 | 5) => Some(MAX_SUMMARY_CHARS),
-            Some(6 | 7) => Some(MAX_SUMMARY_CHARS_EXTENDED),
+        match self.legacy {
+            Some((_, LegacyCompaction::Summary(cap, _) | LegacyCompaction::Draft(cap))) => {
+                Some(cap)
+            }
             _ => self.publication.as_ref().map(|rules| rules.max_chars),
         }
     }
@@ -162,16 +182,10 @@ impl<'a> FrozenStep<'a> {
                 &rules.prompts.summary
             }));
         }
-        let template = match (self.plan.version, self.prompt_version()) {
-            (DETAILED_PLAN_VERSION, _) => SCAN_PROMPT_DETAILED,
-            (_, None) if self.plan.target.get("summary_prompt_version").is_none() => LEGACY_PROMPT,
-            (_, Some(2)) => PROMPT,
-            (_, Some(3)) => SCAN_PROMPT,
-            (_, Some(4)) => SCAN_COMPACT_PROMPT,
-            (_, Some(5)) => COMPACT_PROMPT,
-            (_, Some(6)) => SCAN_PROMPT_EXTENDED,
-            (_, Some(7)) => COMPACT_PROMPT_EXTENDED,
-            _ => {
+        let template = match &self.legacy {
+            Some((template, _)) => *template,
+            None if self.plan.version == DETAILED_PLAN_VERSION => SCAN_PROMPT_DETAILED,
+            None => {
                 return Err(ReportError::new(
                     "MODEL_PLAN_INVALID",
                     "个人日报提示词版本无效",
