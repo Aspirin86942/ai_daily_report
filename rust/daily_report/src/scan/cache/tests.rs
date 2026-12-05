@@ -490,6 +490,68 @@ fn identities_windows_and_corrupt_rows_are_misses() {
 }
 
 #[test]
+fn large_pdf_window_rejects_legacy_observations_with_a_valid_record_hash() {
+    let mut window = window();
+    window.max_pages = 10_000;
+    let checked = daily_parsers::settings::pdf_sample_pages(
+        window.max_pages,
+        window.max_pages,
+        &window.policy_version,
+    );
+    let mut observed = observation(&checked, false);
+    observed.page_count = window.max_pages;
+    let mut payload =
+        serde_json::json!({"window": &window, "evidence": PdfNegative::NoText(observed)});
+    let query = CacheQuery {
+        key: key("historical-pdf"),
+        pdf_window: Some(window.clone()),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    open(temp.path()).initialize().unwrap();
+    let db = direct(temp.path());
+    let hit = |payload: &serde_json::Value| {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let sha = super::records::entry_hash(b"negative", &query.key, &[&bytes]);
+        db.execute(
+            "INSERT OR REPLACE INTO pdf_negative_cache
+             (file_id,source_guard,profile_hash,payload,record_sha256,last_access_day,written_at_ms)
+             VALUES (?1,?2,?3,?4,?5,0,0)",
+            rusqlite::params![
+                query.key.file_id,
+                query.key.source_guard,
+                query.key.profile_hash,
+                bytes,
+                sha
+            ],
+        )
+        .unwrap();
+        open(temp.path())
+            .lookup([&query])
+            .unwrap()
+            .get(&query.key)
+            .is_some()
+    };
+    assert!(hit(&payload));
+    let pages = &mut payload["evidence"]["no_text"]["pages"];
+    let observations = pages
+        .as_object_mut()
+        .unwrap()
+        .remove("observations")
+        .unwrap();
+    assert!(!hit(&payload));
+    payload["evidence"]["no_text"]["pages"]["observations"] = serde_json::Value::Null;
+    assert!(!hit(&payload));
+    payload["evidence"]["no_text"]["pages"]["observations"] = serde_json::json!([]);
+    assert!(!hit(&payload));
+    payload["evidence"]["no_text"]["pages"]["observations"] = observations;
+    payload["evidence"]["no_text"]["page_count"] = 0.into();
+    assert!(!hit(&payload));
+    payload["evidence"]["no_text"]["page_count"] = window.max_pages.into();
+    payload["evidence"]["no_text"]["pages"]["policy_version"] = "pdf_text_presence_v1".into();
+    assert!(!hit(&payload));
+}
+
+#[test]
 fn pdf_negative_cache_requires_the_matching_native_parse_diagnostic() {
     let damaged = native_error("PARSER_FAILED", "FPDF_ERR_FORMAT", false);
     let protected = native_error("PDF_PROTECTED", "FPDF_ERR_PASSWORD", false);
@@ -556,7 +618,9 @@ fn rejects_incomplete_observations_bad_ranges_and_unverified_references_atomical
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     for evidence in [
+        PdfNegative::NoText(observation(&[], false)),
         PdfNegative::NoText(observation(&[1, 2], false)),
+        PdfNegative::NoText(observation(&[1, 5, 2], false)),
         PdfNegative::NoText(observation(&[1, 2, 5], true)),
         PdfNegative::Damaged(native_error("PARSER_TIMEOUT", "timed out", true)),
         PdfNegative::PasswordProtected(native_error("PDF_PROTECTED", "read failed", false)),
@@ -582,19 +646,25 @@ fn rejects_incomplete_observations_bad_ranges_and_unverified_references_atomical
         .read_ranges
         .as_mut()
         .unwrap()[0] = SourceRange::new(SourceRangeUnit::PdfPage, 3, 4, None);
-    assert_eq!(
-        open(dir)
-            .commit_at(
-                CacheBatch {
-                    parsed: vec![item],
-                    ..CacheBatch::default()
-                },
-                TODAY
-            )
-            .unwrap_err()
-            .code,
-        "SCAN_CACHE_INVALID"
-    );
+    let mut after_text = observation(&[1, 2], true);
+    after_text.pages.observations.as_mut().unwrap()[0].has_text = true;
+    let mut extra_page = parsed(dir, key("past-hit"), "Two", true);
+    extra_page.pdf_observation = Some(after_text);
+    for invalid in [item, extra_page] {
+        assert_eq!(
+            open(dir)
+                .commit_at(
+                    CacheBatch {
+                        parsed: vec![invalid],
+                        ..CacheBatch::default()
+                    },
+                    TODAY
+                )
+                .unwrap_err()
+                .code,
+            "SCAN_CACHE_INVALID"
+        );
+    }
     let wrong = snapshot(vec![CacheReference::Parse(key("never-cached"))]);
     assert_eq!(
         open(dir)

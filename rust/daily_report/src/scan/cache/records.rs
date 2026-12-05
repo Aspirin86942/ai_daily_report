@@ -12,7 +12,7 @@ use daily_parsers::{
     },
     hex,
     pdf_wire::{validate_extraction_ranges, PdfNegativeKind},
-    settings::{pdf_sample_pages, DiagnosticStage},
+    settings::{pdf_sample_pages, validate_pdf_policy, validate_text_window, DiagnosticStage},
 };
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -41,10 +41,7 @@ impl PdfWindow {
     fn valid(&self) -> bool {
         (1..=10_000).contains(&self.max_pages)
             && (1..=10_000).contains(&self.extract_max_pages)
-            && matches!(
-                self.policy_version.as_str(),
-                "pdf_text_presence_v1" | "pdf_text_presence_v2"
-            )
+            && validate_pdf_policy(&self.policy_version).is_ok()
             && self
                 .selected_pages
                 .as_ref()
@@ -67,34 +64,37 @@ impl PdfWindow {
 }
 
 impl PdfObservation {
-    fn valid_for(&self, window: &PdfWindow, require_no_text: bool) -> bool {
-        let Some(observations) = &self.pages.observations else {
-            return false;
-        };
+    fn classified_text_page(&self, window: &PdfWindow) -> Result<Option<u64>, ()> {
+        // Reject incomplete or unrelated cache evidence before hashing pages or building a sample.
+        let observations = self.pages.observations.as_deref().ok_or(())?;
+        let last = observations.last().ok_or(())?;
         if self.page_count == 0
-            || observations.is_empty()
             || self.pages.policy_version != window.policy_version
-            || self.pages.validate().is_err()
+            || observations.len() != self.pages.checked_pages.len()
         {
-            return false;
+            return Err(());
         }
+        validate_text_window(
+            Some(self.page_count),
+            Some(observations.len() as u64),
+            window.max_pages,
+            last.has_text,
+        )
+        .map_err(|_| ())?;
+        self.pages.validate().map_err(|_| ())?;
         let expected = window.inspection_pages(self.page_count);
-        if observations.last().is_some_and(|page| page.has_text) {
-            !require_no_text
-                && expected.starts_with(&self.pages.checked_pages)
-                && observations[..observations.len() - 1]
-                    .iter()
-                    .all(|page| !page.has_text)
-        } else {
-            expected == self.pages.checked_pages && observations.iter().all(|page| !page.has_text)
-        }
+        self.pages
+            .first_text_in_prefix(&expected, &window.policy_version)
+            .map_err(|_| ())
     }
 }
 
 impl PdfNegative {
     fn valid_for(&self, window: &PdfWindow) -> bool {
         match self {
-            Self::NoText(observation) => observation.valid_for(window, true),
+            Self::NoText(observation) => {
+                matches!(observation.classified_text_page(window), Ok(None))
+            }
             Self::Damaged(error) | Self::PasswordProtected(error) => {
                 !error.retryable
                     && error.stage == DiagnosticStage::Parse.as_str()
@@ -152,18 +152,12 @@ impl ParsePayload {
         match (&self.window, &self.observation) {
             (None, None) => result.parser_backend != ParserBackend::RustPdfiumV3,
             (Some(window), Some(observation)) => {
-                if result.parser_backend != ParserBackend::RustPdfiumV3
-                    || !observation.valid_for(window, false)
-                {
+                if result.parser_backend != ParserBackend::RustPdfiumV3 {
                     return false;
                 }
-                let first_text = observation
-                    .pages
-                    .observations
-                    .as_ref()
-                    .and_then(|pages| pages.last())
-                    .filter(|page| page.has_text)
-                    .map(|page| page.page);
+                let Ok(first_text) = observation.classified_text_page(window) else {
+                    return false;
+                };
                 let pages = window.extraction_pages(observation.page_count, first_text);
                 let label = first_text.is_none().then_some(OCR_RANGE_LABEL);
                 validate_extraction_ranges(audit, &pages, observation.page_count, label).is_ok()
@@ -413,7 +407,7 @@ fn parse_hash(
     )
 }
 
-fn entry_hash(kind: &[u8], key: &CacheKey, data: &[&[u8]]) -> String {
+pub(super) fn entry_hash(kind: &[u8], key: &CacheKey, data: &[&[u8]]) -> String {
     hash(
         kind,
         [

@@ -178,23 +178,7 @@ impl PdfResponse {
         let mut first_text_page = None;
         if let Some(audit) = &classification.page_audit {
             let pages = request.inspection_pages(classification.page_count.unwrap_or(0));
-            let observations = audit
-                .observations
-                .as_ref()
-                .ok_or("missing PDF page observations")?;
-            if audit.policy_version != request.policy_version
-                || !pages.starts_with(&audit.checked_pages)
-                || observations
-                    .iter()
-                    .take(observations.len().saturating_sub(1))
-                    .any(|page| page.has_text)
-            {
-                return Err("PDF page observations do not match the request".into());
-            }
-            first_text_page = observations
-                .last()
-                .filter(|page| page.has_text)
-                .map(|page| page.page);
+            first_text_page = audit.first_text_in_prefix(&pages, &request.policy_version)?;
             if (classification.status == ClassifyStatus::TextInParseWindow)
                 != first_text_page.is_some()
             {
@@ -715,6 +699,65 @@ mod tests {
         }));
         response.validate_for(&request).unwrap();
         assert_eq!(response.negative_kind(), None);
+    }
+
+    #[test]
+    fn interrupted_inspections_allow_only_the_observed_prefix_before_a_text_hit() {
+        use crate::contract::{PdfPageAudit, PdfPageObservation};
+
+        let PdfCommand::InspectAndExtract(mut request) = business_request(200, false) else {
+            unreachable!()
+        };
+        request.inspect_max_pages = 3;
+        let wrong_order = "PDF page observations do not match the request";
+        let wrong_status = "PDF classification does not match its observations";
+        for (observed, expected) in [
+            (&[][..], Ok(())),
+            (&[(1, false), (2, false)], Ok(())),
+            (&[(1, false), (5, false)], Err(wrong_order)),
+            (&[(1, true), (2, false)], Err(wrong_order)),
+            (&[(1, true), (2, true)], Err(wrong_order)),
+            (&[(1, false), (2, true)], Err(wrong_status)),
+        ] {
+            let count = observed.len() as u64;
+            let response = PdfResponse {
+                classification: ClassifyResult {
+                    status: ClassifyStatus::Unknown,
+                    page_count: Some(5),
+                    result_examined_pages: Some(count),
+                    page_audit: Some(PdfPageAudit {
+                        policy_version: request.policy_version.clone(),
+                        checked_pages: observed.iter().map(|&(page, _)| page).collect(),
+                        observations: Some(
+                            observed
+                                .iter()
+                                .map(|&(page, has_text)| PdfPageObservation {
+                                    page,
+                                    has_text,
+                                    has_image: None,
+                                })
+                                .collect(),
+                        ),
+                    }),
+                    diagnostic: Some(WorkerDiagnostic {
+                        error_code: "PARSER_TIMEOUT".into(),
+                        message: "timed out".into(),
+                        retryable: true,
+                        stage: "classify".into(),
+                        file_path: Some(request.parse.file_path.clone()),
+                        backend: Some(request.parse.backend.as_str().into()),
+                    }),
+                },
+                extraction: None,
+                native_document_opens: 1,
+                native_page_reads: count,
+            };
+            assert_eq!(
+                response.validate_for(&request),
+                expected.map_err(str::to_owned),
+                "{observed:?}"
+            );
+        }
     }
 
     fn business_request(chars: u64, extract: bool) -> PdfCommand {

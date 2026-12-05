@@ -17,7 +17,7 @@ pub struct PdfPageAudit {
     pub observations: Option<Vec<PdfPageObservation>>,
 }
 
-pub(crate) fn validate_pdf_policy(policy: &str) -> Result<(), String> {
+pub fn validate_pdf_policy(policy: &str) -> Result<(), String> {
     match policy {
         "pdf_text_presence_v1" | "pdf_text_presence_v2" => Ok(()),
         _ => Err("unsupported PDF selection policy".into()),
@@ -25,7 +25,7 @@ pub(crate) fn validate_pdf_policy(policy: &str) -> Result<(), String> {
 }
 
 /// A text hit may end the inspection early. A negative result needs the complete window.
-pub(crate) fn validate_text_window(
+pub fn validate_text_window(
     page_count: Option<u64>,
     examined: Option<u64>,
     limit: u64,
@@ -85,6 +85,31 @@ pub fn pdf_extraction_pages(
 }
 
 impl PdfPageAudit {
+    /// After validating page identities, check the sampled order and the stop at the first text hit.
+    pub fn first_text_in_prefix(
+        &self,
+        expected_pages: &[u64],
+        policy: &str,
+    ) -> Result<Option<u64>, String> {
+        let observations = self
+            .observations
+            .as_ref()
+            .ok_or("missing PDF page observations")?;
+        if self.policy_version != policy
+            || !expected_pages.starts_with(&self.checked_pages)
+            || observations
+                .iter()
+                .take(observations.len().saturating_sub(1))
+                .any(|page| page.has_text)
+        {
+            return Err("PDF page observations do not match the request".into());
+        }
+        Ok(observations
+            .last()
+            .filter(|page| page.has_text)
+            .map(|page| page.page))
+    }
+
     pub(crate) fn validate_counts(
         &self,
         page_count: Option<u64>,
