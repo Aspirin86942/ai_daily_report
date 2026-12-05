@@ -330,9 +330,7 @@ fn finish_frozen(
 }
 
 pub fn run_report(request: ReportRequest, app: &App) -> Result<ReportOutcome, ReportError> {
-    if request.period.mode != ReportMode::Daily
-        || app.config.report.profile != crate::config::ReportProfile::Personal
-    {
+    if request.period.mode != ReportMode::Daily || !app.config.personal_scan() {
         return Err(ReportError::new(
             "FEATURE_RETIRED",
             "当前程序只生成个人日报",

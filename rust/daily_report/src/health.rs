@@ -348,7 +348,7 @@ fn observe_reports(
         });
     let mut attention =
         vec![run_attention(&tx, now, &active).unwrap_or_else(run_state_unavailable)];
-    if config.report.profile == crate::config::ReportProfile::Personal {
+    if config.personal_scan() {
         attention.push(
             historical_attention(&tx, config, now, &active).unwrap_or_else(|_| {
                 HealthCheck::error("DATABASE_INTEGRITY", "历史日报异常无法核对", json!({}))
@@ -441,7 +441,7 @@ pub fn check(
     check_reports_db(config, target, now, &mut checks)?;
     checks.push(check_scan_index(config));
     checks.push(disk_space(config));
-    if config.report.profile == crate::config::ReportProfile::Personal {
+    if config.personal_scan() {
         checks.push(check_processing_cache(config));
     }
 

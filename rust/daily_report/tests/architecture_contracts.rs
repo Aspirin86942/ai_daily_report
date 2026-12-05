@@ -466,6 +466,9 @@ fn single_source_of_truth_invariants() {
     assert_owners("FixedOffset::east_opt", report, &["types.rs"], |tokens| {
         tokens.associated_paths.contains("FixedOffset::east_opt")
     });
+    assert_owners("personal report profile", report, &["config/*"], |tokens| {
+        tokens.associated_paths.contains("ReportProfile::Personal")
+    });
     assert_owners(
         "verbatim UNC prefix",
         "",

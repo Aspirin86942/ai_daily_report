@@ -1,5 +1,5 @@
 use crate::{
-    config::{AppConfig, ReportProfile},
+    config::AppConfig,
     infra::{fs::display_path, json::fingerprint, sqlite::open_read_only},
     store::queries::has_verified_model_check,
     types, ReportError,
@@ -56,14 +56,6 @@ pub fn task_plan(config: &AppConfig, sid: &str, now: DateTime<Utc>) -> Result<Va
         ));
     }
     task_definition(config, sid, now, TaskKind::Daily)
-}
-
-fn task_plan_health(
-    config: &AppConfig,
-    sid: &str,
-    now: DateTime<Utc>,
-) -> Result<Value, ReportError> {
-    task_definition(config, sid, now, TaskKind::Health)
 }
 
 fn task_definition(
@@ -168,20 +160,19 @@ pub fn task_plan_kind(
 ) -> Result<Value, ReportError> {
     let mut plan = match kind {
         "daily" => task_plan(config, sid, now),
-        "health" => task_plan_health(config, sid, now),
+        "health" => task_definition(config, sid, now, TaskKind::Health),
         _ => Err(ReportError::new("TASK_KIND_INVALID", "任务类型无效")),
     }?;
     plan["llm"] = serde_json::to_value(&config.llm)?;
     plan["endpoint"] = json!(config.endpoint());
     plan["config_fingerprint"] = json!(config.fingerprint(false)?);
     plan["report_profile"] = json!(config.report.profile);
-    plan["processing_dir"] = json!(display_path(&config.paths.data_dir.join(
-        if config.report.profile == ReportProfile::Personal {
-            types::DAILY_CACHE_DIR
-        } else {
-            "archive"
-        }
-    )));
+    let processing_dir = if config.personal_scan() {
+        config.daily_cache_dir()
+    } else {
+        config.paths.data_dir.join("archive")
+    };
+    plan["processing_dir"] = json!(display_path(&processing_dir));
     plan["base_task_name"] = json!(config.schedule.task_name);
     plan["execution_scope"] = json!(fingerprint(&json!({
         "profile":config.report.profile,"work_dir":config.paths.work_dir,"data_dir":config.paths.data_dir,
