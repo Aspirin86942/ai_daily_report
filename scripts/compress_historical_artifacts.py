@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 import uuid
 
 if __package__:
@@ -141,11 +141,30 @@ def _totals(eligible, skipped):
             "allocated_before_bytes": sum(entry["allocated_before_bytes"] for entry in eligible)}
 
 
+class _BatchProgress:
+    """Track independent file and byte checkpoints within one pass."""
+
+    def __init__(self):
+        self._file_count = 0
+        self._pending_bytes = 0
+
+    def after_file(self, logical_bytes: int) -> Literal["bytes", "files"] | None:
+        self._file_count += 1
+        self._pending_bytes += logical_bytes
+        # A byte checkpoint also closes the first trial when both limits coincide.
+        if self._pending_bytes >= BATCH_BYTES:
+            self._pending_bytes = 0
+            return "bytes"
+        if self._file_count % BATCH_FILES == 0:
+            return "files"
+        return None
+
+
 def scan_manifest(project_root: Path) -> dict:
     root = _project_root(project_root)
     _check_task_window()
     eligible, skipped = [], []
-    batch_files = batch_bytes = 0
+    batch = _BatchProgress()
     for allowed in ALLOWED_ROOTS:
         for relative, reason, logical_bytes in _walk(root, root / allowed):
             if reason is None:
@@ -157,13 +176,8 @@ def scan_manifest(project_root: Path) -> dict:
                     eligible.append(entry)
             if reason is not None:
                 skipped.append({"relative_path": relative, "reason": reason})
-            batch_files += 1
-            batch_bytes += logical_bytes
-            byte_boundary = batch_bytes >= BATCH_BYTES
-            if batch_files % BATCH_FILES == 0 or byte_boundary:
+            if batch.after_file(logical_bytes):
                 _check_task_window()
-            if byte_boundary:
-                batch_bytes = 0
     _check_task_window()
     eligible.sort(key=lambda entry: entry["relative_path"])
     skipped.sort(key=lambda entry: entry["relative_path"])
@@ -441,7 +455,11 @@ def _run_files(root, manifest, result, events, windows, *, command):
     def refresh():
         return _check_task_window(record=lambda row: _append_json(windows, row))
 
-    batch_bytes = 0
+    def record_trial():
+        fields = ("files_verified", "files_changed", "files_already", "logical_bytes",
+                  "allocated_before_bytes", "allocated_after_bytes")
+        event("trial_completed", **{field: result[field] for field in fields})
+
     trial_done = False
     compression = {"apply": True, "verify": None, "rollback": False}[command]
     event("run_started", command=command, plan_sha256=result["plan_sha256"])
@@ -450,22 +468,21 @@ def _run_files(root, manifest, result, events, windows, *, command):
         unit = None
         if command == "rollback":
             unit = _allocation_unit(root)
-            growth = preflight_bytes = compressed_files = 0
-            for index, entry in enumerate(manifest["eligible"], 1):
+            growth = compressed_files = 0
+            preflight = _BatchProgress()
+            for entry in manifest["eligible"]:
                 files.check_cutoff(upcoming)
                 current = _process_source(root, entry, result.copy(), compression=None, upcoming=upcoming)
                 growth += _decompression_growth(entry, current, unit)
                 compressed_files += current["was_compressed"]
-                preflight_bytes += entry["logical_bytes"]
-                if preflight_bytes >= BATCH_BYTES or index % BATCH_FILES == 0:
+                if preflight.after_file(entry["logical_bytes"]):
                     upcoming = refresh()
-                if preflight_bytes >= BATCH_BYTES:
-                    preflight_bytes = 0
             event("rollback_preflight_completed", estimated_growth_bytes=growth, files_to_restore=compressed_files)
             if compressed_files:
                 _check_rollback_space(root, growth)
             upcoming = refresh()
-        for index, entry in enumerate(manifest["eligible"], 1):
+        batch = _BatchProgress()
+        for entry in manifest["eligible"]:
             files.check_cutoff(upcoming)
             changed_before = result["files_changed"]
             _process_source(
@@ -473,20 +490,15 @@ def _run_files(root, manifest, result, events, windows, *, command):
                 receipt=lambda: event("file_verified", relative_path=entry["relative_path"], sha256=entry["sha256"],
                                       changed=result["files_changed"] != changed_before),
             )
-            batch_bytes += entry["logical_bytes"]
-            byte_boundary = batch_bytes >= BATCH_BYTES
-            if byte_boundary and not trial_done:
-                event("trial_completed", **{key: result[key] for key in ("files_verified", "files_changed",
-                      "files_already", "logical_bytes", "allocated_before_bytes", "allocated_after_bytes")})
+            checkpoint = batch.after_file(entry["logical_bytes"])
+            if checkpoint == "bytes" and not trial_done:
+                record_trial()
                 trial_done = True
-            if byte_boundary or index % BATCH_FILES == 0:
+            if checkpoint:
                 event("batch_completed", files_verified=result["files_verified"], logical_bytes=result["logical_bytes"])
                 upcoming = refresh()
-            if byte_boundary:
-                batch_bytes = 0
         if not trial_done:
-            event("trial_completed", **{key: result[key] for key in ("files_verified", "files_changed",
-                  "files_already", "logical_bytes", "allocated_before_bytes", "allocated_after_bytes")})
+            record_trial()
     except (ToolError, OSError) as exc:
         _run_error(result, exc)
     result["reclaimed_bytes"] = result["allocated_before_bytes"] - result["allocated_after_bytes"]

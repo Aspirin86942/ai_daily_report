@@ -1567,6 +1567,38 @@ class RollbackTests(SyntheticTests):
              mock.patch.object(tool, "read_task_window", side_effect=lambda now: (False, now + timedelta(seconds=301))):
             self.assertEqual(tool.rollback_manifest(path)["status"], "completed")
 
+    def test_rollback_preflight_and_restore_have_independent_checkpoints(self):
+        sizes = (3, 1, 1, 9, 1, 2)
+        for relative, size in zip(sorted(self.f.expected_paths), sizes, strict=True):
+            (self.f.root / relative).write_bytes(b"x" * size)
+        path, _ = self.compressed_plan()
+        process_file = mock.Mock(wraps=tool._process_source)
+        queries = []
+
+        def window(now):
+            queries.append(process_file.call_count)
+            return False, now + timedelta(hours=1)
+
+        with (
+            mock.patch.object(tool, "BATCH_FILES", 3),
+            mock.patch.object(tool, "BATCH_BYTES", 5),
+            mock.patch.object(tool, "_process_source", process_file),
+            mock.patch.object(tool, "read_task_window", side_effect=window),
+        ):
+            result = tool.rollback_manifest(path)
+        self.assertEqual(result["status"], "completed", result)
+        # In each pass: file 3 hits both limits, file 4 hits bytes, file 6 hits count.
+        # The preflight ends with its own refresh before the first restore.
+        self.assertEqual(queries, [0, 3, 4, 6, 6, 9, 10, 12])
+        log = path.parent / "runs" / result["run_id"] / "events.jsonl"
+        events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        checkpoints = [(e["event"], e["files_verified"], e["logical_bytes"]) for e in events
+                       if e["event"] in ("trial_completed", "batch_completed")]
+        self.assertEqual(checkpoints, [
+            ("trial_completed", 3, 5), ("batch_completed", 3, 5),
+            ("batch_completed", 4, 14), ("batch_completed", 6, 17),
+        ])
+
     # Break caught: a long preflight is followed by decompression without refreshing task context.
     def test_task_window_is_rechecked_after_readonly_preflight(self):
         path, manifest = self.compressed_plan()
