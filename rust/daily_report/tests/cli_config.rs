@@ -91,7 +91,7 @@ fn check_contended_report_lock<T>(
     config: &AppConfig,
     spent_seconds: u64,
     expected_ms: u64,
-    attempt: impl FnOnce(Instant) -> Result<T, ReportError>,
+    mut attempt: impl FnMut(Instant) -> Result<T, ReportError>,
 ) {
     let _held = ReportLock::acquire(
         &config.reports_db_path(),
@@ -99,19 +99,32 @@ fn check_contended_report_lock<T>(
         Duration::ZERO,
     )
     .unwrap();
-    let before = Instant::now();
-    let result = attempt(before - Duration::from_secs(spent_seconds));
-    let elapsed = before.elapsed();
-    assert_eq!(
-        result.err().expect("report lock is held").code,
-        "REPORT_ALREADY_RUNNING"
-    );
     let expected = Duration::from_millis(expected_ms);
-    // Allow scheduler delays while still distinguishing a short wait from five seconds.
-    assert!(
-        (expected..expected + Duration::from_secs(3)).contains(&elapsed),
-        "expected {expected:?} of contention, observed {elapsed:?}"
-    );
+    let latest = match expected_ms {
+        0 => Duration::from_millis(225),
+        250 => Duration::from_millis(900),
+        _ => expected + Duration::from_secs(3),
+    };
+    // Allow a second observation if scheduling delays an attempt past the upper bound.
+    let mut observations = Vec::new();
+    for _ in 0..2 {
+        let before = Instant::now();
+        let result = attempt(before - Duration::from_secs(spent_seconds));
+        let elapsed = before.elapsed();
+        assert_eq!(
+            result.err().expect("report lock is held").code,
+            "REPORT_ALREADY_RUNNING"
+        );
+        assert!(
+            elapsed >= expected,
+            "expected at least {expected:?}, observed {elapsed:?}"
+        );
+        if elapsed < latest {
+            return;
+        }
+        observations.push(elapsed);
+    }
+    panic!("expected a wait below {latest:?}, observed {observations:?}");
 }
 
 #[test]
