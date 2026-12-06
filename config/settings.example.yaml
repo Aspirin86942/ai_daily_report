@@ -85,7 +85,7 @@ scanner:
     - ".md"
     - ".docx"
     - ".csv"
-  # ignored_patterns 缺省时采用内置名单。显式设置 [] 可清空名单。
+  # ignored_patterns 缺省时采用内置名单。本节已设置 dynaconf_merge: false，写 [] 可清空名单。
   # 单一目录名排除所有层级的同名目录；路径按扫描根目录解释。
   excluded_dirs: [".git", ".venv", ".uv", "node_modules", "target", "__pycache__"]
   follow_symlinks: false

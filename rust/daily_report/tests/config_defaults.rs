@@ -31,6 +31,21 @@ fn builtin_limits_and_filename_filters_load() {
 }
 
 #[test]
+fn empty_ignore_list_in_an_overlay_respects_the_existing_merge_mode() {
+    let (dir, _) = load("paths: {work_dir: work}\nscanner: {ignored_patterns: ['audit.*']}");
+    let filters = |overlay| {
+        fs::write(dir.path().join("config/settings.windows.yaml"), overlay).unwrap();
+        let config = AppConfig::load_with_env(dir.path(), None, &BTreeMap::new()).unwrap();
+        normalize_scanner_settings(&config.scanner, ReportMode::Daily)
+            .unwrap()
+            .discovery
+            .ignored_patterns
+    };
+    assert_eq!(filters("scanner: {ignored_patterns: []}"), ["audit.*"]);
+    assert!(filters("scanner: {dynaconf_merge: false, ignored_patterns: []}").is_empty());
+}
+
+#[test]
 fn example_loads_large_material_limits_and_preserves_its_scan_scope() {
     let example = include_str!("../../../config/settings.example.yaml");
     let declared: Value = serde_saphyr::from_str(example).unwrap();
