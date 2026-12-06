@@ -67,23 +67,20 @@ impl App {
             None
         };
         let path = config.reports_db_path();
-        let lock = ReportLock::acquire(
-            &path,
-            &config.report.scope_id,
-            if processing.is_some() {
-                Recovery::personal_lock_wait_until(started + Recovery::PERSONAL_WORK_BUDGET)
-            } else {
-                Duration::from_secs_f64(config.recovery.lock_wait_seconds)
-            },
-        )?;
+        let work_deadline = started + Recovery::PERSONAL_WORK_BUDGET;
+        let wait = if processing.is_some() {
+            config.recovery.personal_lock_wait_until(work_deadline)
+        } else {
+            Duration::from_secs_f64(config.recovery.lock_wait_seconds)
+        };
+        let lock = ReportLock::acquire(&path, &config.report.scope_id, wait)?;
         let store = Store::open_locked(&path, now, &lock)?;
         if let Some(session) = &processing {
             session.prune_snapshots()?;
             store.compact_personal_until(
                 now,
                 &session.snapshots_dir(),
-                (started + Recovery::PERSONAL_WORK_BUDGET)
-                    .min(Instant::now() + Duration::from_secs(2)),
+                work_deadline.min(Instant::now() + Duration::from_secs(2)),
             )?;
         }
         let open_snapshots = if maintain {

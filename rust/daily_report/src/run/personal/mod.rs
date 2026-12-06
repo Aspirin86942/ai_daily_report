@@ -56,7 +56,11 @@ pub fn run(
     }
     let deadline = started + Recovery::PERSONAL_WORK_BUDGET;
     check_deadline(deadline)?;
-    let lock = lock_until(app, deadline)?;
+    let lock = ReportLock::acquire(
+        &app.store.path,
+        &app.config.report.scope_id,
+        app.config.recovery.personal_lock_wait_until(deadline),
+    )?;
     app.store
         .recover_interrupted(request.context.started_at, &lock)?;
     request.context.config_fingerprint = app.fingerprint(false)?;
@@ -182,14 +186,6 @@ pub fn resume_pending(
         app.store.fail(&pending.run_id, e.code, false, Utc::now())?;
     }
     result
-}
-
-fn lock_until(app: &App, deadline: Instant) -> Result<ReportLock, ReportError> {
-    ReportLock::acquire(
-        &app.store.path,
-        &app.config.report.scope_id,
-        Recovery::personal_lock_wait_until(deadline),
-    )
 }
 
 fn finish_frozen(

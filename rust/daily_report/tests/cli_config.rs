@@ -1,11 +1,18 @@
 use ai_daily_report::{
     cli::{Cli, Command},
     config::AppConfig,
+    infra::locking::ReportLock,
+    run::{run_daily, App},
     types::{self, Period, RunContext},
+    ReportError,
 };
 use chrono::{DateTime, NaiveTime, Utc};
 use clap::{CommandFactory, Parser};
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::BTreeMap,
+    fs,
+    time::{Duration, Instant},
+};
 
 fn now(value: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(value)
@@ -70,6 +77,79 @@ fn personal_time_and_worker_limits_preserve_historical_profile_settings() {
     }
     let (_, config) = test_config("recovery:\n  lock_wait_seconds: 0.25\n");
     assert_eq!(config.recovery.lock_wait_seconds, 0.25);
+}
+
+// Configured seconds, seconds already spent, expected wait in milliseconds.
+const REPORT_LOCK_WAITS: [(f64, u64, u64); 4] = [
+    (0.0, 0, 0),
+    (0.25, 0, 250),
+    (60.0, 269, 1000),
+    (60.0, 0, 5000),
+];
+
+fn check_contended_report_lock<T>(
+    config: &AppConfig,
+    spent_seconds: u64,
+    expected_ms: u64,
+    attempt: impl FnOnce(Instant) -> Result<T, ReportError>,
+) {
+    let _held = ReportLock::acquire(
+        &config.reports_db_path(),
+        &config.report.scope_id,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let before = Instant::now();
+    let result = attempt(before - Duration::from_secs(spent_seconds));
+    let elapsed = before.elapsed();
+    assert_eq!(
+        result.err().expect("report lock is held").code,
+        "REPORT_ALREADY_RUNNING"
+    );
+    let expected = Duration::from_millis(expected_ms);
+    // Allow scheduler delays while still distinguishing a short wait from five seconds.
+    assert!(
+        (expected..expected + Duration::from_secs(3)).contains(&elapsed),
+        "expected {expected:?} of contention, observed {elapsed:?}"
+    );
+}
+
+#[test]
+fn personal_startup_report_lock_obeys_config_and_remaining_work_time() {
+    for (seconds, spent, expected_ms) in REPORT_LOCK_WAITS {
+        let (_dir, config) = test_config(&format!("recovery:\n  lock_wait_seconds: {seconds}\n"));
+        check_contended_report_lock(&config, spent, expected_ms, |started| {
+            App::open_started(config.clone(), Utc::now(), started)
+        });
+        assert!(!config.reports_db_path().exists());
+    }
+}
+
+#[test]
+fn personal_run_report_lock_obeys_config_and_remaining_work_time() {
+    let command = Cli::parse_from(["app", "daily", "-i", "synthetic report input"])
+        .command
+        .unwrap();
+    for (seconds, spent, expected_ms) in REPORT_LOCK_WAITS {
+        let (_dir, config) = test_config(&format!("recovery:\n  lock_wait_seconds: {seconds}\n"));
+        let now = Utc::now();
+        let mut app = App::open(config.clone(), now).unwrap();
+        let id = types::new_run_id();
+        let mut request = command
+            .report_request(&config, now, id.clone(), String::new())
+            .unwrap();
+        check_contended_report_lock(&config, spent, expected_ms, |started| {
+            app.started = started;
+            run_daily(request.clone(), &app)
+        });
+        assert!(app.store.list_runs(None, 1).unwrap().is_empty());
+        assert!(app.store.calls(&id).unwrap().is_empty());
+        if seconds == 0.0 {
+            fs::create_dir_all(&config.paths.work_dir).unwrap();
+            request.dry_run = true;
+            assert_eq!(run_daily(request, &app).unwrap().action, "dry_run");
+        }
+    }
 }
 
 #[test]
