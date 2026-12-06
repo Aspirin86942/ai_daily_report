@@ -1,9 +1,11 @@
 """Exercise build identities and Cargo invalidation on private, disposable inputs."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -120,10 +122,14 @@ sha2.workspace = true
                     "CARGO_ENCODED_RUSTFLAGS": ""}
         self.env.pop("CARGO_FEATURE_OCR", None)
         copy_parser_inputs(self.rust)
+        shutil.copyfile(RUST / "daily_report/build.rs", self.rust / "daily_report/build.rs")
+        self.template = self.rust.parent / "templates/daily_prompt.md"
+        self.template.parent.mkdir()
+        self.template.write_bytes(b"baseline\n")
 
     def script(self, name, **overrides):
         folder = "daily_report" if name == "ai-daily-report" else name
-        return run([self.programs[folder]], cwd=self.rust,
+        return run([self.programs[folder]], cwd=self.rust, timeout=30,
                    env={**self.env, "CARGO_MANIFEST_DIR": str(self.rust / folder), **overrides})
 
     def identity(self, **overrides):
@@ -135,6 +141,12 @@ sha2.workspace = true
         self.assertIn("cargo::metadata=identity=" + digest, result.stdout)
         return digest
 
+    def engine(self, parser, **overrides):
+        result = self.script("ai-daily-report", DEP_DAILY_PARSERS_IDENTITY=parser, **overrides)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return next(line.split("=", 2)[2] for line in result.stdout.splitlines()
+                    if line.startswith("cargo:rustc-env=AI_DAILY_REPORT_BUILD="))
+
     def test_parser_request_budget_and_pins_invalidate(self):
         baseline = self.identity()
         for name in (
@@ -142,6 +154,7 @@ sha2.workspace = true
             "daily_parsers/src/office/xlsx.rs",
             "daily_parsers/src/pdf_wire.rs",
             "pdf_worker/src/reader.rs",
+            "pdf_worker/src/ocr/inference.rs",
             "daily_report/src/scan/parse.rs",
             "daily_report/src/scan/config.rs",
             "daily_report/src/scan/cache/schema.sql",
@@ -150,12 +163,18 @@ sha2.workspace = true
             "daily_report/src/infra/locking.rs",
             "daily_report/src/types.rs",
             "daily_report/src/run/app.rs",
+            "daily_report/src/run/input.rs",
             "daily_report/src/config/schema.rs",
             "daily_report/src/config/load.rs",
             "daily_report/src/config/validate.rs",
             "daily_report/src/config.defaults.json",
             "Cargo.lock",
+            "Cargo.toml",
             "build-inputs.json",
+            "build_identity.rs",
+            "parser-inputs.json",
+            "daily_parsers/build.rs",
+            "pdf_worker/Cargo.toml",
             "daily_report/Cargo.toml",
         ):
             with self.subTest(name=name):
@@ -168,6 +187,8 @@ sha2.workspace = true
 
     def test_abi_compiler_options_and_ocr_are_distinct(self):
         baseline = self.identity()
+        # Python also accepts -vV, returning a different compiler identity on both platforms.
+        self.assertNotEqual(self.identity(RUSTC=sys.executable), baseline)
         for key, value in (("TARGET", "other-target"), ("PROFILE", "debug"),
                            ("CARGO_CFG_TARGET_FEATURE", "sse2"),
                            ("CARGO_ENCODED_RUSTFLAGS", "-Copt-level=2"), ("CARGO_FEATURE_OCR", "1")):
@@ -182,26 +203,133 @@ sha2.workspace = true
 
     def test_missing_or_nonlocal_input_fails_closed(self):
         path = self.rust / "parser-inputs.json"
-        for name in ("missing.rs", "../outside.rs"):
+        for name in ("missing.rs", "../outside.rs", "", "/outside.rs", "C:/outside.rs",
+                     "daily_report/../Cargo.toml"):
             with self.subTest(name=name):
                 path.write_text(json.dumps({"schema": "ai_daily_parser_inputs_v2", "sources": [name]}), encoding="utf-8")
                 self.assertNotEqual(self.script("daily_parsers").returncode, 0)
 
-    def test_engine_attests_to_its_parser_and_template_bytes(self):
-        template = self.rust.parent / "templates/daily_prompt.md"
-        template.parent.mkdir()
-        template.write_text("one", encoding="utf-8")
-        shutil.copyfile(RUST / "daily_report/build.rs", self.rust / "daily_report/build.rs")
-        def engine(parser):
-            result = self.script("ai-daily-report", DEP_DAILY_PARSERS_IDENTITY=parser)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return next(line for line in result.stdout.splitlines()
-                        if line.startswith("cargo:rustc-env=AI_DAILY_REPORT_BUILD="))
+    def test_engine_attests_to_its_parser_templates_and_shared_build_source(self):
         parser = self.identity()
-        baseline = engine(parser)
-        self.assertNotEqual(engine("0" * 64), baseline)
-        template.write_text("two", encoding="utf-8")
-        self.assertNotEqual(engine(parser), baseline)
+        baseline = self.engine(parser)
+        self.assertNotEqual(self.engine("0" * 64), baseline)
+        for path in (self.template, self.rust / "build_identity.rs"):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                self.assertNotEqual(self.engine(parser), baseline)
+                path.write_bytes(original)
+        self.assertEqual(self.engine(parser), baseline)
+
+    def test_only_parser_excludes_the_six_reviewed_standalone_test_files(self):
+        expected_files = (
+            "daily_report/src/scan/tests.rs",
+            "daily_report/src/scan/cache/tests.rs",
+            "daily_parsers/src/discovery/tests.rs",
+            "daily_parsers/src/text/tests.rs",
+            "daily_parsers/src/office/spreadsheet/summary/tests.rs",
+            "daily_parsers/src/office/xlsx/xml/tests.rs",
+        )
+        manifest = json.loads((RUST / "parser-inputs.json").read_bytes())
+        self.assertCountEqual(manifest["excluded_files"], expected_files)
+
+        parser = self.identity()
+        engine = self.engine(parser)
+        for name in expected_files:
+            with self.subTest(name=name):
+                path = self.rust / name
+                saved = path.read_bytes()
+                path.write_bytes(saved + b"// test-only change\n")
+                self.assertEqual(self.identity(), parser)
+                self.assertEqual(self.engine(parser) != engine, name.startswith("daily_report/"))
+                path.write_bytes(saved)
+        inline = self.rust / "daily_report/src/scan/config.rs"
+        source = inline.read_bytes()
+        self.assertIn(b"mod tests {", source)
+        inline.write_bytes(source.replace(b"mod tests {", b"mod tests { /* retained */", 1))
+        self.assertNotEqual(self.identity(), parser)
+        self.assertNotEqual(self.engine(parser), engine)
+
+    def test_hash_uses_relative_names_sorted_children_and_raw_length_frames(self):
+        parser = "1" * 64
+        files = {
+            "rust/Cargo.lock": b"",
+            "rust/build_identity.rs": b"helper",
+            "rust/daily_report/Cargo.toml": b"manifest",
+            "rust/daily_report/build.rs": b"script",
+            "rust/daily_report/src/B.rs": b"uppercase",
+            "rust/daily_report/src/a/nested.rs": b"\x00\xff\r\n",
+            "rust/daily_report/src/z.rs": bytes(range(256)),
+            "templates/模板 1.md": b"\n\x00",
+        }
+        expected = hashlib.sha256(parser.encode("ascii"))
+        for name, data in files.items():
+            expected.update(name.encode("utf-8") + b"\0" + len(data).to_bytes(8, "little") + data)
+        for label, entries in (("tree one", files.items()), ("tree two", reversed(files.items()))):
+            tree = self.rust.parent / label
+            for name, data in entries:
+                path = tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            result = self.engine(parser, CARGO_MANIFEST_DIR=str(tree / "rust/daily_report"))
+            self.assertEqual(result, expected.hexdigest())
+
+    def assert_redirect_rejected(self, package, link, **overrides):
+        result = self.script(package, DEP_DAILY_PARSERS_IDENTITY="0" * 64, **overrides)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("redirected build input: " + str(link), result.stderr)
+        self.assertNotIn("cargo:rerun-if-changed=" + str(link) + os.sep, result.stdout)
+
+    def symlink(self, path, target):
+        try:
+            path.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks symbolic-link privileges")
+            raise
+        self.addCleanup(path.unlink)
+
+    def test_file_symlink_is_rejected_including_at_an_excluded_path(self):
+        link = self.rust / "daily_report/src/scan/tests.rs"
+        link.unlink()
+        self.symlink(link, self.template)
+        for package in ("daily_parsers", "ai-daily-report"):
+            self.assert_redirect_rejected(package, link)
+
+    def test_directory_symlink_is_rejected_before_descent(self):
+        link = self.rust / "daily_report/src/scan/redirect"
+        self.symlink(link, self.template.parent)
+        for package in ("daily_parsers", "ai-daily-report"):
+            self.assert_redirect_rejected(package, link)
+
+    def test_manifest_symlink_is_rejected_before_decoding(self):
+        link = self.rust / "parser-inputs.json"
+        link.unlink()
+        self.symlink(link, self.template)
+        self.assert_redirect_rejected("daily_parsers", link)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions")
+    def test_junctions_are_rejected_in_source_walks_and_explicit_ancestors(self):
+        alternate = self.rust.parent / "linked workspace"
+        alternate.mkdir()
+        nested = self.rust / "daily_report/src/scan/redirect"
+        ancestor = alternate / "rust"
+        for link, target in ((nested, self.template.parent), (ancestor, self.rust)):
+            result = run([os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(link), str(target)])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.addCleanup(link.rmdir)
+        for package, folder in (("daily_parsers", "daily_parsers"), ("ai-daily-report", "daily_report")):
+            self.assert_redirect_rejected(package, nested)
+            self.assert_redirect_rejected(package, ancestor, CARGO_MANIFEST_DIR=str(ancestor / folder))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX special files")
+    def test_nonregular_file_fails_before_read(self):
+        fifo = self.rust / "daily_report/src/scan/pipe"
+        os.mkfifo(fifo)
+        for package in ("daily_parsers", "ai-daily-report"):
+            result = self.script(package, DEP_DAILY_PARSERS_IDENTITY="0" * 64)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("expected ordinary file or directory: " + str(fifo), result.stderr)
 
     def test_cargo_incremental_input_changes(self):
         def identities():
@@ -217,35 +345,44 @@ sha2.workspace = true
             return engine, parser
 
         extra_inputs = (
-            self.cargo_root / "daily_report/src/fixture/unused.rs",
-            self.cargo_root.parent / "templates/fixture/unused.md",
+            (self.cargo_root / "daily_report/src/fixture/unused.rs", False),
+            (self.cargo_root.parent / "templates/fixture/unused.md", False),
+            (self.cargo_root / "pdf_worker/src/fixture/tests.rs", True),
         )
-        for path in extra_inputs:
+        for path, _ in extra_inputs:
             path.parent.mkdir(exist_ok=True)
         baseline = identities()
         baseline_engine, baseline_parser = baseline
 
-        for path in extra_inputs:
-            with self.subTest(path=path.name):
+        for path, parser_input in extra_inputs:
+            with self.subTest(path=path):
                 path.write_text("// unreferenced fixture\n", encoding="utf-8")
                 try:
                     engine, parser = identities()
                     self.assertNotEqual(engine, baseline_engine)
-                    self.assertEqual(parser, baseline_parser)
+                    self.assertEqual(parser != baseline_parser, parser_input)
                 finally:
                     path.unlink()
                 self.assertEqual(identities(), baseline)
 
-        scan = self.cargo_root / "daily_report/src/scan/config.rs"
-        original = scan.read_bytes()
-        scan.write_bytes(original + b"\n")
-        try:
-            engine, parser = identities()
-            self.assertNotEqual(engine, baseline_engine)
-            self.assertNotEqual(parser, baseline_parser)
-        finally:
-            scan.write_bytes(original)
-        self.assertEqual(identities(), baseline)
+        for name, engine_changes, parser_changes in (
+            ("daily_report/src/run/input.rs", True, True),
+            ("build_identity.rs", True, True),
+            ("daily_report/src/scan/config.rs", True, True),
+            ("daily_report/src/scan/tests.rs", True, False),
+            ("daily_parsers/src/text/tests.rs", False, False),
+        ):
+            with self.subTest(name=name):
+                path = self.cargo_root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                try:
+                    engine, parser = identities()
+                    self.assertEqual(engine != baseline_engine, engine_changes)
+                    self.assertEqual(parser != baseline_parser, parser_changes)
+                finally:
+                    path.write_bytes(original)
+                self.assertEqual(identities(), baseline)
 
 
 if __name__ == "__main__":

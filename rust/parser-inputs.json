@@ -4,6 +4,7 @@
     "Cargo.toml",
     "Cargo.lock",
     "build-inputs.json",
+    "build_identity.rs",
     "parser-inputs.json",
     "daily_parsers/Cargo.toml",
     "daily_parsers/build.rs",
@@ -18,7 +19,16 @@
     "daily_report/src/config",
     "daily_report/src/run.rs",
     "daily_report/src/run/app.rs",
+    "daily_report/src/run/input.rs",
     "daily_report/src/run/personal_scan.rs",
     "daily_report/src/config.defaults.json"
+  ],
+  "excluded_files": [
+    "daily_parsers/src/discovery/tests.rs",
+    "daily_parsers/src/office/spreadsheet/summary/tests.rs",
+    "daily_parsers/src/office/xlsx/xml/tests.rs",
+    "daily_parsers/src/text/tests.rs",
+    "daily_report/src/scan/cache/tests.rs",
+    "daily_report/src/scan/tests.rs"
   ]
 }
