@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 const DEFAULT_ALLOWED_EXTENSIONS: &[&str] = &[
     ".xlsx", ".xls", ".pptx", ".pdf", ".txt", ".md", ".docx", ".csv", ".json", ".log",
 ];
-const DEFAULT_IGNORED_PATTERNS: &[&str] = &["~$*", "*.tmp"];
+const DEFAULT_IGNORED_PATTERNS: &[&str] = &["~$*", "*.tmp", ".env*", "*.key", "*.pem"];
 pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * MIB;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
@@ -240,8 +240,9 @@ mod tests {
 
     #[test]
     fn daily_snapshot_rules_preserve_v4_bytes() {
-        let raw = ScannerSettings {
+        let mut raw = ScannerSettings {
             max_workers: Some(1),
+            ignored_patterns: Some(vec!["~$*".into(), "*.tmp".into()]),
             ..Default::default()
         };
         let profile = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();
@@ -252,6 +253,9 @@ mod tests {
             crate::infra::json::digest(&bytes),
             "d00dcb35660e8c41541675a62838798469a9dffa9086258815c30369f671404f"
         );
+        raw.ignored_patterns = None;
+        let current = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();
+        assert_ne!(serde_json::to_vec(&SnapshotRules(&current)).unwrap(), bytes);
     }
 
     #[test]

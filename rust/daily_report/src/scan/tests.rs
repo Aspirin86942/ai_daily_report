@@ -175,6 +175,47 @@ fn scanner_validates_configuration_and_request_before_scanning() {
 }
 
 #[test]
+fn discovery_uses_default_custom_or_empty_filename_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let names = [
+        ".env.local.md",
+        "audit.key",
+        "audit.pem",
+        "audit.tmp",
+        "notes.md",
+        "~$draft.md",
+    ];
+    let input = tmp.path().join("input");
+    fs::create_dir(&input).unwrap();
+    let config_dir = tmp.path().join("config");
+    fs::create_dir(&config_dir).unwrap();
+    for name in names {
+        fs::write(input.join(name), "sample").unwrap();
+    }
+    // Admit the test extensions so the filename filters alone determine discovery.
+    let mut settings = json!({"allowed_extensions": [".md", ".tmp", ".key", ".pem"]});
+    let discovered = |settings: &serde_json::Value| {
+        let file = json!({"paths": {"work_dir": "input"}, "scanner": settings});
+        fs::write(config_dir.join("settings.yaml"), file.to_string()).unwrap();
+        let config =
+            crate::config::AppConfig::load_with_env(tmp.path(), None, &Default::default()).unwrap();
+        let scan = run(&Scanner::open(config.scanner_config()).unwrap());
+        by_path(&scan)
+            .into_iter()
+            .map(|file| file.relative_path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(discovered(&settings), ["notes.md"]);
+    settings["ignored_patterns"] = json!(["audit.*"]);
+    assert_eq!(
+        discovered(&settings),
+        [".env.local.md", "notes.md", "~$draft.md"]
+    );
+    settings["ignored_patterns"] = json!([]);
+    assert_eq!(discovered(&settings), names);
+}
+
+#[test]
 fn worker_count_changes_throughput_without_changing_admission_or_ranges() {
     let tmp = tempfile::tempdir().unwrap();
     let files: Vec<_> = (0..9)

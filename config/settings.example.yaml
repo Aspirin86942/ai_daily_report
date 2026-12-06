@@ -17,7 +17,7 @@ llm:
   # API base URL；缺省时 DeepSeek 使用 https://api.deepseek.com。
   base_url: "https://api.deepseek.com"
   temperature: 0.2
-  # 个人摘要及精简请求的输出上限。
+  # 大材料示例将个人摘要及精简请求的输出上限从内置的 2,048 个词元提高到 8,192 个。
   max_tokens: 8192
   max_retries: 3
   # 单次请求超时；应用统一控制尝试次数。
@@ -31,6 +31,7 @@ llm:
   # OpenAI 当前模型使用 none/low/medium/high 等档位；公司网关保持 null。
   # 设置后使用 max_completion_tokens；非 none 档位省略 temperature。
   reasoning_effort: null
+  # 大材料示例将单次请求的 UTF-8 字节上限从内置的 160,000 提高到 1,600,000。
   max_request_utf8_bytes: 1600000
   # 模型响应结构或引用无效时的额外重试次数；与 max_retries 共享单步骤总尝试上限。
   invalid_response_retries: 1
@@ -54,9 +55,9 @@ recovery:
   lock_wait_seconds: 5
 
 retention:
+  # 通用运行快照的容量上限继承内置值 512 MiB。
   input_snapshot_days: 14
   terminal_run_days: 30
-  snapshot_max_mib: 8
 
 schedule:
   task_name: "AI Daily Report"
@@ -74,6 +75,7 @@ scanner:
   # 整节替换旧 scanner 配置，避免文件类型及排除列表被追加合并。
   dynaconf_merge: false
   index_db_path: "data/db/scan_cache_v4.sqlite3"
+  # 示例只扫描以下八种格式。需要扫描 JSON 或日志时可添加 .json 或 .log。
   allowed_extensions:
     - ".xlsx"
     - ".xls"
@@ -83,12 +85,7 @@ scanner:
     - ".md"
     - ".docx"
     - ".csv"
-  ignored_patterns:
-    - "~$*"
-    - "*.tmp"
-    - ".env*"
-    - "*.key"
-    - "*.pem"
+  # ignored_patterns 缺省时采用内置名单。显式设置 [] 可清空名单。
   # 单一目录名排除所有层级的同名目录；路径按扫描根目录解释。
   excluded_dirs: [".git", ".venv", ".uv", "node_modules", "target", "__pycache__"]
   follow_symlinks: false
@@ -104,9 +101,6 @@ scanner:
   # pdf_image_ocr: {enabled: true, max_files: 1, max_pages: 3}
   text_max_chars: 60000
   csv_encodings: [utf-8, utf-8-sig, gb18030]
-  summary_excel_max_rows: 10
-  summary_pdf_max_pages: 2
-  summary_text_max_chars: 2000
   total_max_chars: 180000
   # 解析内容进入摘录分配前的总容量；与最终送入模型的材料额度分别计算。
   context_max_chars: 5000000
