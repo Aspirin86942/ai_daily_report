@@ -1,6 +1,6 @@
 # 脚本归属与保留说明
 
-核对日期为 2026-12-05。当前任务脚本只管理 Daily、Health。旧采集基准、归档出报验收和采集窗口测试已退役；源码恢复资料见当前状态。历史测量结果继续保留。
+核对日期为 2026-12-06。当前任务脚本只管理 Daily、Health。旧采集基准、归档出报验收和采集窗口测试已退役，源码恢复资料见当前状态。历史测量结果继续保留。旧扫描库脚本的仓库副本已收入[开发资料归档](../docs/archive/README.md#2026-12-06-退役开发资料)，配套旧发布包内仍可使用该脚本。
 
 正式运行状态见[当前状态](../docs/current-state.md)。脚本归类仅说明用途；生产切换、任务安装/移除、模型调用、原始数据或证据覆盖仍需相应授权。新增离线维护入口及其隔离验证见下节；运行真实目录仍须相应授权。
 
@@ -71,12 +71,11 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 
 ## 验收证据
 
-下表列出发布包验收和历史材料维护的 3 个脚本。验收使用隔离数据目录。计时期间单独运行测量。
+下表列出发布包验收和历史材料维护的脚本。验收使用隔离数据目录。计时期间单独运行测量。
 
 | 文件 | 用途 | 入口或前置条件 | 分类 |
 | --- | --- | --- | --- |
 | [accept_windows_bundle.ps1](accept_windows_bundle.ps1) | 独立验收无 Python 的发布包、报告恢复和调度契约 | `-BundleDirectory`、全新 `-OutputDirectory`、`-Harness`；需构建 `bundle_acceptance` 测试程序，默认查找 `bundle-acceptance.exe` | 验收证据 |
-| [archive_scanner_database.ps1](archive_scanner_database.ps1) | 保留给 v2 之前的发布包，调用旧程序的 `archive-scanner` 保存扫描数据库归档 | 使用匹配的旧版 `-Program`，指定 `-SourceDatabase` 和 `-ArchiveDirectory`。归档写入和脚本退役均需相应授权 | 历史脚本 |
 | [deduplicate_historical_artifacts.py](deduplicate_historical_artifacts.py) | 对固定白名单内的冻结历史输入建立同卷硬链接，并保留逐文件核验与恢复日志 | Windows；`plan --project-root ... --output ...` 生成清单，`apply`、`verify`、`rollback` 必须同时指定 `--manifest` 和 `--sha256`；不处理正式归档及已有硬链接 | 历史材料维护 |
 
 ## 保留边界

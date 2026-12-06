@@ -1,0 +1,139 @@
+{
+  "archive": "assets.zip",
+  "source_commit": "45a03663de7d584549b9f6f81ed9709defcd814d",
+  "sha256": "b056476698741b5899f25187e16d7a6b7de1d2eb4d9c597c235da9b41e791845",
+  "file_count": 26,
+  "total_bytes": 103841,
+  "files": [
+    {
+      "path": "rust/daily_report/tests/fixtures/content-cases.json",
+      "bytes": 2968,
+      "sha256": "901876649616c49bd38db287d58ce881c046e380c251d4c02b6b634923b542c7"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/input-snapshot-v2.json",
+      "bytes": 10675,
+      "sha256": "65b104b8a84155e83ab1cf6f4bf2878c01304cf464ee6c6906c3a24e7a40d464"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/legacy-cli-options.json",
+      "bytes": 1676,
+      "sha256": "1cee5a97008e0506c64c65da450bafc1d34dc5f983aa2f507c576c92b60ed4d1"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/manifest.json",
+      "bytes": 1383,
+      "sha256": "33d4a25e76df9f87efe08abce8bd978474803e170817aba76639de5951e2a8e6"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/model-request-v2.json",
+      "bytes": 3381,
+      "sha256": "55445e147fd6dcc312cf721a576fa6b3f989c0944b12f5f1b076dcde3e33d01b"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/model-response-v2.json",
+      "bytes": 400,
+      "sha256": "e0b2a9d890d286888986578b59f1b146ff1057f12378b9be2622907cd43c9dc4"
+    },
+    {
+      "path": "rust/daily_report/tests/fixtures/state-scenarios.json",
+      "bytes": 498,
+      "sha256": "1991ace797e765278689f6e8854b0db5f0ed4f6ac04eb203ccd25faa881d9ff4"
+    },
+    {
+      "path": "scripts/archive_scanner_database.ps1",
+      "bytes": 463,
+      "sha256": "1697fa4e48572f80a3e2bc0be0a83273d5a3aa6df192804c873bc2404006759c"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/diagnostic.json",
+      "bytes": 239,
+      "sha256": "9e98d87661df88fee267c360fe9a8203d2a350c3682f4c7ffa78f8edf30a3a34"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/doctor-request.json",
+      "bytes": 512,
+      "sha256": "78de4955d264cf03966d9d32545373cd86e16874db4b9905f78d673955a99778"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/doctor-response-error.json",
+      "bytes": 611,
+      "sha256": "d89f21f44adc19732fc49666e43348e9b4690bb00c65d0ef949dfb46c0c264ed"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/doctor-response-ok.json",
+      "bytes": 688,
+      "sha256": "8c7542c21512c775b41d573536cec6e6ab1cdc65ec9a33ee35ad204b3635518f"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/doctor-response-partial.json",
+      "bytes": 821,
+      "sha256": "6a1665ea2274857616ab1b5ea873994f6efb0a7ef367bdceab919bd0000b4c6d"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/fixture-manifest.json",
+      "bytes": 1727,
+      "sha256": "caf8ace60fc2cb801622c6a33ba4397d68be2af9947468780083049167cd7af8"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/invalid-cases.json",
+      "bytes": 59142,
+      "sha256": "8a000eb24fb54e297e863d49efb07032e898af644734e0a4051d453de3ba45d4"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/normalized-settings-daily.json",
+      "bytes": 2680,
+      "sha256": "832e09371d7b0a65c3e6b8f9a02f1f05a33155fa097575f0f38296c7de30fe74"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/normalized-settings-monthly.json",
+      "bytes": 2684,
+      "sha256": "f6aeac8247d763fef6dcbdd7175a04733d937b5a9c68a5b2b22874c3cf0308fe"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/normalized-settings-weekly.json",
+      "bytes": 2682,
+      "sha256": "6deaa1fa14575b91f282f7d3b7d132eef20a55889970e5dc34c0d4582bdbb648"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/request-utc-window.json",
+      "bytes": 853,
+      "sha256": "a4e73fecb602809963c0293bfd7fbc5291a4eb2996d982f6b46bfeab0bebd034"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/request-v2.json",
+      "bytes": 2583,
+      "sha256": "2b8597549539abb354b2db4fa8d8db85a6025d92b9624ead1c884fc7b238c072"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/request-windows-unc.json",
+      "bytes": 761,
+      "sha256": "d956e868cae92f7d587c16488d093db521136cf74cd7d584a96544d6158cd419"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/request.json",
+      "bytes": 2583,
+      "sha256": "0e8ae27abebfa09b779dbdcad4ef0da3beb8ac772404665de82bee5133131e4d"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/response-error.json",
+      "bytes": 894,
+      "sha256": "fa7e12281d6c55f5b78819316adb2b1817fb6cade6ca9f5fbda5d171d3e53b7f"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/response-ok.json",
+      "bytes": 760,
+      "sha256": "eca79e5ace10a725d79957268a8487de2332f5d6e9e208abdbe9fbfb0c88b6b6"
+    },
+    {
+      "path": "tests/fixtures/scanner_contract/v1/response-partial.json",
+      "bytes": 1058,
+      "sha256": "0ff8e07a6323763f77f14b7c63376bd851ca03f4026a12831da4123bca728c1f"
+    },
+    {
+      "path": "tests/fixtures/scanner_golden/manifest.json",
+      "bytes": 1119,
+      "sha256": "3147cd9dcc47bf949cce42f2c69a139a28dc3b198ab5c5060dce4bb069450dd3"
+    }
+  ]
+}

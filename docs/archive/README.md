@@ -2,6 +2,29 @@
 
 本目录保留各阶段原始数据、失败记录、决策和结论。文中的“当前”“待完成”和命令均属于记录时点。正式运行与验收统一见[当前状态](../current-state.md)。契约文件继续保留在 docs/contracts。
 
+## 2026-12-06 退役开发资料
+
+26 个文件共 103,841 字节，来自提交 `45a03663` 的 Windows 工作树。ZIP 保留原相对路径和磁盘上的原始字节，含旧扫描库脚本、6 份日报测试样本及其清单、17 份旧扫描契约和 1 份历史基准清单。旧清单里的历史哈希按当时记录保留，本次还原使用逐文件原始字节哈希。[归档包](development-assets-20261206/assets.zip) · [原路径、字节数与 SHA-256 清单](development-assets-20261206/manifest.json)
+
+从仓库根目录执行以下 PowerShell 命令，可在新的临时目录还原并核对全部文件。
+
+```powershell
+$archiveDir = 'docs/archive/development-assets-20261206'
+$manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath "$archiveDir/manifest.json" | ConvertFrom-Json
+$zip = Join-Path $archiveDir $manifest.archive
+if ((Get-FileHash -LiteralPath $zip).Hash -ne $manifest.sha256) { throw 'Archive hash mismatch' }
+$restored = Join-Path ([IO.Path]::GetTempPath()) ('daily-report-archive-' + [guid]::NewGuid())
+Expand-Archive -LiteralPath $zip -DestinationPath $restored -ErrorAction Stop
+foreach ($file in $manifest.files) {
+    $path = Join-Path $restored $file.path
+    if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -ne $file.bytes -or
+        (Get-FileHash -LiteralPath $path -ErrorAction Stop).Hash -ne $file.sha256) {
+        throw "File mismatch: $($file.path)"
+    }
+}
+$restored
+```
+
 ## 归档日报、迁移与覆盖记录
 
 - [截至 2026-10-27 的历史运行记录](history/runtime-through-20261027.md)

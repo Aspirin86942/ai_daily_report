@@ -117,9 +117,11 @@ C:/ProgramData/miniforge3/python.exe .artifacts/project-space-cleanup-20261027/p
 
 回退前应在隔离副本验证目标程序能读取新产生的 v6 详报及大附件。保留支持 v6 的程序用于查询和原样恢复。旧 Rust 二进制可能无法读取新增 v5 报告。回退时应为旧程序使用隔离的数据目录，保留新程序对新增报告的只读访问和修复能力。新处理缓存可以到期，但报告库及其新记录必须保留；禁止用切换前的数据库备份覆盖新增记录。
 
+旧扫描库归档命令中的 `$legacyBundle` 指向含 `archive-scanner` 的配套旧发布包根目录。脚本按自身路径找到同包程序。源码仓库的 `docs/archive/README.md` 也提供脚本原件的还原方法。
+
 ```powershell
 ./ai-daily-report.exe --config-dir D:/DailyReport/shared/config backup --output D:/DailyReport/shared/backups/reports-before-switch.sqlite3 | Out-Host
-./scripts/archive_scanner_database.ps1 -SourceDatabase <旧扫描库> -ArchiveDirectory <归档目录>
+& (Join-Path $legacyBundle 'scripts/archive_scanner_database.ps1') -SourceDatabase <旧扫描库> -ArchiveDirectory <归档目录>
 ./scripts/update_release_pointer.ps1 -Mode Switch -PointerPath D:/DailyReport/current.json -ReleaseVersion <version> -ScannerDatabasePath shared/data/db/scan_index_rust_v3.sqlite3 -Apply
 ./scripts/update_release_pointer.ps1 -Mode Rollback -PointerPath D:/DailyReport/current.json -Apply
 ```
