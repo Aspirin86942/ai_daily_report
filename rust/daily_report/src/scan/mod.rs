@@ -257,7 +257,7 @@ impl Scanner {
                         .any(|result| !result.reused && result.query.is_some())
             }) {
                 let manifest_started = Instant::now();
-                batch.snapshot = snapshot_manifest(&files, profile, &scheduler, key)?;
+                batch.snapshot = snapshot_manifest(&files, &scheduler, key)?;
                 snapshot_ms += parse::elapsed_ms(manifest_started);
             }
         }

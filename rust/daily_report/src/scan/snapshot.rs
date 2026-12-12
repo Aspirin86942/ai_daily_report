@@ -1,7 +1,7 @@
 use super::{
     cache::{CacheKey, CacheReference, CacheSnapshot, ScanCache},
     config,
-    parse::{Candidate, Completed, Outcome},
+    parse::{Candidate, Outcome},
     scheduler::{Scheduler, REFILL_ROUNDS},
 };
 use crate::{infra::json::digest, ReportError};
@@ -52,30 +52,12 @@ pub(super) fn snapshot_key(
 // Keep the v4 JSON tuple and the eight-byte origin prefix readable by older packages.
 #[derive(PartialEq, Serialize, Deserialize)]
 struct SnapshotRow<'a>(
-    Cow<'a, str>,
+    #[serde(borrow)] Cow<'a, str>,
     ParseStatus,
     Option<Cow<'a, str>>,
     Option<Cow<'a, CacheKey>>,
     Option<(u64, bool)>,
 );
-
-impl<'a> SnapshotRow<'a> {
-    fn new(file: &'a Candidate, complete: &'a Completed) -> Self {
-        Self(
-            Cow::Borrowed(&file.relative_path),
-            complete.outcome.status(),
-            complete.outcome.reason().map(Cow::Borrowed),
-            complete
-                .query
-                .as_ref()
-                .map(|query| Cow::Borrowed(&query.key)),
-            complete
-                .pdf
-                .as_ref()
-                .map(|pdf| (pdf.charged_pages, pdf.extraction_slot)),
-        )
-    }
-}
 
 type SnapshotManifest<'a> = (
     Cow<'a, str>,
@@ -87,60 +69,70 @@ type SnapshotManifest<'a> = (
     Vec<SnapshotRow<'a>>,
 );
 
-fn snapshot_limits(profile: &NormalizedScannerSettings) -> [u64; 4] {
-    [
-        profile.max_candidate_files,
-        profile.max_pdf_text_extractions,
-        profile.max_total_pdf_classification_pages,
-        config::char_budget(profile),
-    ]
+fn snapshot_rows(files: &[Candidate]) -> impl Iterator<Item = Option<SnapshotRow<'_>>> {
+    files.iter().flat_map(|file| {
+        file.results().map(move |result| {
+            let outcome = &result.outcome;
+            if matches!(outcome, Outcome::Failed { .. })
+                || matches!(outcome, Outcome::Omitted(_)) && result.pdf.is_some()
+            {
+                return None;
+            }
+            Some(SnapshotRow(
+                Cow::Borrowed(&file.relative_path),
+                outcome.status(),
+                outcome.reason().map(Cow::Borrowed),
+                result.query.as_ref().map(|query| Cow::Borrowed(&query.key)),
+                result
+                    .pdf
+                    .as_ref()
+                    .map(|pdf| (pdf.charged_pages, pdf.extraction_slot)),
+            ))
+        })
+    })
 }
 
-fn snapshot_reference(complete: &Completed) -> Option<(&CacheKey, bool)> {
-    let key = &complete.query.as_ref()?.key;
-    match complete.outcome {
-        Outcome::Parsed { .. } => Some((key, true)),
-        Outcome::Negative(_) => Some((key, false)),
-        _ => None,
-    }
+fn references(files: &[Candidate]) -> impl Iterator<Item = (&CacheKey, bool)> {
+    files
+        .iter()
+        .flat_map(Candidate::results)
+        .filter_map(|result| {
+            let key = &result.query.as_ref()?.key;
+            match result.outcome {
+                Outcome::Parsed { .. } => Some((key, true)),
+                Outcome::Negative(_) => Some((key, false)),
+                _ => None,
+            }
+        })
 }
 
 pub(super) fn snapshot_manifest(
     files: &[Candidate],
-    profile: &NormalizedScannerSettings,
     scheduler: &Scheduler<'_>,
     key: String,
 ) -> Result<Option<CacheSnapshot>, ReportError> {
-    let mut rows = Vec::with_capacity(files.len());
-    let mut references = Vec::new();
-    for (file, complete) in files
-        .iter()
-        .flat_map(|file| file.results().map(move |complete| (file, complete)))
-    {
-        if matches!(complete.outcome, Outcome::Failed { .. })
-            || (matches!(complete.outcome, Outcome::Omitted(_)) && complete.pdf.is_some())
-        {
-            return Ok(None);
-        }
-        if let Some((key, parsed)) = snapshot_reference(complete) {
-            references.push(if parsed {
-                CacheReference::Parse(key.clone())
-            } else {
-                CacheReference::Negative(key.clone())
-            });
-        }
-        rows.push(SnapshotRow::new(file, complete));
-    }
-    let [files, extractions, pages, chars] = snapshot_limits(profile);
+    let Some(rows) = snapshot_rows(files).collect() else {
+        return Ok(None);
+    };
+    let profile = scheduler.profile;
     let plan: SnapshotManifest<'_> = (
         Cow::Borrowed(SNAPSHOT_POLICY),
-        files,
-        extractions,
-        pages,
-        chars,
+        profile.max_candidate_files,
+        profile.max_pdf_text_extractions,
+        profile.max_total_pdf_classification_pages,
+        config::char_budget(profile),
         Cow::Borrowed(&scheduler.rounds),
         rows,
     );
+    let references = references(files)
+        .map(|(key, parsed)| {
+            if parsed {
+                CacheReference::Parse(key.clone())
+            } else {
+                CacheReference::Negative(key.clone())
+            }
+        })
+        .collect();
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -173,7 +165,10 @@ impl Scheduler<'_> {
             return Ok(None);
         };
         if policy != SNAPSHOT_POLICY
-            || [candidates, extractions, pages, chars] != snapshot_limits(self.profile)
+            || candidates != self.profile.max_candidate_files
+            || extractions != self.profile.max_pdf_text_extractions
+            || pages != self.profile.max_total_pdf_classification_pages
+            || chars != config::char_budget(self.profile)
             || rounds.len() as u64 > REFILL_ROUNDS
         {
             return Ok(None);
@@ -188,34 +183,22 @@ impl Scheduler<'_> {
         let verified = self
             .run_waves(files, cache, pdf_identity, Some(&keys))
             .and_then(|complete| {
-                let actual = files.iter().flat_map(|file| {
-                    file.results()
-                        .map(move |result| SnapshotRow::new(file, result))
-                });
                 if !complete
                     || Instant::now() >= self.deadline
                     || self.rounds != rounds.as_ref()
-                    || rows.into_iter().ne(actual)
-                    || files
-                        .iter()
-                        .flat_map(Candidate::results)
-                        .any(|result| matches!(result.outcome, Outcome::Failed { .. }))
+                    || snapshot_rows(files).ne(rows.into_iter().map(Some))
                 {
                     return Ok(false);
                 }
-                let expected = files
-                    .iter()
-                    .flat_map(Candidate::results)
-                    .filter_map(snapshot_reference);
-                cache.accept_snapshot(key, &snapshot, &self.hits, expected)
+                cache.accept_snapshot(key, &snapshot, &self.hits, references(files))
             });
         if matches!(verified, Ok(true)) {
             return Ok(Some(snapshot.origin));
         }
 
-        let untouched = pending.iter().all(|&i| files[i].completed.is_none());
+        let mut untouched = true;
         for index in pending {
-            files[index].completed = None;
+            untouched &= files[index].completed.take().is_none();
             files[index].ocr = None;
         }
         self.discard_replay(untouched);
