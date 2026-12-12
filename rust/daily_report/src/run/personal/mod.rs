@@ -141,15 +141,12 @@ fn execute(
         app.store.activate(request.context.target_date)?;
     }
     let id = &request.context.run_id;
-    app.store.create_personal(
+    app.store.start_scan(
         &request.context,
-        if save { "report" } else { "preview" },
-        id,
+        save,
         request.regeneration_reason.as_deref(),
-        request.context.started_at,
     )?;
     let result = (|| {
-        app.store.set_scanning(id, Utc::now())?;
         let selection = super::personal_scan::prepare(app, &request)?;
         let kind = if request.dry_run || selection.materials.is_empty() {
             "personal-input"

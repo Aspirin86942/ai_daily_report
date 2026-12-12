@@ -306,7 +306,8 @@ impl Store {
         reason: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<RunRecord, ReportError> {
-        self.create_run(context, kind, generation_id, reason, now, false)
+        let conn = self.insert_run(context, kind, generation_id, reason, now, None)?;
+        read_run(&conn, &context.run_id)
     }
 
     pub fn create_personal(
@@ -320,35 +321,59 @@ impl Store {
         if !["report", "preview", "model_check"].contains(&kind) {
             return Err(ReportError::new("RUN_KIND_INVALID", "个人运行类型无效"));
         }
-        self.create_run(context, kind, generation_id, reason, now, true)
+        let conn = self.insert_run(context, kind, generation_id, reason, now, Some("created"))?;
+        read_run(&conn, &context.run_id)
     }
 
-    fn create_run(
+    pub(crate) fn start_scan(
+        &self,
+        context: &RunContext,
+        save: bool,
+        reason: Option<&str>,
+    ) -> Result<(), ReportError> {
+        self.insert_run(
+            context,
+            if save { "report" } else { "preview" },
+            &context.run_id,
+            reason,
+            context.started_at,
+            Some("scanning"),
+        )
+        .map(drop)
+    }
+
+    fn insert_run(
         &self,
         context: &RunContext,
         kind: &str,
         generation_id: &str,
         reason: Option<&str>,
         now: DateTime<Utc>,
-        personal: bool,
-    ) -> Result<RunRecord, ReportError> {
+        personal_phase: Option<&str>,
+    ) -> Result<Connection, ReportError> {
         context.validate()?;
         if !["report", "preview", "model_check", "weekly", "monthly"].contains(&kind) {
             return Err(ReportError::new("RUN_KIND_INVALID", "不支持的运行类型"));
         }
         let mut conn = self.connection()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute("INSERT INTO report_runs(run_id,scope_id,target_date,timezone,run_kind,context_json,config_fingerprint,generation_id,regeneration_reason,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        let updated = if personal_phase == Some("scanning") {
+            Utc::now()
+        } else {
+            now
+        };
+        transaction.execute("INSERT INTO report_runs(run_id,scope_id,target_date,timezone,run_kind,context_json,config_fingerprint,generation_id,regeneration_reason,created_at,updated_at,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             params![context.run_id,context.scope_id,context.target_date.to_string(),context.timezone,kind,
-                String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),context.config_fingerprint,generation_id,reason,timestamp(now),timestamp(now)])?;
-        if personal {
+                String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),context.config_fingerprint,generation_id,reason,timestamp(now),
+                timestamp(updated),personal_phase.unwrap_or("created")])?;
+        if personal_phase.is_some() {
             transaction.execute(
                 "INSERT INTO report_metadata(key,value) VALUES(?,?)",
                 params![personal_run_key(&context.run_id), PERSONAL_RUN_MARKER],
             )?;
         }
         transaction.commit()?;
-        self.get(&context.run_id)
+        Ok(conn)
     }
     pub fn set_scanning(&self, id: &str, now: DateTime<Utc>) -> Result<(), ReportError> {
         let changed = self.connection()?.execute("UPDATE report_runs SET phase='scanning',updated_at=? WHERE run_id=? AND phase='created' AND status='running'", params![timestamp(now),id])?;
@@ -447,5 +472,51 @@ impl Store {
             [timestamp(now)],
         )?;
         finish_optional_write(tx, calls + runs > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::new_run_id;
+
+    #[test]
+    fn scan_registration_is_atomic_and_public_creation_keeps_its_initial_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let context =
+            || RunContext::new(new_run_id(), now, now.date_naive(), String::new()).unwrap();
+        let rejected = context();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO report_metadata VALUES(?, '4')",
+                [personal_run_key(&rejected.run_id)],
+            )
+            .unwrap();
+        assert!(store.start_scan(&rejected, true, None).is_err());
+        assert_eq!(
+            store.get(&rejected.run_id).unwrap_err().code,
+            "RUN_NOT_FOUND"
+        );
+        for save in [true, false] {
+            let input = context();
+            store.start_scan(&input, save, Some("核对")).unwrap();
+            let row = store.get(&input.run_id).unwrap();
+            assert_eq!(row.run_kind, if save { "report" } else { "preview" });
+            assert_eq!(row.generation_id, input.run_id);
+            assert_eq!(row.regeneration_reason.as_deref(), Some("核对"));
+            assert_eq!(row.phase, RunPhase::Scanning);
+            assert!(store.is_personal_run(&input.run_id).unwrap());
+        }
+        let input = context();
+        let row = store
+            .create_personal(&input, "report", &input.run_id, None, now)
+            .unwrap();
+        assert_eq!(row.phase, RunPhase::Created);
+        store.set_scanning(&input.run_id, now).unwrap();
+        assert_eq!(store.get(&input.run_id).unwrap().phase, RunPhase::Scanning);
     }
 }
