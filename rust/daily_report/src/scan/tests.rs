@@ -274,6 +274,109 @@ fn worker_count_changes_throughput_without_changing_admission_or_ranges() {
 }
 
 #[test]
+fn file_timeout_cache_reparses_only_affected_extensions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = json!({
+        "max_workers": 1,
+        "file_timeout_seconds": 30,
+        "file_timeout_by_extension": {}
+    });
+    let scanner = fixture(tmp.path(), settings.clone(), None);
+    fs::write(tmp.path().join("input/first.md"), "# First\nAmount 120.\n").unwrap();
+    fs::write(tmp.path().join("input/second.txt"), "Amount 240.\n").unwrap();
+    let cold = run(&scanner);
+    assert_eq!(cold.status, EngineStatus::Ok, "{:?}", cold.warnings);
+    assert_eq!(cold.stats.parse_attempt_count, 2);
+    let check = |settings: &serde_json::Value, expected: &[&str], snapshot_hit: bool| {
+        let (scan, observed) = run_benchmark(&fixture(tmp.path(), settings.clone(), None));
+        assert_eq!(scan.status, EngineStatus::Ok, "{:?}", scan.warnings);
+        assert_same_admission(&cold, &scan);
+        assert_eq!(scan.stats.snapshot_hit, snapshot_hit, "{settings}");
+        let attempted: Vec<_> = scan
+            .files
+            .iter()
+            .zip(observed)
+            .filter(|(_, trace)| trace.parse_attempted)
+            .map(|(file, _)| file.extension.as_str())
+            .collect();
+        assert_eq!(attempted, expected, "{settings}");
+        assert_eq!(scan.stats.parse_cache_all_hit, Some(expected.is_empty()));
+    };
+    check(&settings, &[], true);
+    settings["file_timeout_by_extension"][".md"] = json!(10);
+    check(&settings, &[".md"], false);
+    settings["file_timeout_seconds"] = json!(20);
+    check(&settings, &[".txt"], false);
+    settings["max_workers"] = json!(4);
+    check(&settings, &[], true);
+    settings["file_timeout_by_extension"][".txt"] = json!(20);
+    check(&settings, &[], false);
+    settings["file_timeout_by_extension"][".csv"] = json!(5);
+    check(&settings, &[], false);
+    settings["total_deadline_ms"] = json!(60_000);
+    check(&settings, &[], false);
+}
+
+fn timeout_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate {
+    let profile = &scanner.daily_profile;
+    let request = discovery_request(&request(), profile, &scanner.work_dir).unwrap();
+    fs::write(request.work_dir.join(name), content).unwrap();
+    let found = discovery::discover_files_with_diagnostics(&request).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    ordered_files(found.files, &request.work_dir, profile, deadline)
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn file_timeout_cache_keeps_dispatch_deadline_local_to_each_attempt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let file = timeout_candidate(&scanner, "report.md", b"Amount 120.\n");
+    let profile = &scanner.daily_profile;
+    let root = Path::new(&scanner.work_dir);
+    let attempt = |deadline| {
+        let query = parse::query(&file, file.backend.unwrap(), profile, 0, None);
+        let result = parse::run(&file, &query, root, profile, deadline, None);
+        (query.key, result)
+    };
+    let (expired_key, expired) = attempt(Instant::now());
+    assert_eq!(expired.outcome.reason(), Some("scan_deadline"));
+    let (active_key, active) = attempt(Instant::now() + Duration::from_secs(10));
+    assert_eq!(active.outcome.status(), ParseStatus::Success);
+    assert_eq!(expired_key, active_key);
+}
+
+#[test]
+fn file_timeout_cache_caps_only_ocr_within_pdf_queries() {
+    use daily_parsers::contract::OCR_TIMEOUT_MS;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let file = timeout_candidate(&scanner, "image.pdf", &pdf(&[None]));
+    let keys = |timeout_ms| {
+        let mut profile = scanner.daily_profile.clone();
+        profile
+            .execution
+            .file_timeout_by_extension_ms
+            .insert(".pdf".into(), timeout_ms);
+        let native = parse::query(&file, PDF, &profile, 1, Some("worker"));
+        let inspection = parse::inspection_query(&native);
+        let mut window = native.pdf_window.unwrap();
+        window.selected_pages = Some(vec![1]);
+        let ocr = parse::query_for_window(&file, PDF, &profile, Some(window), Some("worker"));
+        (native.key, inspection.key, ocr.key)
+    };
+    let (native, inspection, ocr) = keys(OCR_TIMEOUT_MS);
+    let (longer_native, longer_inspection, longer_ocr) = keys(OCR_TIMEOUT_MS + 1_000);
+    let (_, _, shorter_ocr) = keys(OCR_TIMEOUT_MS - 1_000);
+    assert_ne!(native, longer_native);
+    assert_ne!(inspection, longer_inspection);
+    assert_eq!(ocr, longer_ocr);
+    assert_ne!(ocr, shorter_ocr);
+}
+
+#[test]
 fn verified_snapshot_bypasses_scheduler_until_a_reference_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(tmp.path(), json!({"max_workers": 2}), None);

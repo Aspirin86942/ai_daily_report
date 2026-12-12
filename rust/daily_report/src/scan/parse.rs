@@ -14,7 +14,8 @@ use daily_parsers::{
     office,
     pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfSourceGuard},
     settings::{
-        DiagnosticStage, ErrorCode, NormalizedScannerSettings, OfficeParseProfile, ParseStatus,
+        DiagnosticStage, ErrorCode, ExecutionProfile, NormalizedScannerSettings,
+        OfficeParseProfile, ParseStatus,
     },
     text::{self, LightTextError},
     PARSER_CONTENT_IDENTITY,
@@ -39,6 +40,18 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    fn timeout_ms(&self, execution: &ExecutionProfile, window: Option<&PdfWindow>) -> u64 {
+        let timeout = execution
+            .file_timeout_by_extension_ms
+            .get(&self.file.extension)
+            .copied()
+            .unwrap_or(execution.file_timeout_ms);
+        match window {
+            Some(window) if window.selected_pages.is_some() => timeout.min(OCR_TIMEOUT_MS),
+            _ => timeout,
+        }
+    }
+
     pub fn result(&self) -> &Completed {
         self.ocr
             .as_ref()
@@ -210,6 +223,7 @@ pub(super) fn query_for_window(
         &file.file.extension,
         file_size_limit(profile, Some(backend)),
         backend,
+        file.timeout_ms(&profile.execution, pdf_window.as_ref()),
     );
     let fingerprint = if backend == ParserBackend::LightTextV2 {
         serde_json::to_vec(&(route, text_profile(profile)))
@@ -310,19 +324,7 @@ pub(super) fn run(
 ) -> Completed {
     let started = Instant::now();
     let backend = file.backend.expect("admitted file has a parser");
-    let mut timeout_ms = profile
-        .execution
-        .file_timeout_by_extension_ms
-        .get(&file.file.extension)
-        .copied()
-        .unwrap_or(profile.execution.file_timeout_ms);
-    let ocr = query
-        .pdf_window
-        .as_ref()
-        .is_some_and(|window| window.selected_pages.is_some());
-    if ocr {
-        timeout_ms = timeout_ms.min(OCR_TIMEOUT_MS);
-    }
+    let timeout_ms = file.timeout_ms(&profile.execution, query.pdf_window.as_ref());
     let deadline = dispatch_deadline.min(started + Duration::from_millis(timeout_ms));
     let guard = file.guard.as_ref().expect("admitted source has a guard");
     let verify = || verify_source(file, root, deadline);
