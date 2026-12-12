@@ -21,6 +21,33 @@ fn request(root: &std::path::Path) -> DiscoveryRequest {
     }
 }
 
+#[cfg(any(windows, unix))]
+#[test]
+fn discovered_root_is_not_reassigned_when_a_parent_link_changes() {
+    use daily_parsers::discovery::{discover_with_root_until, readable_under_resolved_root};
+    let dir = tempfile::tempdir().unwrap();
+    let logical = dir.path().join("work");
+    let other = dir.path().join("elsewhere");
+    for folder in [&logical, &other] {
+        write_at(folder, "entry.md", "2026-10-11T02:00:00Z");
+    }
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (report, resolved) = discover_with_root_until(&request(&logical), stop).unwrap();
+    assert_eq!(report.files.len(), 1);
+    let file = logical.join("entry.md");
+    assert!(readable_under_resolved_root(&file, &resolved));
+    fs::rename(&logical, dir.path().join("prior")).unwrap();
+    assert!(!readable_under_resolved_root(&file, &resolved));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, &logical).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(&other, &logical) {
+        assert_eq!(error.raw_os_error(), Some(1314));
+        return;
+    }
+    assert!(!readable_under_resolved_root(&file, &resolved));
+}
+
 fn write_at(root: &std::path::Path, name: &str, timestamp: &str) {
     let path = root.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

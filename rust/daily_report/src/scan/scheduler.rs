@@ -18,7 +18,7 @@ use std::{
     collections::{HashSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -438,25 +438,19 @@ impl<'a> Scheduler<'a> {
         let mut results = Vec::with_capacity(work.len());
         let (done, completed) = mpsc::channel();
         let limit = self.profile.execution.max_workers as usize;
+        let has_pdf = !pdf.is_empty();
 
         loop {
-            if close_pdf && pdf.is_empty() {
-                for (lane, busy) in budget.lanes.iter().enumerate() {
-                    if !busy {
-                        self.pdf_clients[lane]
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .close();
-                    }
-                }
-            }
             let free_lane = budget.lanes.iter().position(|busy| !busy);
             let idle_workers: [bool; 2] = std::array::from_fn(|lane| {
-                !budget.lanes[lane]
-                    && self.pdf_clients[lane]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_running()
+                if !has_pdf || budget.lanes[lane] {
+                    return false;
+                }
+                let mut client = self.client(lane);
+                if close_pdf && pdf.is_empty() {
+                    client.close();
+                }
+                client.is_running()
             });
             let resident =
                 idle_workers.iter().filter(|&&running| running).count() as u64 * PDF_WORKING_SET;
@@ -545,11 +539,8 @@ impl<'a> Scheduler<'a> {
                 results.push((job.index, budget.finish(item, result)));
             } else if resident != 0 && (!pdf.is_empty() || !local.is_empty()) {
                 // Retire idle processes so one large operation can use its full allowance.
-                for client in &self.pdf_clients {
-                    client
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .close();
+                for lane in 0..self.pdf_clients.len() {
+                    self.client(lane).close();
                 }
             } else {
                 break;
@@ -558,15 +549,17 @@ impl<'a> Scheduler<'a> {
         (results, budget)
     }
 
+    fn client(&self, lane: usize) -> MutexGuard<'_, PdfClient> {
+        self.pdf_clients[lane]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn execute(&self, file: &Candidate, job: Job<'_>) -> Completed {
         if Instant::now() >= self.deadline {
             return Completed::new(deadline_outcome(file));
         }
-        let mut client = job.lane.map(|lane| {
-            self.pdf_clients[lane]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let mut client = job.lane.map(|lane| self.client(lane));
         parse::run(
             file,
             job.query,

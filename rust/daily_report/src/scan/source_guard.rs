@@ -1,7 +1,7 @@
 use crate::infra::json::digest;
 use daily_parsers::{
     discovery::{
-        file_identity_sha256, local_candidate_is_readable, source_version_from_metadata,
+        file_identity_sha256, readable_under_resolved_root, source_version_from_metadata,
         DiscoveredFileOut,
     },
     hex,
@@ -34,7 +34,7 @@ pub(super) fn observe(
 ) -> io::Result<SourceGuard> {
     let path = Path::new(&file.path);
     check_deadline(deadline)?;
-    if !local_candidate_is_readable(path, root) {
+    if !readable_under_resolved_root(path, root) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "source is unavailable locally or outside the scan root",
@@ -68,7 +68,7 @@ pub(super) fn source_sha256(
     }
     check_deadline(deadline)?;
     let path = Path::new(&file.path);
-    if !local_candidate_is_readable(path, root) {
+    if !readable_under_resolved_root(path, root) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     hash_file(File::open(path)?, file, Some(guard), deadline)

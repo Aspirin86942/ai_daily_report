@@ -53,7 +53,7 @@ fn partial_walk_retains_verified_files_and_records_the_unvisited_scope() {
         excluded_dirs: vec![],
     };
     let seen_file = AtomicBool::new(false);
-    let result = discover_files_report(&request, true, |path| {
+    let (result, root) = discover_files_report(&request, true, |path| {
         if path == temp.path() && seen_file.load(Relaxed) {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -64,6 +64,13 @@ fn partial_walk_retains_verified_files_and_records_the_unvisited_scope() {
     })
     .unwrap();
     assert_eq!(result.files.len(), 1);
+    assert_eq!(root, fs::canonicalize(temp.path()).unwrap());
+    assert!(readable_under_resolved_root(&file, &root));
+    assert!(!readable_under_resolved_root(&file, Path::new("")));
+    let other = tempfile::tempdir().unwrap();
+    let outside = other.path().join("report.md");
+    fs::write(&outside, "blocked").unwrap();
+    assert!(!readable_under_resolved_root(&outside, &root));
     assert_eq!(result.issues.len(), 1);
     assert_eq!(result.issues[0].kind, DiscoveryIssueKind::Budget);
 }

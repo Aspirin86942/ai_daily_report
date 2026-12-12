@@ -21,17 +21,20 @@ pub use filter::{
 
 /// Metadata-only recheck before opening an admitted source's data stream.
 pub fn local_candidate_is_readable(path: &Path, root: &Path) -> bool {
-    matches!(
-        access::inspect(path),
-        Ok(EntryAccess::Local | EntryAccess::LocalCloud)
-    ) && fs::canonicalize(root)
-        .ok()
-        .zip(fs::canonicalize(path).ok())
-        .is_some_and(|(root, path)| path.starts_with(root))
+    fs::canonicalize(root).is_ok_and(|root| readable_under_resolved_root(path, &root))
+}
+
+pub fn readable_under_resolved_root(path: &Path, resolved_root: &Path) -> bool {
+    resolved_root.is_absolute()
+        && matches!(
+            access::inspect(path),
+            Ok(EntryAccess::Local | EntryAccess::LocalCloud)
+        )
+        && fs::canonicalize(path).is_ok_and(|path| path.starts_with(resolved_root))
 }
 
 pub fn discover_files_with_diagnostics(request: &DiscoveryRequest) -> io::Result<DiscoveryReport> {
-    discover_files_report(request, false, |_| Ok(()))
+    discover_files_report(request, false, |_| Ok(())).map(|(report, _)| report)
 }
 
 /// The caller can stop waiting for an in-flight filesystem call. The walk checks
@@ -47,6 +50,7 @@ pub fn discover_files_until(
             Ok(())
         }
     })
+    .map(|(report, _)| report)
 }
 
 /// Return candidates already verified when the deadline expires during traversal.
@@ -55,6 +59,13 @@ pub fn discover_files_partial_until(
     request: &DiscoveryRequest,
     deadline: Instant,
 ) -> io::Result<DiscoveryReport> {
+    discover_with_root_until(request, deadline).map(|(report, _)| report)
+}
+
+pub fn discover_with_root_until(
+    request: &DiscoveryRequest,
+    deadline: Instant,
+) -> io::Result<(DiscoveryReport, PathBuf)> {
     discover_files_report(request, true, |path| {
         if Instant::now() >= deadline {
             Err(io::Error::new(
@@ -71,7 +82,7 @@ fn discover_files_report(
     request: &DiscoveryRequest,
     keep_partial: bool,
     check: impl Fn(&Path) -> io::Result<()> + Sync,
-) -> io::Result<DiscoveryReport> {
+) -> io::Result<(DiscoveryReport, PathBuf)> {
     validate_window(request)?;
     check(&request.work_dir)?;
     let root_access = access::inspect(&request.work_dir).map_err(|error| {
@@ -237,7 +248,7 @@ fn discover_files_report(
             .then(left.kind.cmp(&right.kind))
             .then(left.message.cmp(&right.message))
     });
-    Ok(report)
+    Ok((report, resolved_root))
 }
 
 fn read_candidate_metadata(

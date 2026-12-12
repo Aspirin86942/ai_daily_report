@@ -173,9 +173,9 @@ impl Scanner {
         let mut warnings = Vec::new();
         let mut discovery_failed = false;
         let discovery_started = Instant::now();
-        let found =
-            match discovery::discover_files_partial_until(&discovery_request, discovery_deadline) {
-                Ok(found) => {
+        let (found, resolved_root) =
+            match discovery::discover_with_root_until(&discovery_request, discovery_deadline) {
+                Ok((found, resolved)) => {
                     warnings.extend(found.issues.into_iter().map(|issue| {
                         let code = if issue.kind == DiscoveryIssueKind::Budget {
                             ErrorCode::StageDeadlineExhausted
@@ -184,7 +184,7 @@ impl Scanner {
                         };
                         warning(code, DiagnosticStage::Discovery, issue.message, issue.path)
                     }));
-                    found.files
+                    (found.files, resolved)
                 }
                 Err(error) => {
                     let code = match error.kind() {
@@ -200,11 +200,11 @@ impl Scanner {
                         error.to_string(),
                         Some(self.work_dir.clone()),
                     ));
-                    Vec::new()
+                    (Vec::new(), PathBuf::new())
                 }
             };
         let discovery_ms = parse::elapsed_ms(discovery_started);
-        let mut files = ordered_files(found, root, profile, dispatch_deadline);
+        let mut files = ordered_files(found, root, &resolved_root, profile, dispatch_deadline);
         let pdf_path = &self.pdf_worker_path;
         let mut pending_pdfs = files
             .iter_mut()
@@ -232,7 +232,7 @@ impl Scanner {
         let snapshot_key = (warnings.is_empty() && Instant::now() < dispatch_deadline)
             .then(|| snapshot_key(&discovery_request, profile, &files, pdf_identity.as_deref()))
             .transpose()?;
-        let mut scheduler = Scheduler::new(root, profile, dispatch_deadline, pdf_path);
+        let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
         let snapshot_started = Instant::now();
         let snapshot_source = if let Some(key) = snapshot_key
             .as_deref()
@@ -424,6 +424,7 @@ fn discovery_request(
 fn ordered_files(
     found: Vec<discovery::DiscoveredFileOut>,
     root: &Path,
+    resolved_root: &Path,
     profile: &NormalizedScannerSettings,
     deadline: Instant,
 ) -> Vec<Candidate> {
@@ -481,7 +482,7 @@ fn ordered_files(
             } else {
                 match source_guard::observe(
                     &file.file,
-                    root,
+                    resolved_root,
                     deadline,
                     source_guard::Access::Metadata,
                 ) {
