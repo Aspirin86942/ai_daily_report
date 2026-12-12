@@ -1,7 +1,7 @@
 use super::core::{
-    query, search_revision_triggers, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX,
-    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX,
-    SEARCH_REVISION_KEYS,
+    query, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX,
+    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS,
+    SEARCH_REVISION_TRIGGERS,
 };
 use crate::ReportError;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -428,7 +428,10 @@ pub(crate) fn managed_search_revision(
         .prepare("SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' AND name GLOB 'search_revision_*'")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<BTreeMap<String, String>, _>>()?;
-    if !search_revision_triggers().all(|(name, sql)| installed.get(&name) == Some(&sql)) {
+    if !SEARCH_REVISION_TRIGGERS
+        .iter()
+        .all(|(name, sql)| installed.get(name) == Some(sql))
+    {
         return Ok(None);
     }
     // A drop/recreate of the same trigger definitions also changes the schema cookie.

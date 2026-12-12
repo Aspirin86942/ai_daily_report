@@ -1253,6 +1253,44 @@ fn wal_revisions_follow_commits_rollbacks_all_tables_and_trigger_loss() {
 }
 
 #[test]
+fn rebuilding_missing_search_triggers_refreshes_only_the_revision() {
+    let fixture = Fixture::managed();
+    let db = fixture.database();
+    let metadata = || {
+        db.query_row(
+            "SELECT d.value,r.value FROM report_metadata d,report_metadata r
+             WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
+            [],
+            |row| <(String, String)>::try_from(row),
+        )
+        .unwrap()
+    };
+    let triggers = || {
+        db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = metadata();
+    let names = triggers();
+    assert_eq!(names.len(), 9);
+    for name in &names {
+        db.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+    }
+    Fixture::managed_daily(&db, "2026-10-10", "changed without triggers");
+    assert_eq!(metadata(), original);
+    Store::open(&fixture.config.reports_db_path(), chrono::Utc::now()).unwrap();
+    assert_eq!(triggers(), names);
+    let repaired = metadata();
+    assert_eq!(repaired.0, original.0);
+    assert_ne!(repaired.1, original.1);
+    Store::open(&fixture.config.reports_db_path(), chrono::Utc::now()).unwrap();
+    assert_eq!(metadata(), repaired);
+}
+
+#[test]
 fn wal_search_revision_requires_valid_metadata_and_recovers_after_store_reopen() {
     let fixture = Fixture::managed();
     let db = fixture.database();
@@ -1567,6 +1605,81 @@ fn check_phrase_index_encoding(encoding: &str) {
             .as_str()
             .unwrap()
             .contains("[🙂 丙]"));
+    }
+}
+
+#[test]
+fn ordinary_postings_match_search_content_rebuild_in_all_encodings() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let fixture = Fixture::new();
+        fixture
+            .index()
+            .execute_batch(&format!(
+                "PRAGMA encoding='{encoding}'; CREATE TABLE seed(x); DROP TABLE seed"
+            ))
+            .unwrap();
+        let first = "2026-10-14";
+        let second = "2026-10-15";
+        fixture.put(
+            "daily",
+            first,
+            json!({"content":{"matters":[{"title":"A\0BC", "text":"原文\x1e0\x1f保留"}]}}),
+        );
+        fixture.put("daily", second, json!({"work_summary":"普通 ABC 记录"}));
+        fixture.put(
+            "daily",
+            "2026-10-16",
+            json!({"work_summary":"普通 A\0\0BC 记录"}),
+        );
+        let ranked = fixture.execute(&arguments("ABC"));
+        assert_eq!(ranked["total"], 3, "{encoding}");
+        assert_eq!(ranked["results"][0]["report_label"], first, "{encoding}");
+        assert_eq!(ranked["results"][0]["title"], "A\0BC");
+        for query in ["A\0B", "\x1e0\x1f"] {
+            let hit = fixture.execute(&arguments(query));
+            assert_eq!(hit["total"], 1, "{encoding} {query:?}");
+            assert_eq!(hit["results"][0]["report_label"], first);
+        }
+        let phrase = fixture.execute(&SearchArgs {
+            phrase: true,
+            ..arguments("ABC")
+        });
+        assert_eq!(phrase["total"], 1);
+        assert_eq!(phrase["results"][0]["report_label"], second);
+        let postings = || {
+            let index = fixture.index();
+            index
+                .execute_batch(
+                    "INSERT INTO report_search(report_search,rank) VALUES('integrity-check',1)",
+                )
+                .unwrap();
+            let mut statement = index
+                .prepare(
+                    "SELECT s.id,s.sz,bm25(report_search,4,1,4,1,4,1,0)
+                     FROM report_search JOIN report_search_docsize s ON s.id=report_search.rowid
+                     WHERE report_search MATCH ? ORDER BY s.id",
+                )
+                .unwrap();
+            statement
+                .query_map(
+                    ["{title body raw_title raw_body} : \"\x1fA\x1fB\x1fC\x1f\""],
+                    |row| row.try_into(),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<(i64, Vec<u8>, f64)>>>()
+                .unwrap()
+        };
+        let optimized = postings();
+        assert_eq!(optimized.len(), 3);
+        fixture
+            .index()
+            .execute_batch("INSERT INTO report_search(report_search) VALUES('rebuild')")
+            .unwrap();
+        assert_eq!(postings(), optimized, "{encoding}");
+        assert_eq!(
+            fixture.execute(&arguments("ABC"))["results"],
+            ranked["results"]
+        );
     }
 }
 

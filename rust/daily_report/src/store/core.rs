@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -52,16 +53,18 @@ pub(crate) const REPORT_TABLES: &[ReportTable] = &[
 ];
 
 // A random revision also distinguishes divergent writes to two copies of the same backup.
-pub(super) fn search_revision_triggers() -> impl Iterator<Item = (String, String)> {
-    REPORT_TABLES.iter().flat_map(|report| {
+pub(super) static SEARCH_REVISION_TRIGGERS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let mut triggers = Vec::new();
+    for report in REPORT_TABLES {
         let table = report.name;
-        ["INSERT", "UPDATE", "DELETE"].into_iter().map(move |event| {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
             let name = format!("search_revision_{table}_{}", event.to_ascii_lowercase());
             let sql = format!("CREATE TRIGGER {name} AFTER {event} ON {table} BEGIN UPDATE report_metadata SET value=lower(hex(randomblob(16))) WHERE key='{SEARCH_REVISION_KEY}'; END");
-            (name, sql)
-        })
-    })
-}
+            triggers.push((name, sql));
+        }
+    }
+    triggers
+});
 
 impl From<rusqlite::Error> for ReportError {
     fn from(_error: rusqlite::Error) -> Self {
@@ -166,7 +169,10 @@ pub(super) fn schema_shape(
             ));
         }
         if !(matches!(kind.as_str(), "table" | "index")
-            || kind == "trigger" && search_revision_triggers().any(|(_, expected)| sql == expected))
+            || kind == "trigger"
+                && SEARCH_REVISION_TRIGGERS
+                    .iter()
+                    .any(|(_, expected)| &sql == expected))
         {
             return Err(ReportError::new(
                 "REPORT_SCHEMA_UNSUPPORTED",
@@ -219,10 +225,10 @@ impl Store {
         let shape = schema_shape(&transaction)?;
         let mut tracks_search = count == 0;
         let mut missing_triggers = Vec::new();
-        for (name, sql) in search_revision_triggers() {
-            if shape.contains_key(&name) {
+        for (name, sql) in SEARCH_REVISION_TRIGGERS.iter() {
+            if shape.contains_key(name) {
                 tracks_search = true;
-                expected.execute_batch(&sql)?;
+                expected.execute_batch(sql)?;
             } else {
                 missing_triggers.push(sql);
             }
@@ -257,16 +263,16 @@ impl Store {
         }
         // Retained releases require the exact old schema. Opening an unmarked historical
         // database must not install triggers that would prevent those releases reopening it.
-        if tracks_search
-            || transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM report_metadata WHERE key IN (?1,?2))",
-                SEARCH_REVISION_KEYS,
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            if !missing_triggers.is_empty() {
+        let existing_keys: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM report_metadata WHERE key IN (?1,?2)",
+            SEARCH_REVISION_KEYS,
+            |row| row.get(0),
+        )?;
+        if tracks_search || existing_keys > 0 {
+            let reset_revision = !missing_triggers.is_empty();
+            if reset_revision {
                 for sql in missing_triggers {
-                    transaction.execute_batch(&sql)?;
+                    transaction.execute_batch(sql)?;
                 }
                 // Rows may have changed while one or more triggers were absent.
                 transaction.execute(
@@ -274,12 +280,7 @@ impl Store {
                     [SEARCH_REVISION_KEY],
                 )?;
             }
-            let existing_keys: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM report_metadata WHERE key IN (?1,?2)",
-                SEARCH_REVISION_KEYS,
-                |r| r.get(0),
-            )?;
-            if existing_keys < 2 {
+            if reset_revision || existing_keys < 2 {
                 transaction.execute(
                     "INSERT OR IGNORE INTO report_metadata(key,value) VALUES
                      (?1,lower(hex(randomblob(16)))), (?2,lower(hex(randomblob(16))))",
