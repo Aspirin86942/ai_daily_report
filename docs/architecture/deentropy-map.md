@@ -84,7 +84,7 @@ flowchart LR
 | `reports.sqlite3` 中的运行、调用、报告和附件字节 | `store` 在事务中更新运行状态、调用台账和发布记录 | `run::personal` 续跑，`publish` 恢复输出，`health` 通过只读事务核对 |
 | `scan_cache_v4.sqlite3` 中的解析结果、负缓存和扫描快照 | `scan::cache` 校验身份、窗口及页观察后写入 | `scan` 按解析器及配置身份查询。同库可保留新旧记录，健康检查验证索引结构 |
 | `report_search.sqlite3` 派生检索索引 | `search::refresh` 从已保存的报告重建或增量同步，`search::storage` 管理索引结构、片段与全文索引读写 | `search` 查询片段和位置，报告正文以业务库为准 |
-| `daily_cache` 配额与不可变输入 | `processing_cache` 管理锁、临时配额和保留期，`snapshots` 负责内容与哈希 | 个人续跑按已保存引用读取。历史 `run_snapshots` 使用原目录规则 |
+| `daily_cache` 配额与不可变输入 | `processing_cache` 负责处理锁、数据及台账空间和保留期。`snapshots::SnapshotStore` 核对不可变内容，按每个模型步骤的实际请求和计划计算写入峰值 | `model::runner` 先复用已验证的响应，再按需申请新调用。个人续跑按保存的引用读取。历史 `run_snapshots` 使用原目录规则 |
 | 已发布的 Markdown 正文和附件 | `publish` 先安装不可变附件，再发布正文 | `repair-output` 从业务库恢复，外部修改的文件受冲突检查保护 |
 | 健康结果与调度日志 | `health` 写健康文件，PowerShell 加入任务读回，两者共用健康发布锁。`operations` 写调度事件 | `health_notify.ps1` 读取指定 UTF-8 文件，执行失败与通知失败单独记录 |
 | 历史归档与旧程序包 | 保留的版本拥有对应格式、工作进程和维护入口 | 查询与恢复按历史契约执行，临时扫描缓存的保留规则独立 |

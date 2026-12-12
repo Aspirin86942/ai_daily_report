@@ -39,6 +39,9 @@ impl TransportFailure {
 }
 
 pub trait ModelTransport: Sync {
+    fn check_access(&self) -> Result<(), ReportError> {
+        Ok(())
+    }
     fn prepare(&self) -> Result<(), ReportError> {
         Ok(())
     }

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     config::Llm,
     infra::json::{canonical_json, digest, read_frozen_report_json},
-    snapshots::{SnapshotRef, SnapshotStore},
+    snapshots::{ModelSnapshots, SnapshotRef, SnapshotStore},
     store::{CallCompletion, CallReservation, Store},
     ReportError,
 };
@@ -162,37 +162,15 @@ impl ModelRunner<'_> {
         Ok(Some((output, row["call_id"].as_i64().unwrap())))
     }
 
-    fn reserve_request(
+    fn send_request(
         &self,
-        step: &PlannedStep,
-        root_sha: &str,
-        identity: &str,
-        bytes: &[u8],
-    ) -> Result<i64, ReportError> {
-        let request = self
-            .snapshots
-            .put_bytes(self.run_id, "model-request", bytes)?;
-        let revision =
-            self.snapshots
-                .put(self.run_id, "model-plan", &serde_json::to_value(step)?)?;
-        let audit = json!({"model_plan_version":step.version,"root_plan_sha256":root_sha,"plan_revision":revision,"source_ranges":{},"response_schema_sha256":step.schema_sha256,"prompt_sha256":step.prompt_sha256});
-        self.store.reserve_call(CallReservation {
-            run_id: self.run_id,
-            fingerprint: identity,
-            logical_step: &step.logical_step,
-            request: &request,
-            job_id: None,
-            audit: &audit,
-            max_attempts: self.llm.max_retries,
-            now: self.now(),
-        })
-    }
-
-    fn send_request(&self, bytes: &[u8]) -> Result<HttpResponse, (ReportError, bool)> {
-        self.transport
-            .before_send()
-            .map_err(|error| (error, false))?;
-        let remaining = self.remaining().map_err(|error| (error, false))?;
+        snapshots: &ModelSnapshots<'_>,
+    ) -> Result<HttpResponse, (ReportError, bool)> {
+        let unsent = |error| (error, false);
+        self.transport.before_send().map_err(unsent)?;
+        let bytes = snapshots.verified_request().map_err(unsent)?;
+        self.transport.check_access().map_err(unsent)?;
+        let remaining = self.remaining().map_err(unsent)?;
         let timeout = remaining.min(Duration::from_secs_f64(self.llm.request_timeout_seconds));
         self.transport.send(bytes, timeout).map_err(|failure| {
             let unknown = !matches!(
@@ -212,6 +190,7 @@ impl ModelRunner<'_> {
         root_sha: &str,
         identity: &str,
         bytes: &[u8],
+        plan_bytes: &[u8],
     ) -> Result<(i64, Result<PersonalOutput, ReportError>), ReportError> {
         let step = frozen.plan;
         self.remaining()?;
@@ -222,12 +201,23 @@ impl ModelRunner<'_> {
             ));
         }
         step.check_size(self.llm, bytes.len())?;
-        self.transport.prepare()?;
-        let response_reservation = self.snapshots.reserve_response()?;
-        let call_id = self.reserve_request(step, root_sha, identity, bytes)?;
+        self.transport.check_access()?;
+        let snapshots = self
+            .snapshots
+            .stage_model(self.run_id, bytes, plan_bytes, || self.transport.prepare())?;
+        let audit = json!({"model_plan_version":step.version,"root_plan_sha256":root_sha,"plan_revision":snapshots.revision,"source_ranges":{},"response_schema_sha256":step.schema_sha256,"prompt_sha256":step.prompt_sha256});
+        let call_id = self.store.reserve_call(CallReservation {
+            run_id: self.run_id,
+            fingerprint: identity,
+            logical_step: &step.logical_step,
+            request: &snapshots.request,
+            job_id: None,
+            audit: &audit,
+            max_attempts: self.llm.max_retries,
+            now: self.now(),
+        })?;
         let started = Instant::now();
-        let response = self.send_request(bytes);
-        drop(response_reservation);
+        let response = self.send_request(&snapshots);
         let mut completion = CallCompletion {
             call_id,
             status: "failed",
@@ -248,10 +238,7 @@ impl ModelRunner<'_> {
                 return Err(error);
             }
         };
-        let saved = match self
-            .snapshots
-            .put_bytes(self.run_id, "model-response", &response.body)
-        {
+        let saved = match snapshots.save_response(&response.body) {
             Ok(saved) => saved,
             Err(error) => {
                 completion.status = "unknown";
@@ -310,7 +297,8 @@ impl ModelRunner<'_> {
     ) -> Result<StepResult, ReportError> {
         let step = frozen.plan;
         let run = self.store.get(self.run_id)?;
-        let root_sha = step.identity()?;
+        let plan_bytes = step.snapshot_bytes()?;
+        let root_sha = digest(&plan_bytes);
         let unknown = self.check_history(step, &root_sha, &run.generation_id)?;
         let identity = request_identity(&run, &root_sha, &bytes)?;
         let mut invalid_retries = 0u32;
@@ -324,7 +312,8 @@ impl ModelRunner<'_> {
                     "同一冻结步骤已有结果未知的调用",
                 ));
             }
-            let (call_id, output) = self.send_and_record(frozen, &root_sha, &identity, &bytes)?;
+            let (call_id, output) =
+                self.send_and_record(frozen, &root_sha, &identity, &bytes, &plan_bytes)?;
             let error = match output {
                 Ok(output) => break (output, call_id, false),
                 Err(error) => error,

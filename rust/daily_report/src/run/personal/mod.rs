@@ -13,7 +13,7 @@ use crate::{
         locking::ReportLock,
     },
     model::{generate, ModelRunner},
-    processing_cache::{check_deadline, write_reservation_bytes},
+    processing_cache::check_deadline,
     publish::Publisher,
     reports::data::CoverageGap,
     snapshots::{SnapshotRef, SnapshotStore},
@@ -206,9 +206,6 @@ fn finish_frozen(
         let transport = PersonalTransport {
             app,
             selection: input.planned_selection(plan)?,
-            deadline,
-            snapshot_bytes: write_reservation_bytes(plan.bytes()?.len() as u64)
-                + crate::snapshots::RESPONSE_RESERVATION_BYTES,
         };
         let runner = ModelRunner {
             store: &app.store,

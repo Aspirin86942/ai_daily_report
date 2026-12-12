@@ -59,6 +59,9 @@ pub(crate) enum ImmutableInstall {
     VerifiedExisting,
 }
 
+pub(crate) const STAGE_PREFIX: &str = ".tmp";
+pub(crate) const STAGE_RANDOM_CHARS: usize = 6;
+
 pub(crate) fn write_immutable_file(
     path: &Path,
     bytes: &[u8],
@@ -72,7 +75,10 @@ pub(crate) fn write_immutable_file(
     reject_redirects(path, redirect_code)?;
     fs::create_dir_all(parent)?;
     reject_redirects(path, redirect_code)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .rand_bytes(STAGE_RANDOM_CHARS)
+        .tempfile_in(parent)?;
     on_stage(temporary.path())?;
     write_synced(temporary.as_file_mut(), bytes)?;
     reject_redirects(path, redirect_code)?;

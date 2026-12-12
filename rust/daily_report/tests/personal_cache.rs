@@ -123,6 +123,70 @@ fn snapshots_reserve_both_paths_and_release_temporary_space() {
     assert_eq!(open(dir.path()).quota.used_bytes().unwrap(), 18_192);
 }
 
+#[test]
+fn immutable_reuse_at_zero_free_bytes_requires_intact_registered_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let quota = &session.quota;
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(quota)).unwrap();
+    let run = "a".repeat(32);
+    let bytes = vec![b'x'; 12_288];
+    let one = quota.reserve(1).unwrap();
+    let write = || store.put_bytes(&run, "model-request", &bytes);
+    assert_eq!(write().unwrap_err().code, "PROCESSING_CACHE_FULL");
+    assert_eq!(store.total_bytes().unwrap(), 0);
+    drop(one);
+    let saved = write().unwrap();
+    let _held = quota.reserve(12_288).unwrap();
+    assert_eq!(write().unwrap(), saved);
+    assert_eq!(quota.available_bytes().unwrap(), 0);
+    let path = store.root.join(&saved.path);
+    fs::write(&path, vec![b'y'; bytes.len()]).unwrap();
+    assert_eq!(write().unwrap_err().code, "SNAPSHOT_HASH_MISMATCH");
+    assert_eq!(fs::read(&path).unwrap(), vec![b'y'; bytes.len()]);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(write().unwrap_err().code, "PROCESSING_WRITE_CONFLICT");
+    assert!(!path.exists());
+    assert_eq!(quota.available_bytes().unwrap(), 0);
+}
+
+#[test]
+fn immutable_reuse_checks_quota_root_and_rejects_untracked_or_pending_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(&dir.path().join("processing"));
+    let quota = &session.quota;
+    let run = "a".repeat(32);
+    let bytes = b"existing";
+    let external = SnapshotStore::new(dir.path().join("external"), 24_576).unwrap();
+    let saved = external.put_bytes(&run, "model-plan", bytes).unwrap();
+    let outside =
+        SnapshotStore::with_quota(external.root.clone(), 24_576, Arc::clone(quota)).unwrap();
+    assert_eq!(
+        outside
+            .put_bytes(&run, "model-plan", bytes)
+            .unwrap_err()
+            .code,
+        "PROCESSING_PATH_INVALID"
+    );
+    assert_eq!(external.read_bytes(&saved).unwrap(), bytes);
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(quota)).unwrap();
+    let path = store.root.join(&saved.path);
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let write = || store.put_bytes(&run, "model-plan", bytes);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(write().unwrap_err().code, "PROCESSING_UNKNOWN_FILE");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(&path).unwrap();
+    let mut other = quota.reserve(bytes.len() as u64).unwrap();
+    other.track(&path).unwrap();
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(write().unwrap_err().code, "PROCESSING_WRITE_CONFLICT");
+    other.commit(&[path]).unwrap();
+    assert_eq!(write().unwrap(), saved);
+}
+
 #[cfg(windows)]
 #[test]
 fn snapshots_round_trip_from_an_alternate_windows_processing_root() {
@@ -152,6 +216,52 @@ fn snapshots_round_trip_from_an_alternate_windows_processing_root() {
         .join(&snapshot.path);
     session.quota.remove(&configured_path).unwrap();
     assert!(!configured_path.exists());
+}
+
+#[test]
+fn restart_releases_only_uninstalled_pending_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let run = "a".repeat(32);
+    let bytes = b"request";
+    let key = format!(
+        "{run}/model-request-{}.json",
+        ai_daily_report::snapshots::digest(bytes)
+    );
+    let missing = session.snapshots_dir().join(&key);
+    let installed = session.snapshots_dir().join(&run).join("existing.json");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let mut interrupted = session.quota.reserve(100).unwrap();
+    interrupted.track(&missing).unwrap();
+    interrupted.track(&installed).unwrap();
+    fs::write(&installed, b"saved").unwrap();
+    std::mem::forget(interrupted);
+    drop(session);
+
+    let session = open(dir.path());
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192 + 5);
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(&session.quota))
+            .unwrap();
+    let reference = store.put_bytes(&run, "model-request", bytes).unwrap();
+    assert_eq!(reference.path, key);
+    assert_eq!(store.read_bytes(&reference).unwrap(), bytes);
+    assert_eq!(fs::read(&installed).unwrap(), b"saved");
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192 + 5 + 7);
+    fs::remove_file(&missing).unwrap();
+    drop(store);
+    drop(session);
+    let session = open(dir.path());
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(&session.quota))
+            .unwrap();
+    assert_eq!(
+        store
+            .put_bytes(&run, "model-request", bytes)
+            .unwrap_err()
+            .code,
+        "PROCESSING_WRITE_CONFLICT"
+    );
 }
 
 #[test]

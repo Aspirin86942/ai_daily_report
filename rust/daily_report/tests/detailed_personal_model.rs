@@ -7,11 +7,12 @@ use ai_daily_report::{
         transport::{HttpResponse, ModelTransport, TransportFailure},
         ModelRunner,
     },
+    processing_cache::{ProcessingSession, MAX_BYTES},
     reports::{
         data::ReportSource,
         personal::{body_chars, Material, Selection, SelectionSummary},
     },
-    snapshots::{digest, SnapshotStore},
+    snapshots::{canonical_json, digest, SnapshotRef, SnapshotStore},
     store::Store,
     types::RunContext,
     ReportError,
@@ -22,7 +23,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -135,8 +139,17 @@ fn prepared_stores(
     ctx: &RunContext,
     plan: &PlannedStep,
 ) -> (Store, SnapshotStore) {
-    let store = Store::open(&dir.path().join("reports.sqlite3"), ctx.started_at).unwrap();
     let snapshots = SnapshotStore::new(dir.path().join("snapshots"), 16 * 1024 * 1024).unwrap();
+    (prepare_run(dir, ctx, plan, &snapshots), snapshots)
+}
+
+fn prepare_run(
+    dir: &tempfile::TempDir,
+    ctx: &RunContext,
+    plan: &PlannedStep,
+    snapshots: &SnapshotStore,
+) -> Store {
+    let store = Store::open(&dir.path().join("reports.sqlite3"), ctx.started_at).unwrap();
     store
         .create_personal(ctx, "preview", &ctx.run_id, None, ctx.started_at)
         .unwrap();
@@ -144,7 +157,549 @@ fn prepared_stores(
     store
         .prepare(&ctx.run_id, &input, &input.sha256, &[], ctx.started_at)
         .unwrap();
-    (store, snapshots)
+    store
+}
+
+const RESPONSE_PEAK: u64 = 2 * 1024 * 1024;
+
+struct QuotaRun {
+    store: Store,
+    snapshots: SnapshotStore,
+    session: ProcessingSession,
+    context: RunContext,
+    _root: tempfile::TempDir,
+}
+
+impl QuotaRun {
+    fn new(plan: &PlannedStep) -> Self {
+        Self::with_control(plan, ai_daily_report::processing_cache::CONTROL_BYTES, 0)
+    }
+
+    fn with_control(plan: &PlannedStep, control_bytes: u64, nanos: i64) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let context = context();
+        let session = ProcessingSession::at(
+            &root.path().join(ai_daily_report::types::DAILY_CACHE_DIR),
+            context.started_at + chrono::Duration::nanoseconds(nanos),
+            Instant::now() + Duration::from_secs(60),
+            MAX_BYTES,
+            control_bytes,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let snapshots = SnapshotStore::with_quota(
+            session.snapshots_dir(),
+            MAX_BYTES,
+            Arc::clone(&session.quota),
+        )
+        .unwrap();
+        Self {
+            store: prepare_run(&root, &context, plan, &snapshots),
+            snapshots,
+            session,
+            context,
+            _root: root,
+        }
+    }
+
+    fn runner<'a>(&'a self, llm: &'a Llm, transport: &'a dyn ModelTransport) -> ModelRunner<'a> {
+        let started = Instant::now();
+        ModelRunner {
+            store: &self.store,
+            snapshots: &self.snapshots,
+            transport,
+            llm,
+            allow_new_calls: true,
+            run_id: &self.context.run_id,
+            started_at: self.context.started_at,
+            started,
+            deadline: started + Duration::from_secs(60),
+        }
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.store.calls(&self.context.run_id).unwrap()
+    }
+
+    fn leave(&self, bytes: u64) -> ai_daily_report::processing_cache::CacheReservation {
+        let quota = &self.session.quota;
+        quota
+            .reserve(quota.available_bytes().unwrap() - bytes)
+            .unwrap()
+    }
+}
+
+#[test]
+fn ledger_holds_response_and_staging_paths_before_dispatch() {
+    struct ConcurrentWriter<'a> {
+        fixture: &'a QuotaRun,
+        reply: Reply,
+    }
+    impl ModelTransport for ConcurrentWriter<'_> {
+        fn send(
+            &self,
+            request: &[u8],
+            timeout: Duration,
+        ) -> Result<HttpResponse, TransportFailure> {
+            let quota = &self.fixture.session.quota;
+            let extra = quota.root.join("other");
+            assert_eq!(
+                quota.write(&extra, b"data").unwrap_err().code,
+                "PROCESSING_CACHE_FULL"
+            );
+            assert!(!extra.exists());
+            self.reply.send(request, timeout)
+        }
+    }
+    let config = llm();
+    let full = selection(vec![notes("核对台账")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    for (nanos, peak) in [(0, 816_u64), (123_456_789, 866)] {
+        for limit in [peak - 1, peak] {
+            let fixture = QuotaRun::with_control(&plan, limit * 4, nanos);
+            let before = fixture.snapshots.total_bytes().unwrap();
+            let transport = ConcurrentWriter {
+                fixture: &fixture,
+                reply: Reply {
+                    request: plan.bytes().unwrap(),
+                    response: json!({"items":[item(&full.materials[0], "核对")]}),
+                    sent: AtomicUsize::new(0),
+                },
+            };
+            let result = fixture.runner(&config, &transport).execute(&plan);
+            if limit < peak {
+                assert_eq!(result.unwrap_err().code, "PROCESSING_CACHE_FULL");
+                assert_eq!(fixture.snapshots.total_bytes().unwrap(), before);
+                assert!(fixture.calls().is_empty());
+                assert_eq!(transport.reply.sent.load(Ordering::Relaxed), 0);
+            } else {
+                assert!(!result.unwrap().reused);
+                assert_eq!(fixture.calls().len(), 1);
+                assert_eq!(transport.reply.sent.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn disk_peak_counts_only_missing_request_and_plan_before_writing_either() {
+    let config = llm();
+    for (request_saved, plan_saved, large_plan) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let mut source = notes("核对中文、换行\n以及反斜线\\");
+        if large_plan {
+            source.source.coverage_limits["extra"] = json!("x".repeat(1_100_000));
+        }
+        let full = selection(vec![source]);
+        let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+        let request = plan.bytes().unwrap();
+        let revision = canonical_json(&json!(plan)).unwrap();
+        let fixture = QuotaRun::new(&plan);
+        let snapshots = &fixture.snapshots;
+        let id = &fixture.context.run_id;
+        let quota = &fixture.session.quota;
+        let missing = |saved: bool, kind: &str, bytes: &[u8]| {
+            if saved {
+                snapshots.put_bytes(id, kind, bytes).unwrap();
+                0
+            } else {
+                bytes.len() as u64
+            }
+        };
+        let request_size = missing(request_saved, "model-request", &request);
+        let plan_size = missing(plan_saved, "model-plan", &revision);
+        let peak = (2 * request_size)
+            .max(request_size + 2 * plan_size)
+            .max(request_size + plan_size + RESPONSE_PEAK);
+        assert_eq!(plan_size > RESPONSE_PEAK, large_plan);
+        let before = snapshots.total_bytes().unwrap();
+        let held = fixture.leave(peak);
+        let one = quota.reserve(1).unwrap();
+        let reply = Reply {
+            request,
+            response: json!({"items":[item(&full.materials[0], "核对")]}),
+            sent: AtomicUsize::new(0),
+        };
+        let runner = fixture.runner(&config, &reply);
+        assert_eq!(
+            runner.execute(&plan).unwrap_err().code,
+            "PROCESSING_CACHE_FULL"
+        );
+        assert_eq!(snapshots.total_bytes().unwrap(), before);
+        assert_eq!(quota.available_bytes().unwrap(), peak - 1);
+        assert!(fixture.calls().is_empty());
+        assert_eq!(reply.sent.load(Ordering::Relaxed), 0);
+        drop(one);
+        let result = runner.execute(&plan).unwrap();
+        assert!(!result.reused);
+        let call = &fixture.calls()[0];
+        assert_eq!(call["request_sha256"], digest(&reply.request));
+        let response = fs::metadata(snapshots.root.join(call["response_path"].as_str().unwrap()))
+            .unwrap()
+            .len();
+        assert_eq!(
+            snapshots.total_bytes().unwrap(),
+            before + request_size + plan_size + response
+        );
+        assert_eq!(
+            quota.available_bytes().unwrap(),
+            peak - request_size - plan_size - response
+        );
+        let _full = fixture.leave(0);
+        assert!(runner.execute(&plan).unwrap().reused);
+        assert_eq!(reply.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.calls().len(), 1);
+        drop(held);
+    }
+}
+
+fn model_body(item: Value) -> Vec<u8> {
+    let content = json!({"schema_version":5,"items":[item]});
+    serde_json::to_vec(&json!({
+        "choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}]
+    }))
+    .unwrap()
+}
+
+struct Responses {
+    bodies: Vec<Vec<u8>>,
+    sent: AtomicUsize,
+}
+
+impl ModelTransport for Responses {
+    fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+        let index = self.sent.fetch_add(1, Ordering::Relaxed);
+        Ok(HttpResponse {
+            status: 200,
+            body: self.bodies[index].clone(),
+        })
+    }
+}
+
+#[test]
+fn disk_peak_refuses_damaged_inputs_before_reserving_an_attempt() {
+    let config = llm();
+    let full = selection(vec![notes("原始记录")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    for (kind, mut bytes) in [
+        ("model-request", plan.bytes().unwrap()),
+        ("model-plan", canonical_json(&json!(plan)).unwrap()),
+    ] {
+        let fixture = QuotaRun::new(&plan);
+        let reference = fixture
+            .snapshots
+            .put_bytes(&fixture.context.run_id, kind, &bytes)
+            .unwrap();
+        let path = fixture.snapshots.root.join(reference.path);
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let _full = fixture.leave(0);
+        let reply = Responses {
+            bodies: vec![],
+            sent: AtomicUsize::new(0),
+        };
+        let error = fixture.runner(&config, &reply).execute(&plan).unwrap_err();
+        assert_eq!(error.code, "SNAPSHOT_HASH_MISMATCH");
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(fixture.calls().is_empty());
+        assert_eq!(fixture.session.quota.available_bytes().unwrap(), 0);
+    }
+}
+
+#[test]
+fn disk_peak_revalidates_across_preparation_dispatch_and_response_storage() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Change {
+        Prepare,
+        BeforeSend,
+        Response,
+    }
+    struct Race {
+        when: Change,
+        path: std::path::PathBuf,
+        body: Vec<u8>,
+        events: Mutex<Vec<&'static str>>,
+    }
+    impl Race {
+        fn change(&self, when: Change) {
+            if self.when == when {
+                let mut data = fs::read(&self.path).unwrap();
+                data[0] ^= 1;
+                fs::write(&self.path, data).unwrap();
+            }
+        }
+    }
+    impl ModelTransport for Race {
+        fn check_access(&self) -> Result<(), ReportError> {
+            self.events.lock().unwrap().push("access");
+            Ok(())
+        }
+        fn prepare(&self) -> Result<(), ReportError> {
+            self.events.lock().unwrap().push("prepare");
+            self.change(Change::Prepare);
+            Ok(())
+        }
+        fn before_send(&self) -> Result<(), ReportError> {
+            self.events.lock().unwrap().push("hook");
+            self.change(Change::BeforeSend);
+            Ok(())
+        }
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            self.events.lock().unwrap().push("send");
+            self.change(Change::Response);
+            Ok(HttpResponse {
+                status: 200,
+                body: self.body.clone(),
+            })
+        }
+    }
+    let config = llm();
+    let full = selection(vec![notes("验证不可变快照")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let body = model_body(item(&full.materials[0], "核对"));
+    for (when, kind, bytes) in [
+        (Change::Prepare, "model-request", plan.bytes().unwrap()),
+        (
+            Change::BeforeSend,
+            "model-plan",
+            canonical_json(&json!(plan)).unwrap(),
+        ),
+        (Change::Response, "model-response", body.clone()),
+    ] {
+        let fixture = QuotaRun::new(&plan);
+        let reference = fixture
+            .snapshots
+            .put_bytes(&fixture.context.run_id, kind, &bytes)
+            .unwrap();
+        let race = Race {
+            when,
+            path: fixture.snapshots.root.join(&reference.path),
+            body: body.clone(),
+            events: Mutex::default(),
+        };
+        let result = fixture.runner(&config, &race).execute(&plan);
+        assert_eq!(result.unwrap_err().code, "SNAPSHOT_HASH_MISMATCH");
+        assert_ne!(fs::read(&race.path).unwrap(), bytes);
+        let events = race.events.into_inner().unwrap();
+        let calls = fixture.calls();
+        match when {
+            Change::Prepare => {
+                assert_eq!(events, ["access", "prepare"]);
+                assert!(calls.is_empty());
+            }
+            Change::BeforeSend => {
+                assert_eq!(events, ["access", "prepare", "hook"]);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["status"], "failed");
+                assert_eq!(calls[0]["error_code"], "SNAPSHOT_HASH_MISMATCH");
+            }
+            Change::Response => {
+                assert_eq!(events, ["access", "prepare", "hook", "access", "send"]);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["status"], "unknown");
+                assert_eq!(calls[0]["error_code"], "MODEL_RESPONSE_SAVE_FAILED");
+            }
+        }
+        let quota = &fixture.session.quota;
+        assert_eq!(
+            quota.used_bytes().unwrap() + quota.available_bytes().unwrap(),
+            MAX_BYTES
+        );
+    }
+}
+
+#[test]
+fn dispatch_rechecks_remaining_time_after_the_last_access_check() {
+    struct SlowAccess {
+        deadline: Instant,
+        checks: AtomicUsize,
+    }
+    impl ModelTransport for SlowAccess {
+        fn check_access(&self) -> Result<(), ReportError> {
+            if self.checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        }
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            panic!("deadline elapsed during the final permission check")
+        }
+    }
+    let config = llm();
+    let full = selection(vec![notes("发送前复核")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let fixture = QuotaRun::new(&plan);
+    let transport = SlowAccess {
+        deadline: Instant::now() + Duration::from_secs(2),
+        checks: AtomicUsize::new(0),
+    };
+    let mut runner = fixture.runner(&config, &transport);
+    runner.deadline = transport.deadline;
+    let error = runner.execute(&plan).unwrap_err();
+    assert_eq!(error.code, "MODEL_RUN_DEADLINE_EXCEEDED");
+    assert_eq!(transport.checks.load(Ordering::Relaxed), 2);
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["status"], "failed");
+    assert_eq!(calls[0]["error_code"], error.code);
+    assert!(calls[0]["response_path"].is_null());
+}
+
+#[test]
+fn disk_peak_holds_response_capacity_during_send_and_charges_only_new_bytes() {
+    struct FullResponse<'a> {
+        body: &'a [u8],
+        session: &'a ProcessingSession,
+    }
+    impl ModelTransport for FullResponse<'_> {
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            assert_eq!(self.session.quota.available_bytes().unwrap(), 0);
+            assert!(self.session.quota.reserve(1).is_err());
+            Ok(HttpResponse {
+                status: 200,
+                body: self.body.to_vec(),
+            })
+        }
+    }
+    let config = llm();
+    let full = selection(vec![notes("完整响应")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let mut body = model_body(item(&full.materials[0], "响应"));
+    body.resize(1024 * 1024, b' ');
+    for cached in [false, true] {
+        let fixture = QuotaRun::new(&plan);
+        let id = &fixture.context.run_id;
+        if cached {
+            fixture
+                .snapshots
+                .put_bytes(id, "model-response", &body)
+                .unwrap();
+        }
+        let size = plan.bytes().unwrap().len() + canonical_json(&json!(plan)).unwrap().len();
+        let _held = fixture.leave(RESPONSE_PEAK + size as u64);
+        let reply = FullResponse {
+            body: &body,
+            session: &fixture.session,
+        };
+        fixture.runner(&config, &reply).execute(&plan).unwrap();
+        assert_eq!(fixture.calls()[0]["response_sha256"], digest(&body));
+        let charge = if cached { 0 } else { body.len() as u64 };
+        assert_eq!(
+            fixture.session.quota.available_bytes().unwrap(),
+            RESPONSE_PEAK - charge
+        );
+    }
+}
+
+#[test]
+fn disk_peak_retries_charge_only_the_response_after_a_recorded_invalid_reply() {
+    let mut config = llm();
+    config.max_retries = 2;
+    config.invalid_response_retries = 1;
+    let full = selection(vec![notes("还需核对")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let request = plan.bytes().unwrap();
+    let revision = canonical_json(&json!(plan)).unwrap();
+    let invalid = b"{}".to_vec();
+    let first = (request.len() + revision.len() + invalid.len()) as u64;
+    for shortage in [1, 0] {
+        let fixture = QuotaRun::new(&plan);
+        let _held = fixture.leave(first + RESPONSE_PEAK - shortage);
+        let transport = Responses {
+            bodies: vec![
+                invalid.clone(),
+                model_body(item(&full.materials[0], "复核")),
+            ],
+            sent: AtomicUsize::new(0),
+        };
+        let result = fixture.runner(&config, &transport).execute(&plan);
+        let calls = fixture.calls();
+        assert_eq!(calls[0]["error_code"], "MODEL_RESPONSE_INVALID");
+        assert_eq!(calls[0]["response_sha256"], digest(&invalid));
+        assert_eq!(transport.sent.load(Ordering::Relaxed), calls.len());
+        if shortage == 1 {
+            assert_eq!(result.unwrap_err().code, "PROCESSING_CACHE_FULL");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                fixture.session.quota.available_bytes().unwrap(),
+                RESPONSE_PEAK - 1
+            );
+        } else {
+            assert!(!result.unwrap().reused);
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["request_path"], calls[1]["request_path"]);
+            assert_eq!(calls[1]["status"], "succeeded");
+            assert_eq!(calls[1]["attempt"], 2);
+        }
+    }
+}
+
+#[test]
+fn disk_peak_compaction_uses_the_child_request_and_revision_after_replay() {
+    let config = llm();
+    let plan: PlannedStep =
+        serde_json::from_str(include_str!("fixtures/retired/plan-v6-budget.json")).unwrap();
+    let replies = || {
+        let draft = item(&notes(&"进度待确认。".repeat(300)), "进度");
+        let mut short = item(&notes("进度待确认。"), "进度");
+        short["item_id"] = json!(1);
+        Responses {
+            bodies: vec![model_body(draft), model_body(short)],
+            sent: AtomicUsize::new(0),
+        }
+    };
+    let control = QuotaRun::new(&plan);
+    generate(&control.runner(&config, &replies()), &plan).unwrap();
+    let calls = control.calls();
+    assert_eq!(calls.len(), 2);
+    let usage: Value = serde_json::from_str(calls[1]["usage_json"].as_str().unwrap()).unwrap();
+    let revision: SnapshotRef =
+        serde_json::from_value(usage["request_audit"]["plan_revision"].clone()).unwrap();
+    let child_plan = control.snapshots.read_bytes(&revision).unwrap();
+    let child_request = fs::read(
+        control
+            .snapshots
+            .root
+            .join(calls[1]["request_path"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert!(child_request.len() > plan.bytes().unwrap().len());
+    assert_eq!(calls[1]["logical_step"], "personal_summary.compact");
+    let fixture = QuotaRun::new(&plan);
+    let transport = replies();
+    let runner = fixture.runner(&config, &transport);
+    runner.execute(&plan).unwrap();
+    let before = fixture.snapshots.total_bytes().unwrap();
+    let _held = fixture.leave(RESPONSE_PEAK + (child_request.len() + child_plan.len()) as u64);
+    let one = fixture.session.quota.reserve(1).unwrap();
+    assert_eq!(
+        generate(&runner, &plan).unwrap_err().code,
+        "PROCESSING_CACHE_FULL"
+    );
+    assert_eq!(fixture.snapshots.total_bytes().unwrap(), before);
+    assert_eq!(fixture.calls().len(), 1);
+    assert_eq!(transport.sent.load(Ordering::Relaxed), 1);
+    drop(one);
+    assert_eq!(
+        generate(&runner, &plan).unwrap().items[0].text,
+        "进度待确认。"
+    );
+    let saved = fixture.calls();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1]["request_sha256"], digest(&child_request));
+    assert_eq!(fixture.snapshots.read_bytes(&revision).unwrap(), child_plan);
+    let _full = fixture.leave(0);
+    assert_eq!(
+        generate(&runner, &plan).unwrap().items[0].text,
+        "进度待确认。"
+    );
+    assert_eq!(fixture.calls(), saved);
+    assert_eq!(transport.sent.load(Ordering::Relaxed), 2);
 }
 
 fn execute(

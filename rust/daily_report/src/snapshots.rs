@@ -8,7 +8,7 @@ use crate::{
         fs::reject_redirects,
         json::{decode_frozen_json, valid_run_id},
     },
-    processing_cache::{write_immutable, write_reservation_bytes},
+    processing_cache::{write_immutable, write_reservation_bytes, CacheReservation},
     ReportError,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,14 @@ pub(crate) fn parse_snapshot_filename(name: &str) -> Option<(&str, &str)> {
 }
 
 impl SnapshotRef {
+    fn for_bytes(run: &str, kind: &str, bytes: &[u8]) -> Self {
+        let sha256 = digest(bytes);
+        Self {
+            path: relative_path(run, kind, &sha256),
+            sha256,
+        }
+    }
+
     pub(crate) fn matches_kind(&self, run_id: &str, kind: &str) -> bool {
         self.path.split_once('/').is_some_and(|(run, filename)| {
             run == run_id
@@ -69,8 +77,34 @@ pub struct SnapshotStore {
     quota: Option<Arc<crate::processing_cache::CacheQuota>>,
 }
 
-pub(crate) const RESPONSE_RESERVATION_BYTES: u64 =
+const RESPONSE_RESERVATION_BYTES: u64 =
     write_reservation_bytes(crate::types::MAX_HTTP_RESPONSE_BYTES as u64);
+
+pub(crate) struct ModelSnapshots<'a> {
+    store: &'a SnapshotStore,
+    run: &'a str,
+    pub request: SnapshotRef,
+    pub revision: SnapshotRef,
+    request_bytes: &'a [u8],
+    plan_bytes: &'a [u8],
+    capacity: Option<CacheReservation>,
+}
+
+impl ModelSnapshots<'_> {
+    pub fn verified_request(&self) -> Result<&[u8], ReportError> {
+        self.store.verify(&self.request, self.request_bytes)?;
+        self.store.verify(&self.revision, self.plan_bytes)?;
+        Ok(self.request_bytes)
+    }
+
+    pub fn save_response(mut self, bytes: &[u8]) -> Result<SnapshotRef, ReportError> {
+        let response = SnapshotRef::for_bytes(self.run, "model-response", bytes);
+        self.store
+            .install(&response, bytes, self.capacity.as_mut())?;
+        self.store.verify(&response, bytes)?;
+        Ok(response)
+    }
+}
 
 impl SnapshotStore {
     /// Open saved snapshots without creating directories or pruning content.
@@ -101,15 +135,55 @@ impl SnapshotStore {
         Ok(store)
     }
 
-    pub(crate) fn reserve_response(
-        &self,
-    ) -> Result<Option<crate::processing_cache::CacheReservation>, ReportError> {
-        // HttpTransport caps response bytes at 1 MiB; snapshot publication briefly
-        // has two logical paths. Hold this capacity before authorizing a request.
-        self.quota
-            .as_ref()
-            .map(|q| q.reserve(RESPONSE_RESERVATION_BYTES))
-            .transpose()
+    pub(crate) fn stage_model<'a>(
+        &'a self,
+        run: &'a str,
+        request_bytes: &'a [u8],
+        plan_bytes: &'a [u8],
+        prepare: impl FnOnce() -> Result<(), ReportError>,
+    ) -> Result<ModelSnapshots<'a>, ReportError> {
+        let request = SnapshotRef::for_bytes(run, "model-request", request_bytes);
+        let revision = SnapshotRef::for_bytes(run, "model-plan", plan_bytes);
+        let response_path = self
+            .root
+            .join(relative_path(run, "model-response", &request.sha256));
+        let mut capacity = if let Some(quota) = &self.quota {
+            let mut inputs = Vec::new();
+            let mut missing = |reference, bytes: &[u8]| -> Result<u64, ReportError> {
+                Ok(if self.existing(reference, bytes)? {
+                    0
+                } else {
+                    inputs.push(self.root.join(&reference.path));
+                    bytes.len() as u64
+                })
+            };
+            let request_size = missing(&request, request_bytes)?;
+            let plan_size = missing(&revision, plan_bytes)?;
+            let peak = write_reservation_bytes(request_size)
+                .max(request_size + write_reservation_bytes(plan_size))
+                .max(request_size + plan_size + RESPONSE_RESERVATION_BYTES);
+            let mut held = quota.reserve(peak)?;
+            held.reserve_ledger(&inputs, &response_path)?;
+            Some(held)
+        } else {
+            None
+        };
+        prepare()?;
+        self.install(&request, request_bytes, capacity.as_mut())?;
+        self.install(&revision, plan_bytes, capacity.as_mut())?;
+        if let Some(held) = &mut capacity {
+            held.reserve_ledger(&[], &response_path)?;
+            held.shrink_to(RESPONSE_RESERVATION_BYTES)?;
+        }
+        Ok(ModelSnapshots {
+            store: self,
+            run,
+            request,
+            revision,
+            request_bytes,
+            plan_bytes,
+            capacity,
+        })
     }
 
     fn resolve(&self, relative: &str) -> Result<PathBuf, ReportError> {
@@ -149,19 +223,27 @@ impl SnapshotStore {
         kind: &str,
         bytes: &[u8],
     ) -> Result<SnapshotRef, ReportError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| ReportError::new("SNAPSHOT_WRITE_FAILED", "快照写入锁不可用"))?;
-        let sha256 = digest(bytes);
-        let reference = SnapshotRef {
-            path: relative_path(run, kind, &sha256),
-            sha256,
-        };
+        let reference = SnapshotRef::for_bytes(run, kind, bytes);
+        self.install(&reference, bytes, None)?;
+        Ok(reference)
+    }
+
+    fn verify(&self, reference: &SnapshotRef, bytes: &[u8]) -> Result<(), ReportError> {
+        if let Some(quota) = &self.quota {
+            quota.check_snapshot(&self.resolve(&reference.path)?, true)?;
+        }
+        self.read_checked(reference, Some(bytes)).map(drop)
+    }
+
+    fn existing(&self, reference: &SnapshotRef, bytes: &[u8]) -> Result<bool, ReportError> {
         let path = self.resolve(&reference.path)?;
-        if path.exists() {
-            self.read_bytes(&reference)?;
-            return Ok(reference);
+        let exists = path.try_exists()?;
+        if let Some(quota) = &self.quota {
+            quota.check_snapshot(&path, exists)?;
+        }
+        if exists {
+            self.read_checked(reference, Some(bytes))?;
+            return Ok(true);
         }
         if bytes.len() as u64 > self.max_file_bytes
             || self.quota.is_none()
@@ -172,24 +254,61 @@ impl SnapshotStore {
                 "快照容量达到上限",
             ));
         }
+        Ok(false)
+    }
+
+    fn install(
+        &self,
+        reference: &SnapshotRef,
+        bytes: &[u8],
+        reserved: Option<&mut CacheReservation>,
+    ) -> Result<(), ReportError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| ReportError::new("SNAPSHOT_WRITE_FAILED", "快照写入锁不可用"))?;
+        if self.existing(reference, bytes)? {
+            return Ok(());
+        }
+        let mut local;
+        let reservation = match (&self.quota, reserved) {
+            (Some(quota), None) => {
+                local = quota.reserve(write_reservation_bytes(bytes.len() as u64))?;
+                Some(&mut local)
+            }
+            (_, held) => held,
+        };
         write_immutable(
-            &path,
+            &self.resolve(&reference.path)?,
             bytes,
-            self.quota.as_ref(),
+            reservation,
             "SNAPSHOT_PATH_REDIRECTED",
-            |_| self.read_bytes(&reference).map(|_| ()),
-        )?;
-        Ok(reference)
+            |_| self.read_checked(reference, Some(bytes)).map(drop),
+        )
     }
 
     pub fn read_bytes(&self, reference: &SnapshotRef) -> Result<Vec<u8>, ReportError> {
+        self.read_checked(reference, None)
+    }
+
+    fn read_checked(
+        &self,
+        reference: &SnapshotRef,
+        expected: Option<&[u8]>,
+    ) -> Result<Vec<u8>, ReportError> {
         let path = self.resolve(&reference.path)?;
+        let limit = expected.map_or(self.max_file_bytes, |data| {
+            self.max_file_bytes.min(data.len() as u64)
+        });
         let mut bytes = Vec::new();
         File::open(path)
             .map_err(|_| ReportError::new("SNAPSHOT_MISSING", "快照文件不存在或无法读取"))?
-            .take(self.max_file_bytes + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > self.max_file_bytes || digest(&bytes) != reference.sha256 {
+        if bytes.len() as u64 > limit
+            || digest(&bytes) != reference.sha256
+            || expected.is_some_and(|data| data != bytes)
+        {
             return Err(ReportError::new(
                 "SNAPSHOT_HASH_MISMATCH",
                 "快照原字节校验失败",

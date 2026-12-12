@@ -1,7 +1,7 @@
 //! Frozen personal requests retain their existing serialized shape and hashes.
 use crate::{
     config::Llm,
-    infra::json::{canonical_json, fingerprint},
+    infra::json::{canonical_json, digest},
     ReportError,
 };
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,10 @@ impl PlannedStep {
         canonical_json(&self.request)
     }
     pub fn identity(&self) -> Result<String, ReportError> {
-        fingerprint(&serde_json::to_value(self)?)
+        Ok(digest(&self.snapshot_bytes()?))
+    }
+    pub(super) fn snapshot_bytes(&self) -> Result<Vec<u8>, ReportError> {
+        canonical_json(&serde_json::to_value(self)?)
     }
     pub(super) fn frozen_output_tokens(&self) -> Result<u64, ReportError> {
         let tokens = match (
