@@ -20,17 +20,34 @@ function Get-ReportTaskPlan {
     return ($text | ConvertFrom-Json)
 }
 
+function Test-ReportTaskPaths($Plan, $Other) {
+    $shared = 'processing_dir', 'reports_dir'
+    $storage = 'db_dir', 'index_db_path', 'log_dir'
+    $compare = $storage
+    foreach ($item in $Plan, $Other) {
+        $present = @($storage | Where-Object { $item.PSObject.Properties[$_] })
+        if ($present.Count -eq 0) { $compare = 'config_dir' }
+        elseif ($present.Count -ne $storage.Count) { return $false }
+        foreach ($key in $shared + $present + 'config_dir') {
+            if (-not $item.PSObject.Properties[$key] -or $item.$key -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($item.$key)) { return $false }
+        }
+    }
+    foreach ($key in $shared + $compare) {
+        if ($Plan.$key.Replace('/','\').TrimEnd('\') -ine $Other.$key.Replace('/','\').TrimEnd('\')) { return $false }
+    }
+    return $true
+}
+
 function Assert-ReportTaskContext {
     param($Plan)
     if (-not $Plan.PSObject.Properties['execution_scope']) { return }
-    $tasks = @(Get-ScheduledTask -TaskPath $Plan.task_path -ErrorAction SilentlyContinue)
-    foreach ($kind in @('daily', 'health')) {
-        $suffix = switch ($kind) { daily { '' } health { ' Health' } }
-        $name = $Plan.base_task_name + $suffix
-        if ($name -eq $Plan.task_name) { continue }
-        $task = @($tasks | Where-Object { $_.TaskName -eq $name })
-        if ($task.Count -eq 0) { continue }
-        $xml = Export-ScheduledTask -TaskName $name -TaskPath $Plan.task_path
+    $names = @(Get-ScheduledTask -TaskPath $Plan.task_path -ErrorAction Stop | Select-Object -ExpandProperty TaskName)
+    foreach ($kind in 'daily', 'health') {
+        $name = $Plan.base_task_name
+        if ($kind -eq 'health') { $name += ' Health' }
+        if ($name -eq $Plan.task_name -or $name -notin $names) { continue }
+        $xml = Export-ScheduledTask -TaskName $name -TaskPath $Plan.task_path -ErrorAction Stop
         $fields = (ConvertFrom-ReportTaskXml -Xml $xml).Fields
         $arguments = $fields['/t:Task/t:Actions/t:Exec/t:Arguments']
         $root = $fields['/t:Task/t:Actions/t:Exec/t:WorkingDirectory']
@@ -39,7 +56,7 @@ function Assert-ReportTaskContext {
         if (-not $other.PSObject.Properties['execution_scope'] -or
             $other.execution_scope -cne $Plan.execution_scope -or
             $other.report_profile -cne $Plan.report_profile -or
-            $other.processing_dir -ine $Plan.processing_dir) {
+            -not (Test-ReportTaskPaths $Plan $other)) {
             throw "TASK_EXECUTION_CONTEXT_MISMATCH: $name"
         }
     }
@@ -56,6 +73,7 @@ function ConvertFrom-ReportTaskXml {
         '/t:Task/t:Actions/t:Exec/t:WorkingDirectory', '/t:Task/t:Settings/t:MultipleInstancesPolicy',
         '/t:Task/t:Settings/t:DisallowStartIfOnBatteries', '/t:Task/t:Settings/t:StopIfGoingOnBatteries',
         '/t:Task/t:Settings/t:StartWhenAvailable', '/t:Task/t:Settings/t:WakeToRun',
+        '/t:Task/t:Settings/t:RunOnlyIfIdle', '/t:Task/t:Settings/t:RunOnlyIfNetworkAvailable',
         '/t:Task/t:Settings/t:Enabled',
         '/t:Task/t:Settings/t:AllowStartOnDemand', '/t:Task/t:Settings/t:ExecutionTimeLimit',
         '/t:Task/t:Settings/t:RestartOnFailure/t:Interval', '/t:Task/t:Settings/t:RestartOnFailure/t:Count',
@@ -70,6 +88,8 @@ function ConvertFrom-ReportTaskXml {
     $defaults = @{
         '/t:Task/t:Principals/t:Principal/t:RunLevel' = 'LeastPrivilege'
         '/t:Task/t:Settings/t:WakeToRun' = 'false'
+        '/t:Task/t:Settings/t:RunOnlyIfIdle' = 'false'
+        '/t:Task/t:Settings/t:RunOnlyIfNetworkAvailable' = 'false'
         '/t:Task/t:Settings/t:AllowStartOnDemand' = 'true'
         '/t:Task/t:Settings/t:Enabled' = 'true'
         '/t:Task/t:Triggers/t:CalendarTrigger/t:Repetition/t:StopAtDurationEnd' = 'false'
@@ -78,6 +98,9 @@ function ConvertFrom-ReportTaskXml {
     foreach ($path in $paths) {
         $nodes = @($Xml.SelectNodes($path, $ns))
         $value = if ($nodes.Count -eq 1) { $nodes[0].InnerText } else { '' }
+        if ($path.StartsWith('/t:Task/t:Settings/t:RunOnlyIf') -and $nodes.Count -eq 1) {
+            $value = [Xml.XmlConvert]::ToString([Xml.XmlConvert]::ToBoolean($value.Trim()))
+        }
         $parentPath = $path.Substring(0, $path.LastIndexOf('/'))
         if ($nodes.Count -eq 0 -and $defaults.ContainsKey($path) -and
             $null -ne $Xml.SelectSingleNode($parentPath, $ns)) {
@@ -102,6 +125,12 @@ function ConvertFrom-ReportTaskXml {
         }
         $values = [ordered]@{
             StartBoundary = if ($null -eq $start) { '' } else { $start.ToString('HH:mm:ss.fffffff') }
+        }
+        $delay = $trigger.SelectNodes('t:RandomDelay', $ns)
+        if ($delay.Count -gt 1) { throw 'TASK_RANDOM_DELAY_DUPLICATE' }
+        if ($delay.Count) {
+            $ticks = [Xml.XmlConvert]::ToTimeSpan($delay[0].InnerText).Ticks
+            if ($ticks) { $values['RandomDelay'] = $ticks }
         }
         foreach ($path in @('Enabled','EndBoundary','ExecutionTimeLimit','ScheduleByDay/DaysInterval','ScheduleByWeek/WeeksInterval','Repetition/Interval','Repetition/Duration','Repetition/StopAtDurationEnd')) {
             $xpath = (($path.Split('/') | ForEach-Object { 't:' + $_ }) -join '/')

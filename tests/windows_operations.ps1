@@ -233,6 +233,54 @@ foreach ($version in @('.', '..', 'a/b', "a`n", ('x' * 129))) {
 $healthPlan = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory (Join-Path $root 'config') -Kind health
 Assert-Test ($healthPlan.kind -eq 'health') 'Health plan kind missing'
 Assert-Test ($healthPlan.task_name -like '* Health') 'Health task name missing'
+function Assert-TestContext($Primary, $Peer, [bool]$Expected, [string]$Case) {
+    function Get-ScheduledTask { param($TaskPath) [pscustomobject]@{ TaskName = $Peer.task_name } }
+    function Export-ScheduledTask { param($TaskName,$TaskPath) $Peer.xml }
+    function Get-ReportTaskPlan { param($ProjectRoot,$ConfigDirectory,$Kind) $Peer }
+    $matched = $true
+    try { Assert-ReportTaskContext -Plan $Primary } catch {
+        if ($_.Exception.Message -notlike 'TASK_EXECUTION_CONTEXT_MISMATCH:*') { throw }
+        $matched = $false
+    }
+    Assert-Test ($matched -eq $Expected) $Case
+}
+$storage = 'db_dir','index_db_path','log_dir'
+& {
+    function Get-ScheduledTask {
+        [CmdletBinding()]
+        param($TaskPath)
+        Write-Error 'simulated scheduler read failure'
+    }
+    $blocked = $false
+    try { Assert-ReportTaskContext -Plan $plan } catch {
+        $blocked = $_.Exception.Message -like '*simulated scheduler read failure*'
+    }
+    Assert-Test $blocked 'A failed scheduler enumeration must stop context validation'
+}
+Assert-TestContext $plan $healthPlan $true 'Matching task paths were rejected'
+foreach ($field in $storage + 'reports_dir' + 'processing_dir') {
+    $changed = $healthPlan.PSObject.Copy()
+    $changed.$field = Join-Path $root "different-$field"
+    Assert-TestContext $plan $changed $false "Task context ignored $field"
+}
+$legacy = $healthPlan.PSObject.Copy()
+foreach ($field in $storage) { $legacy.PSObject.Properties.Remove($field) }
+Assert-TestContext $plan $legacy $true 'Previous health package rejected for shared config'
+Assert-TestContext $legacy $plan $true 'Previous package rejected when checking the other direction'
+$legacyMoved = $legacy.PSObject.Copy()
+$legacyMoved.reports_dir = Join-Path $root 'other-reports'
+Assert-TestContext $plan $legacyMoved $false 'Shared config masked a different previous output directory'
+$legacy.config_dir = Join-Path $root 'other-config'
+Assert-TestContext $plan $legacy $false 'Missing legacy paths accepted across configurations'
+$partial = $healthPlan.PSObject.Copy()
+$partial.PSObject.Properties.Remove('index_db_path')
+Assert-TestContext $plan $partial $false 'Incomplete current plan treated as a previous package'
+$partial = $healthPlan.PSObject.Copy()
+$partial.log_dir = ''
+Assert-TestContext $plan $partial $false 'An empty log directory was accepted'
+$same = $healthPlan.PSObject.Copy()
+$same.db_dir = $same.db_dir.ToUpperInvariant().Replace('/','\') + '\'
+Assert-TestContext $plan $same $true 'Windows path spelling changed the task context'
 $healthFields = (ConvertFrom-ReportTaskXml -Xml $healthPlan.xml).Fields
 Assert-Test ($healthFields['calendar_times'] -eq '11:00;23:00') ('Health trigger times: ' + $healthFields['calendar_times'])
 Assert-Test ($healthFields['/t:Task/t:Settings/t:StartWhenAvailable'] -eq 'true') 'Health task must catch up after a missed schedule'
@@ -250,6 +298,38 @@ $earlyMorning = $morning.Replace('12-06', '12-05')
 $lateMorning = $morning.Replace('12-06', '12-07')
 $lateEvening = $evening.Replace('12-06', '12-07')
 $pair = @($morning, $evening)
+foreach ($setting in 'RunOnlyIfIdle','RunOnlyIfNetworkAvailable') {
+    foreach ($value in 'false','0',' false ',' 0 ','true','1') {
+        $xml = $plan.xml.Replace('</Settings>', "<$setting>$value</$setting></Settings>")
+        $diff = @(Get-ReportTaskDifferences -Plan $plan -Xml $xml)
+        if ($value.Trim() -in 'false','0') {
+            Assert-Test ($diff.Count -eq 0) "Default $setting=$value changed the task"
+        } else {
+            Assert-Test ($diff.Count -eq 1 -and $diff[0].Field -ceq "/t:Task/t:Settings/t:$setting") "Missed $setting=$value"
+        }
+    }
+}
+foreach ($zero in 'PT0S','P0D','PT0H0M0S') {
+    $normal = $evening.Replace('</CalendarTrigger>', "<RandomDelay>$zero</RandomDelay></CalendarTrigger>")
+    Assert-Test (@(Compare-TestCalendars $pair @($normal, $morning)).Count -eq 0) "Zero delay $zero changed the schedule"
+}
+$delayed = $evening.Replace('</CalendarTrigger>', '<RandomDelay>PT15M</RandomDelay></CalendarTrigger>')
+$diff = @(Compare-TestCalendars $pair @($delayed, $morning))
+Assert-Test ($diff.Count -eq 1 -and $diff[0].Field -ceq 'calendar_signatures') 'Evening random delay missed'
+Assert-Test (@(Compare-TestCalendars @($delayed) @($delayed.Replace('PT15M','PT900S'))).Count -eq 0) 'Equivalent delays differ'
+$movedDelay = $morning.Replace('</CalendarTrigger>', '<RandomDelay>PT15M</RandomDelay></CalendarTrigger>')
+Assert-Test (@(Compare-TestCalendars @($morning,$delayed) @($evening,$movedDelay)).Count -eq 1) 'Delay lost its trigger'
+$duplicate = $delayed.Replace('<RandomDelay>', '<RandomDelay>PT0S</RandomDelay><RandomDelay>')
+$rejected = $false
+try { Compare-TestCalendars $pair @($morning,$duplicate) | Out-Null } catch { $rejected = $_.Exception.Message -eq 'TASK_RANDOM_DELAY_DUPLICATE' }
+Assert-Test $rejected 'An extra zero delay masked a later delay'
+foreach ($invalid in '', 'later') {
+    $rejected = $false
+    try { Compare-TestCalendars $pair @($morning,$delayed.Replace('PT15M',$invalid)) | Out-Null } catch {
+        $rejected = $_.Exception.GetBaseException() -is [FormatException]
+    }
+    Assert-Test $rejected 'Invalid random delay silently became a default'
+}
 $differences = @(Compare-TestCalendars $pair @($earlyMorning, $lateEvening))
 Assert-Test ($differences.Count -eq 1 -and $differences[0].Field -ceq 'calendar_dates' -and
     $differences[0].Actual -ceq '2026-12-05;2026-12-07' -and $differences[0].Expected -ceq '2026-12-06') 'An earlier morning masked a late evening'

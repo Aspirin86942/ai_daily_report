@@ -161,6 +161,32 @@ fn model_limits_have_the_same_readiness_in_config_task_and_request_planning() {
 }
 
 #[test]
+fn task_plan_reports_effective_storage_without_changing_identity_or_xml() {
+    let (_dir, config) = fixture();
+    let mut moved = config.clone();
+    let root = &config.paths.data_dir;
+    moved.paths.db_dir = root.join("other-db");
+    moved.paths.reports_dir = root.join("other-reports");
+    moved.paths.log_dir = root.join("other-logs");
+    moved.index_db_path = root.join("separate-index/scan_cache_v4.sqlite3");
+    for kind in ["daily", "health"] {
+        let plan = |cfg| operations::task_plan_kind(cfg, "S-1-5-21-123", now(), kind).unwrap();
+        let mut expected = plan(&config);
+        let actual = plan(&moved);
+        for (field, path) in [
+            ("db_dir", &moved.paths.db_dir),
+            ("reports_dir", &moved.paths.reports_dir),
+            ("log_dir", &moved.paths.log_dir),
+            ("index_db_path", &moved.index_db_path),
+        ] {
+            expected[field] = json!(ai_daily_report::infra::fs::display_path(path));
+            assert!(!path.exists());
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn task_plan_is_read_only_escapes_xml_and_uses_direct_rust_entry() {
     let (_dir, config) = fixture();
     let plan = operations::task_plan(&config, "S-1-5-21-123", now()).unwrap();
