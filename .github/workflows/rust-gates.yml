@@ -97,5 +97,5 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'report-bundle'
-          ./scripts/build_windows_release.ps1 -OutputDirectory $bundle -ReleaseVersion "ci-$env:GITHUB_RUN_ID" -PdfiumDirectory "$env:CARGO_TARGET_DIR/debug"
+          ./scripts/build_windows_release.ps1 -OutputDirectory $bundle -ReleaseVersion "ci-$env:GITHUB_RUN_ID"
           ./tests/windows_release.ps1 -BundleDirectory $bundle -OutputDirectory "$env:RUNNER_TEMP/report-bundle-tests"
