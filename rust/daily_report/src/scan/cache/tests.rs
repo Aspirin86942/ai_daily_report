@@ -614,6 +614,111 @@ fn pdf_negative_cache_requires_the_matching_native_parse_diagnostic() {
 }
 
 #[test]
+fn cached_pdf_extraction_requires_matching_text_or_complete_image_evidence() {
+    use daily_parsers::contract::OCR_RANGE_LABEL;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let image = || {
+        let mut item = parsed(dir, key("image"), "Page 2", true);
+        item.query.pdf_window.as_mut().unwrap().selected_pages = Some(vec![2]);
+        let mut observed = observation(&[1, 2], false);
+        observed.page_count = 2;
+        for page in observed.pages.observations.as_mut().unwrap() {
+            page.has_image = Some(true);
+        }
+        item.pdf_observation = Some(observed);
+        let audit = item.result.evidence_audit.as_mut().unwrap();
+        audit.read_ranges.as_mut().unwrap()[0].label = Some(OCR_RANGE_LABEL.into());
+        audit.content_units.as_mut().unwrap()[0].ranges[0].label = Some(OCR_RANGE_LABEL.into());
+        item
+    };
+    let valid = image();
+    let query = valid.query.clone();
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                parsed: vec![valid],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let hit = || {
+        open(dir)
+            .lookup([&query])
+            .unwrap()
+            .get(&query.key)
+            .is_some()
+    };
+    assert!(hit());
+    let mut missing = image();
+    let observed = missing.pdf_observation.as_mut().unwrap();
+    observed.pages.observations.as_mut().unwrap()[0].has_image = None;
+    let mut text = parsed(dir, query.key.clone(), "Page 2", true);
+    text.query = query.clone();
+    let mut native = image();
+    native.query.pdf_window.as_mut().unwrap().selected_pages = None;
+    let mut partial = image();
+    partial.query.pdf_window.as_mut().unwrap().max_pages = 2;
+    partial.pdf_observation.as_mut().unwrap().page_count = 3;
+    let mut outside = image();
+    outside.query.pdf_window.as_mut().unwrap().selected_pages = Some(vec![2, 3]);
+    for (case, item) in [
+        ("missing image evidence", missing),
+        ("text in an image request", text),
+        ("no text in a native result", native),
+        ("incomplete document", partial),
+        ("unreported selection past the last page", outside),
+    ] {
+        assert_eq!(
+            EncodedEntry::parsed(item).err().expect(case).code,
+            "SCAN_CACHE_INVALID"
+        );
+    }
+    let db = direct(dir);
+    let (payload, backend, content_hash, source_hash): (Vec<u8>, String, String, String) = db
+        .query_row(
+            "SELECT payload,parser_backend,content_sha256,source_sha256 FROM parse_cache",
+            [],
+            |row| row.try_into(),
+        )
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let mut replace = |image_present| {
+        record["observation"]["pages"]["observations"][0]["has_image"] =
+            serde_json::json!(image_present);
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let sha = super::records::entry_hash(
+            b"parse",
+            &query.key,
+            &[
+                &bytes,
+                backend.as_bytes(),
+                content_hash.as_bytes(),
+                source_hash.as_bytes(),
+            ],
+        );
+        db.execute(
+            "UPDATE parse_cache SET payload=?,record_sha256=?",
+            rusqlite::params![bytes, sha],
+        )
+        .unwrap();
+    };
+    replace(false);
+    assert!(!hit());
+    replace(true);
+    assert!(hit());
+    let negative = CachedNegative {
+        query: query.clone(),
+        evidence: PdfNegative::NoText(image().pdf_observation.unwrap()),
+    };
+    assert_eq!(
+        EncodedEntry::negative(negative).err().unwrap().code,
+        "SCAN_CACHE_INVALID"
+    );
+}
+
+#[test]
 fn rejects_incomplete_observations_bad_ranges_and_unverified_references_atomically() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

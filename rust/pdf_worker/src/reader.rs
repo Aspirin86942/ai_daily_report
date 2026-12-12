@@ -24,10 +24,9 @@ pub(super) struct PdfReader {
     program_dir: std::path::PathBuf,
 }
 
-#[derive(Default)]
 struct Inspection {
     page_count: Option<u64>,
-    observations: Vec<PdfPageObservation>,
+    audit: PdfPageAudit,
     document_opens: u8,
     page_reads: u64,
 }
@@ -47,7 +46,16 @@ impl PdfReader {
     }
 
     pub(super) fn inspect_and_extract(&self, request: &InspectAndExtract) -> PdfResponse {
-        let mut inspection = Inspection::default();
+        let mut inspection = Inspection {
+            page_count: None,
+            audit: PdfPageAudit {
+                policy_version: request.policy_version.clone(),
+                checked_pages: Vec::new(),
+                observations: Some(Vec::new()),
+            },
+            document_opens: 0,
+            page_reads: 0,
+        };
         let started = Instant::now();
         let result = request
             .validate()
@@ -65,21 +73,13 @@ impl PdfReader {
                 (status, None, Some(diagnostic))
             }
         };
-        let examined = inspection.observations.len() as u64;
+        let examined = inspection.audit.checked_pages.len() as u64;
         PdfResponse {
             classification: ClassifyResult {
                 status,
                 page_count: inspection.page_count,
                 result_examined_pages: inspection.page_count.map(|_| examined),
-                page_audit: inspection.page_count.map(|_| PdfPageAudit {
-                    policy_version: request.policy_version.clone(),
-                    checked_pages: inspection
-                        .observations
-                        .iter()
-                        .map(|page| page.page)
-                        .collect(),
-                    observations: Some(inspection.observations),
-                }),
+                page_audit: inspection.page_count.map(|_| inspection.audit),
                 diagnostic,
             },
             extraction,
@@ -111,7 +111,6 @@ impl PdfReader {
         if let Err(error) = source.verify(request, deadline) {
             // The observations cannot be attributed to the requested source.
             inspection.page_count = None;
-            inspection.observations.clear();
             return Err(error);
         }
         match result {
@@ -154,7 +153,10 @@ impl PdfReader {
             }
             drop(text);
             state.check()?;
-            inspection.observations.push(PdfPageObservation {
+            let audit = &mut inspection.audit;
+            audit.checked_pages.push(number);
+            let observations = audit.observations.get_or_insert_default();
+            observations.push(PdfPageObservation {
                 page: number,
                 has_text,
                 has_image,
@@ -183,11 +185,7 @@ impl PdfReader {
         if matches!(
             request.parse.parser_limits,
             ParserLimits::PdfImageOcr { .. }
-        ) && (inspection.observations.len() as u64 != count
-            || !inspection
-                .observations
-                .iter()
-                .all(|page| !page.has_text && page.has_image == Some(true)))
+        ) && !inspection.audit.all_pages_are_images(count)
         {
             return Ok((
                 status,

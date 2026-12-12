@@ -91,6 +91,9 @@ impl PdfObservation {
 
 impl PdfNegative {
     fn valid_for(&self, window: &PdfWindow) -> bool {
+        if window.selected_pages.is_some() {
+            return false;
+        }
         match self {
             Self::NoText(observation) => {
                 matches!(observation.classified_text_page(window), Ok(None))
@@ -158,9 +161,17 @@ impl ParsePayload {
                 let Ok(first_text) = observation.classified_text_page(window) else {
                     return false;
                 };
-                let pages = window.extraction_pages(observation.page_count, first_text);
-                let label = first_text.is_none().then_some(OCR_RANGE_LABEL);
-                validate_extraction_ranges(audit, &pages, observation.page_count, label).is_ok()
+                let count = observation.page_count;
+                let label = match (&window.selected_pages, first_text) {
+                    (None, Some(_)) => None,
+                    (Some(_), None) if observation.pages.all_pages_are_images(count) => {
+                        Some(OCR_RANGE_LABEL)
+                    }
+                    _ => return false,
+                };
+                let pages = window.extraction_pages(count, first_text);
+                pages.iter().all(|&page| page <= count)
+                    && validate_extraction_ranges(audit, &pages, count, label).is_ok()
             }
             _ => false,
         }
