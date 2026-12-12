@@ -22,12 +22,8 @@ pub(in crate::office) struct XlsxBudget {
 #[derive(Debug)]
 pub(in crate::office) struct PreviewSheet {
     pub(super) name: String,
-    pub(super) rows: Vec<Vec<String>>,
+    pub(super) rows: Vec<SampleRow<String>>,
     pub(super) columns: Vec<usize>,
-    pub(super) row_numbers: Vec<u64>,
-    pub(super) breaks: Vec<usize>,
-    pub(super) total_rows: BTreeSet<u64>,
-    pub(super) formula_rows: BTreeSet<u64>,
     pub(super) priority: u8,
     pub(super) truncated: bool,
 }
@@ -312,11 +308,13 @@ fn field_priority(value: &str) -> u8 {
     }
 }
 
-struct SampleRow {
-    number: u64,
-    cells: Vec<(usize, String)>,
-    formula: bool,
-    total: bool,
+#[derive(Debug)]
+pub(super) struct SampleRow<T> {
+    pub number: u64,
+    pub cells: Vec<T>,
+    pub formula: bool,
+    pub total: bool,
+    pub gap_before: bool,
 }
 
 // Keep the first structural rows, then source-marked totals/exceptions, then ordinary rows.
@@ -324,7 +322,7 @@ struct SampleRow {
 pub(in crate::office) struct SheetSample {
     name: String,
     limit: usize,
-    rows: BTreeMap<(u8, u64), SampleRow>,
+    rows: BTreeMap<(u8, u64), SampleRow<(usize, String)>>,
     gaps: Vec<u64>,
     seen: usize,
     priority: u8,
@@ -419,6 +417,7 @@ impl SheetSample {
                 cells: cells.into_iter().map(|(col, v)| (col, v.into())).collect(),
                 formula,
                 total: sum,
+                gap_before: false,
             },
         );
     }
@@ -461,11 +460,7 @@ impl SheetSample {
             name: self.name,
             truncated,
             columns,
-            rows: Vec::new(),
-            row_numbers: Vec::new(),
-            breaks: Vec::new(),
-            total_rows: BTreeSet::new(),
-            formula_rows: BTreeSet::new(),
+            rows: Vec::with_capacity(rows.len()),
         };
         let mut gaps = self.gaps.into_iter().peekable();
         for row in rows {
@@ -479,18 +474,17 @@ impl SheetSample {
                 sheet.truncated = true;
                 continue;
             }
-            if row.total {
-                sheet.total_rows.insert(row.number);
+            let mut gap_before = false;
+            while gaps.next_if(|&n| n < row.number).is_some() {
+                gap_before = true;
             }
-            if row.formula {
-                sheet.formula_rows.insert(row.number);
-            }
-            if gaps.peek().is_some_and(|&n| n < row.number) {
-                sheet.breaks.push(sheet.rows.len());
-                while gaps.next_if(|&n| n < row.number).is_some() {}
-            }
-            sheet.rows.push(values);
-            sheet.row_numbers.push(row.number);
+            sheet.rows.push(SampleRow {
+                number: row.number,
+                cells: values,
+                formula: row.formula,
+                total: row.total,
+                gap_before,
+            });
         }
         sheet
     }

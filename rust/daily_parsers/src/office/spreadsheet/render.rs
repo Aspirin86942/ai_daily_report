@@ -225,30 +225,23 @@ fn prepare_sheets(
 ) -> Vec<PreparedSheet> {
     let mut prepared = Vec::new();
     for mut sheet in sheets {
-        let mut start = 0;
-        for (part, end) in sheet
-            .breaks
-            .into_iter()
-            .chain([sheet.rows.len()])
-            .enumerate()
-        {
-            let offset = std::mem::replace(&mut start, end);
-            let rows = &mut sheet.rows[offset..end];
+        if sheet.rows.is_empty() {
+            *truncated |= Instant::now() >= prepare_until;
+        }
+        for rows in sheet.rows.chunk_by_mut(|_, next| !next.gap_before) {
             if Instant::now() >= prepare_until {
                 *truncated = true;
                 return prepared;
             }
-            if rows.is_empty() {
-                continue;
-            }
+            let first_part = !rows[0].gap_before;
             let heading = format!("## Sheet: {}", escape_markdown_cell(sheet.name.clone()));
             let col_count = sheet.columns.len();
             let positioned = sheet.columns.last().is_some_and(|col| *col > 12)
                 || !sheet.columns.iter().copied().eq(1..=col_count);
-            let header_index = rows.iter().position(|row| is_header_row(row));
-            let implicit_header = (part == 0 && rows.len() > 1)
-                .then(|| usize::from(rows[0].iter().any(|cell| unit(cell))));
-            let labels = &rows[header_index.unwrap_or(0)];
+            let header_index = rows.iter().position(|row| is_header_row(&row.cells));
+            let implicit_header = (first_part && rows.len() > 1)
+                .then(|| usize::from(rows[0].cells.iter().any(|cell| unit(cell))));
+            let labels = &rows[header_index.unwrap_or(0)].cells;
             let identity_columns: Vec<_> = labels
                 .iter()
                 .enumerate()
@@ -271,12 +264,11 @@ fn prepare_sheets(
                     *truncated = true;
                     break;
                 }
-                let mut cells = std::mem::take(row);
-                let number = sheet.row_numbers[offset + index];
-                let metadata = part == 0 && header_index.is_some_and(|header| index < header);
+                let mut cells = std::mem::take(&mut row.cells);
+                let metadata = first_part && header_index.is_some_and(|header| index < header);
                 let (line, ranges) = render_row(
                     &sheet.name,
-                    number,
+                    row.number,
                     &sheet.columns,
                     &columns,
                     metadata,
@@ -286,7 +278,7 @@ fn prepare_sheets(
                     builder.read(range.clone());
                 }
                 let unit_line = cells.iter().any(|c| unit(c));
-                let formula_padding = sheet.formula_rows.contains(&number)
+                let formula_padding = row.formula
                     && !identity_columns.is_empty()
                     && identity_columns.iter().all(|column| {
                         cells
@@ -303,7 +295,7 @@ fn prepare_sheets(
                     ContentUnitKind::Unit
                 } else if is_header_row(&cells) || metadata || implicit_header == Some(index) {
                     ContentUnitKind::TableHeader
-                } else if cells.iter().any(|c| total(c)) || sheet.total_rows.contains(&number) {
+                } else if row.total || cells.iter().any(|c| total(c)) {
                     ContentUnitKind::Total
                 } else {
                     ContentUnitKind::TableRow
@@ -475,6 +467,45 @@ fn write_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaps_do_not_shift_physical_rows_or_promote_the_first_survivor() {
+        let mut sample = crate::office::spreadsheet::SheetSample::new("表", 8);
+        sample.gap(1);
+        sample.observe(2, vec![(1, "甲"), (26, "10")], false, false);
+        sample.observe(3, vec![(26, "10")], true, true);
+        sample.gap(4);
+        sample.observe(5, vec![(1, "姓名"), (26, "金额")], false, false);
+        sample.observe(6, vec![(26, "0")], true, false);
+        sample.observe(7, vec![(1, "乙"), (26, "18")], false, false);
+        let sheet = sample.finish(2, 16);
+        assert!(sheet.truncated);
+        let mut builder = AuditTextBuilder::new(4096, "xlsx");
+        let mut limited = false;
+        let parts = prepare_sheets(
+            vec![sheet],
+            &mut builder,
+            Instant::now() + std::time::Duration::from_secs(5),
+            &mut limited,
+        );
+        assert!(!limited);
+        assert_eq!(parts.len(), 2);
+        let rows: Vec<_> = parts
+            .iter()
+            .flat_map(|(_, rows, _)| rows)
+            .map(|r| (r.ranges[0].start, r.kind))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (2, ContentUnitKind::TableRow),
+                (3, ContentUnitKind::Total),
+                (5, ContentUnitKind::TableHeader),
+                (6, ContentUnitKind::Placeholder),
+                (7, ContentUnitKind::TableRow),
+            ]
+        );
+    }
 
     #[test]
     fn expired_selection_does_not_expand_fields_or_claim_complete_coverage() {
