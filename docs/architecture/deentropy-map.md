@@ -2,6 +2,8 @@
 
 ## 当前产品与代码入口
 
+2026-12-12 源码基准为 `eb737e7d`。本页描述隔离分支的实现，正式运行包及切换记录见[当前运行与验收状态](../current-state.md)。[本轮任务池](deentropy-progress.md)记录已处理的重复、验收证据和需要产品决定的边界。
+
 用户通过 Windows 命令行或计划任务生成个人日报，在 Markdown 正文中查看事项、在独立附件中查看原文与范围。交互契约是 CLI 参数、退出码、JSON 与模板。本仓库的运行入口见 [main.rs](../../rust/daily_report/src/main.rs)，历史部署以[运行状态记录](../current-state.md)为准。
 
 ```mermaid
@@ -20,6 +22,12 @@ flowchart LR
     Publish --> Store
     CLI --> Read["search / health / maintenance"]
     Read --> Store
+    CLI --> Ops["operations · 自检、任务定义与运行日志"]
+    Ops --> Run
+    Run --> Access["evidence · 来源权限"]
+    Publish --> Access
+    Access --> Config["config · 初始及当前配置"]
+    Freeze --> Quota["processing_cache · 配额与锁"]
 ```
 
 箭头表示主要调用或协议依赖。上图省略了同一进程内的工具函数。三个 Cargo 包之间只有两个产品包依赖共享解析库。扫描器启动配套 PDF 子进程，两者通过有版本号的消息通信。[Cargo 工作区](../../rust/Cargo.toml) · [PDF 协议](../../rust/daily_parsers/src/pdf_wire.rs)
@@ -28,14 +36,46 @@ flowchart LR
 | --- | --- | --- |
 | 输入、配置与身份 | `cli` 解析参数，`config` 合并默认值、指定配置和环境变量。`AppConfig::personal_scan` 判定个人模式，`Recovery` 定义个人工作时限、收尾时限和报告锁等待，`scan::config` 生成解析配置 | 配置与恢复指纹由固定样本验证。程序和解析器分别定义身份输入，共用文件校验与哈希规则。解析器变更需配套构建工作进程 |
 | 扫描与解析 | `scan` 调度、分配摘录、记录遗漏并写缓存。`daily_parsers` 定义各格式的提取、范围和持久标签。`pdf_worker` 管理 PDFium | `PdfPageAudit` 核对计划内的页码和首个文字页。协议和缓存分别验证中断与完整性。61 个持久标签按历史样本双向验证 |
-| 权限与外部服务 | `evidence` 判定材料使用范围，`run` 在发送和发布前复核。`Llm::verified_token_limits` 提供容量信息，`model::plan` 计算请求预算，`model::transport` 执行网络请求 | 配置状态、任务计划和请求准入共用容量定义。预览、已发请求、结果未知和权限变化均有独立测试 |
+| 权限与外部服务 | `evidence` 判定材料使用范围，`run` 在发送前和生成报告时复核，`publish` 在待发布的详版报告首次写出时再次核验。`Llm::verified_token_limits` 提供容量信息，`model::plan` 计算请求预算，`model::transport` 执行网络请求 | 配置状态、任务计划和请求准入共用容量定义。预览、已发请求、结果未知和权限变化均有独立测试 |
 | 运行与恢复 | `run::personal` 编排冻结输入 v5、v6、v7。`model::personal::step` 选择历史提示词和精简规则，`model::runner` 执行计划。`store` 持久化运行阶段与调用，`snapshots` 拥有快照文件名 | 恢复使用保存的输入和调用台账。已落库待发布的运行优先恢复，历史提示词、正文和附件均有字节校验 |
-| 表现与检索 | `reports` 验证报告内容并渲染模板（`active_template!` 单点嵌入活动模板），`publish` 协调附件和正文，`search/{types,extract,render,attachment}` 建立可重建索引 | `reports` 不依赖 `scan`，`publish` 不依赖 `processing_cache`；历史模板与提示词按版本回放，搜索消费发布的文本与范围 |
+| 表现与检索 | `reports` 验证报告内容并渲染模板（`active_template!` 单点嵌入活动模板），`publish` 协调附件和正文，`search::refresh` 编排同步与重建，`search::storage` 维护索引结构和读写 | `reports` 不依赖 `scan`，`publish` 不依赖 `processing_cache`。历史模板与提示词按版本回放，搜索消费发布的文本与范围 |
 | 数据与并发 | `store` 拥有报告库，`store::queries` 拥有恢复、健康和回滚共用的待处理条件。`scan::cache` 拥有扫描索引，`processing_cache` 拥有临时配额账本、快照目录与处理锁 | 数据库事务、报告字节锁、健康文件独占锁和不可变文件各有自己的生存期。[状态载体与路径](#当前状态所有权) |
 | 错误、日志与运维 | `ReportError` 保留对外错误码，`model` 管理请求重试，`health` 汇总诊断，`operations` 生成任务定义和日志，`main` 返回退出码 0、1、2 或 3 | PowerShell 比对 Windows 任务的动作与各个触发器，调度替身验证与计划不符的情形 |
 | 测试、构建与历史工具 | Cargo 声明产品入口与依赖。PowerShell 脚本负责打包、校验与任务运维。Python 工具负责构建身份、合成材料和历史文件维护 | 架构检查读取实际编译目标与源码。历史压缩的清单扫描、回退预检及实际处理共用批次计数。去重按组检查 |
 
 模板拥有日报的可见版式。仓库中的 `.archify` 保存有日期的架构图，`outputs` 和受版本管理的 `.artifacts` 保存历史资料。当前产品、离线验收工具及历史资料按各自入口核对。[任务池](deentropy-progress.md)记录已核实的重复与治理结果，[决策记录](deentropy-adr.md)说明兼容边界与待确认事项。
+
+### 现役技术方案
+
+| 范围 | 选用技术 | 权威定义 |
+| --- | --- | --- |
+| 命令与显示 | `clap` 解析命令，`serde` 处理数据格式，`MiniJinja` 渲染模板 | `cli`、`reports` 和 `templates/` |
+| 配置与时间 | `serde-saphyr` 读取 YAML，`chrono` 处理上海日期和 UTC 窗口 | `config`、`types` 和 `scan::config` |
+| 解析与并发 | `rayon` 调度并行工作，文本和 Office 在主进程内解析，PDFium 在独立进程中运行 | [按格式列出的解析器与执行通道](../scanner-backends.md)、`rust/daily_parsers/src/pdf_wire.rs` |
+| 状态与检索 | `rusqlite` 管理 SQLite 事务，FTS5 提供全文索引，SHA-256 核对文件和冻结内容 | `store`、`search`、`scan::cache`、`snapshots` 与 `infra::json` |
+| 模型通信 | `reqwest` 执行请求，传输层返回响应或明确的失败类型。业务层决定重试、复用和记账 | `model::transport`、`model::runner`、`store::calls` |
+| 构建与运行 | Cargo 配套编译，PowerShell 打包和管理 Windows 任务，Python 用于离线验收与历史维护 | [工作区清单](../../rust/Cargo.toml)、[构建输入](../../rust/build-inputs.json)和[持续集成检查](../../.github/workflows/rust-gates.yml) |
+
+### 按业务变化分配工作
+
+工作区有三个 Rust 包，命令行和计划任务共用日报程序。界面包括命令帮助、终端输出、JSON 和 Markdown 模板。没有独立的网页或桌面组件库。下表的路径相对 `rust/daily_report/src`，跨包路径从仓库根目录起算。右列给出可独立验证的测试入口。
+
+| 修改目标 | 主要写入范围与交互契约 | 直接验证 |
+| --- | --- | --- |
+| 命令、显示与模板 | `cli.rs` 与 `main.rs` 负责参数、错误输出和退出码。`reports` 负责报告格式，`templates/` 负责版式。现役模板清单与历史模板字节独立校验 | `cli_runtime`、`templates`、`v2_frozen_replay` |
+| 日报与恢复 | `run_report` 和 `run_daily` 指向同一函数。`run/personal/input.rs` 识别冻结版本、核对入选材料。历史输入 v5、v6、v7 的配对见 [ADR-045](deentropy-adr.md) | `personal_scan`、`personal_pipeline`、`state_recovery` |
+| 外部模型与权限 | `model/plan.rs` 维护计划版本和容量。`model/runner.rs` 复用校验过的字节，`run/personal/transport.rs` 只接收匹配的材料。`evidence.rs` 复核访问权限，`store/calls.rs` 保存调用状态 | `personal_scan`、`detailed_personal_model`、`personal_model`、`maintenance` |
+| 配置与凭据 | `config/load.rs` 处理来源及覆盖顺序，`config/schema.rs` 定义类型，`config/validate.rs` 校验设置与恢复指纹。示例只表达可公开的配置。诊断输出验证凭据不会泄漏 | `config_defaults`、`cli_config`、`operations` |
+| 文件发现与解析 | `rust/daily_parsers` 定义格式、页审计、执行通道和 PDF 帧。`rust/pdf_worker` 管理文档句柄。`scan/parse.rs` 同时将有效单文件超时用于执行和缓存身份 | `discovery`、`office`、`pdf_stdio`、`scan::tests` |
+| 调度、缓存与快照 | `scan/scheduler.rs` 负责当次预算。`scan/cache` 校验记录和引用，`scan/snapshot.rs` 复核顺序与预算。缓存记录可重建，已冻结的报告输入按原始字节恢复 | `scan::cache::tests`、`personal_cache` |
+| 报告库与发布 | `store` 在事务内持有运行、调用和正式版本指针。`publish.rs` 负责附件先行、正文替换、冲突保护和修复 | `publication`、`personal_retirement`、`v2_app_boundaries` |
+| 检索与维护 | `store/core.rs` 定义报告库的检索触发器。`search/storage.rs` 管理独立索引及重建视图。`maintenance` 保护跨代引用 | `search`、`maintenance`、`state_recovery` |
+| 时间、文件与锁 | `types.rs` 定义时区与文件名，`infra` 负责路径、哈希、SQLite 打开策略和首字节报告锁。`health.rs` 保留与 PowerShell 互斥的健康文件锁 | `infra::locking`、`health`、`health_persistence` |
+| 错误、重试和可观测性 | `ReportError` 保留错误码，`model/runner.rs` 区分通信失败、输出错误和已有响应，`operations` 与 `health` 分开记录调度、健康和通知结果 | `scheduled_log`、`cli_runtime`、`windows_health_notify.ps1` |
+| Windows 任务与回滚 | `operations/task_plan.rs` 生成计划，`scripts/daily_task_common.ps1` 解析一次读回，`scripts/kernel_task_rollback.ps1` 在两个时点独立核验 | `windows_operations.ps1`、`windows_daily_scan.ps1`、`personal_operations.ps1`、`windows_kernel_rollback.ps1` |
+| 构建和离线工具 | `rust/build-inputs.json` 定义受支持的目标与固定输入，`scripts/build_windows_release.ps1` 构建配套程序。Python 负责合成验收、构建身份和历史维护测试 | `architecture_contracts`、`bundle_acceptance`、`windows_release.ps1`、`tests/test_*.py` |
+
+并行开发时按表中的状态归属划分写入范围。涉及共享格式时，先约定字段、合法状态及兼容样本，由一处提交定义，生产者和消费者分别验证。修改解析器身份输入后，使用同一条 Cargo 命令构建主程序和 PDF 工作进程，再执行依赖进程握手的测试。每个工作树使用独立的构建目录、合成配置、数据库与输出目录。
 
 ### 当前状态所有权
 
@@ -51,7 +91,17 @@ flowchart LR
 
 ### 如何复核当前依赖图
 
-2026-12-06 的四个编译目标共 156 个节点，目标内有 626 条直接依赖，循环为 0。另有 51 条对工作区库目标的显式引用，其中 11 条为日报程序引用同包的库，40 条跨包。图中的每条依赖均附源码位置。四项决议实施后，生产 Rust 源码为 134 个文件、31,793 行。[最新验收记录](deentropy-progress.md#离线验收记录)
+2026-12-12 按编译目标统计的结果如下。目标内依赖按调用方与被引用节点去重，导出的每条边带有源码位置。跨目标引用含同包程序引用自身库的 11 条及跨包的 40 条。
+
+| 编译入口 | 子模块和根定义节点 | 目标内直接依赖 | 跨目标显式引用 | 循环 |
+| --- | ---: | ---: | ---: | ---: |
+| `daily_parsers/src/lib.rs` | 40 | 111 | 0 | 0 |
+| `daily_report/src/lib.rs` | 94 | 479 | 24 | 0 |
+| `daily_report/src/main.rs` | 9 | 13 | 13 | 0 |
+| `pdf_worker/src/main.rs` | 13 | 23 | 14 | 0 |
+| **合计** | **156** | **626** | **51** | **0** |
+
+与 `d81cdaf8` 逐边比对，`run::personal::transport` 已移除对 `model::plan` 的依赖，`store::reports` 新增对 `store::calls` 的依赖以共用中断状态更新。其余目标内依赖保持一致。生产 Rust 源码共 134 个文件、31,797 行。[验收记录](deentropy-progress.md)
 
 架构检查通过离线 `cargo metadata` 取得工作区产品目标及其库或可执行程序类型，并与批准入口逐项比较。新建 `src/bin/*.rs` 或通过清单指定其他入口，会在测试中显示具体路径。自定义文件名的可执行入口同样按入口层检查。新增模块直接在已有产品入口的语法树中发现。
 
