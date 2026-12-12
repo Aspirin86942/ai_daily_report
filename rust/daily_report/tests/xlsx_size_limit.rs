@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     fs::{self, File, FileTimes},
-    io::Write,
+    io::{self, Cursor, Read, Seek, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
@@ -27,74 +27,30 @@ const CASES: [(&str, usize); 3] = [
     ("above.xlsx", LIMIT + 1),
 ];
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
-        }
-    }
-    crc
+fn padded_workbook<W: Write + Seek>(writer: W, padding: u64) -> W {
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+    let original = include_bytes!("fixtures/personal-headings.xlsx");
+    let mut workbook = ZipWriter::new(writer);
+    workbook
+        .merge_archive(ZipArchive::new(Cursor::new(original)).unwrap())
+        .unwrap();
+    // The workbook declares application/xml for extra XML parts. Store a valid
+    // XML part with trailing whitespace so every byte is inside the ZIP package.
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    workbook
+        .start_file("customXml/size-fixture.xml", stored)
+        .unwrap();
+    workbook.write_all(b"<padding/>").unwrap();
+    io::copy(&mut io::repeat(b' ').take(padding), &mut workbook).unwrap();
+    workbook.finish().unwrap()
 }
 
 fn write_workbook(file: &mut File, size: usize) {
-    static SPACE_CHUNK: [u8; 65_536] = [b' '; 65_536];
-    let original = include_bytes!("fixtures/personal-headings.xlsx");
-    let eocd_start = original.len() - 22;
-    let mut end = original[eocd_start..].to_vec();
-    assert_eq!(&end[..4], b"PK\x05\x06");
-    assert_eq!(&end[20..22], &[0, 0]);
-    let directory = u32::from_le_bytes(end[16..20].try_into().unwrap()) as usize;
-    let records = u16::from_le_bytes(end[10..12].try_into().unwrap()) + 1;
-    let directory_len = eocd_start - directory;
-
-    // The workbook declares application/xml for extra XML parts. Store a valid
-    // XML part with trailing whitespace so every byte is inside the ZIP package.
-    let name = b"customXml/size-fixture.xml";
-    let mut local = [0; 30];
-    let mut central = [0; 46];
-    let payload_len = size - original.len() - local.len() - central.len() - 2 * name.len();
-    let tag = b"<padding/>";
-    let mut crc = crc32_update(!0u32, tag);
-    let mut remaining = payload_len - tag.len();
-    while remaining > 0 {
-        let len = remaining.min(SPACE_CHUNK.len());
-        crc = crc32_update(crc, &SPACE_CHUNK[..len]);
-        remaining -= len;
-    }
-    crc ^= !0u32;
-
-    local[..4].copy_from_slice(b"PK\x03\x04");
-    local[4..6].copy_from_slice(&20u16.to_le_bytes());
-    local[12..14].copy_from_slice(&0x21u16.to_le_bytes());
-    local[14..18].copy_from_slice(&crc.to_le_bytes());
-    let stored_size = (payload_len as u32).to_le_bytes();
-    local[18..22].copy_from_slice(&stored_size);
-    local[22..26].copy_from_slice(&stored_size);
-    local[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
-
-    central[..4].copy_from_slice(b"PK\x01\x02");
-    central[4..6].copy_from_slice(&20u16.to_le_bytes());
-    central[6..32].copy_from_slice(&local[4..30]);
-    central[42..46].copy_from_slice(&(directory as u32).to_le_bytes());
-    let new_directory = directory + local.len() + name.len() + payload_len;
-    let new_directory_len = directory_len + central.len() + name.len();
-    end[8..10].copy_from_slice(&records.to_le_bytes());
-    end[10..12].copy_from_slice(&records.to_le_bytes());
-    end[12..16].copy_from_slice(&(new_directory_len as u32).to_le_bytes());
-    end[16..20].copy_from_slice(&(new_directory as u32).to_le_bytes());
-    for chunk in [&original[..directory], &local, name, tag] {
-        file.write_all(chunk).unwrap();
-    }
-    let mut remaining = payload_len - tag.len();
-    while remaining > 0 {
-        let len = remaining.min(SPACE_CHUNK.len());
-        file.write_all(&SPACE_CHUNK[..len]).unwrap();
-        remaining -= len;
-    }
-    for chunk in [&original[directory..eocd_start], &central, name, &end] {
-        file.write_all(chunk).unwrap();
-    }
+    let overhead = padded_workbook(Cursor::new(Vec::new()), 0)
+        .into_inner()
+        .len();
+    padded_workbook(&mut *file, (size - overhead) as u64);
     assert_eq!(file.metadata().unwrap().len(), size as u64);
 }
 
