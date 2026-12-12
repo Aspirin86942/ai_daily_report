@@ -65,12 +65,17 @@ fn partial_walk_retains_verified_files_and_records_the_unvisited_scope() {
     .unwrap();
     assert_eq!(result.files.len(), 1);
     assert_eq!(root, fs::canonicalize(temp.path()).unwrap());
-    assert!(readable_under_resolved_root(&file, &root));
-    assert!(!readable_under_resolved_root(&file, Path::new("")));
+    assert!(result.files[0].still_at_discovered_path(&root));
+    assert!(!result.files[0].still_at_discovered_path(Path::new("")));
     let other = tempfile::tempdir().unwrap();
     let outside = other.path().join("report.md");
     fs::write(&outside, "blocked").unwrap();
-    assert!(!readable_under_resolved_root(&outside, &root));
+    assert!(resolved_candidate(&outside, &root).is_none());
+    let mut reassigned = result.files[0].clone();
+    let sibling = temp.path().join("other.md");
+    fs::copy(&file, &sibling).unwrap();
+    reassigned.path = contract_path_string(&sibling);
+    assert!(!reassigned.still_at_discovered_path(&root));
     assert_eq!(result.issues.len(), 1);
     assert_eq!(result.issues[0].kind, DiscoveryIssueKind::Budget);
 }

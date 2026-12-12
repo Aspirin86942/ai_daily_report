@@ -24,7 +24,7 @@ fn request(root: &std::path::Path) -> DiscoveryRequest {
 #[cfg(any(windows, unix))]
 #[test]
 fn discovered_root_is_not_reassigned_when_a_parent_link_changes() {
-    use daily_parsers::discovery::{discover_with_root_until, readable_under_resolved_root};
+    use daily_parsers::discovery::discover_with_root_until;
     let dir = tempfile::tempdir().unwrap();
     let logical = dir.path().join("work");
     let other = dir.path().join("elsewhere");
@@ -34,10 +34,10 @@ fn discovered_root_is_not_reassigned_when_a_parent_link_changes() {
     let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let (report, resolved) = discover_with_root_until(&request(&logical), stop).unwrap();
     assert_eq!(report.files.len(), 1);
-    let file = logical.join("entry.md");
-    assert!(readable_under_resolved_root(&file, &resolved));
+    let file = &report.files[0];
+    assert!(file.still_at_discovered_path(&resolved));
     fs::rename(&logical, dir.path().join("prior")).unwrap();
-    assert!(!readable_under_resolved_root(&file, &resolved));
+    assert!(!file.still_at_discovered_path(&resolved));
     #[cfg(unix)]
     std::os::unix::fs::symlink(&other, &logical).unwrap();
     #[cfg(windows)]
@@ -45,7 +45,35 @@ fn discovered_root_is_not_reassigned_when_a_parent_link_changes() {
         assert_eq!(error.raw_os_error(), Some(1314));
         return;
     }
-    assert!(!readable_under_resolved_root(&file, &resolved));
+    assert!(!file.still_at_discovered_path(&resolved));
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn same_size_and_time_under_an_excluded_directory_cannot_replace_an_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["source/entry.md", ".git/entry.md"] {
+        write_at(root, name, "2026-10-11T02:00:00Z");
+    }
+    let report = discover_files_with_diagnostics(&request(root)).unwrap();
+    assert_eq!(report.files.len(), 1);
+    let actual = root.canonicalize().unwrap();
+    let source = root.join("source");
+    fs::rename(&source, root.join("prior")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join(".git"), &source).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(root.join(".git"), &source) {
+        assert_eq!(error.raw_os_error(), Some(1314));
+        return;
+    }
+    let file = &report.files[0];
+    assert!(std::path::Path::new(&file.path)
+        .canonicalize()
+        .unwrap()
+        .starts_with(&actual));
+    assert!(!file.still_at_discovered_path(&actual));
 }
 
 fn write_at(root: &std::path::Path, name: &str, timestamp: &str) {

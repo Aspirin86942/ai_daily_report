@@ -21,16 +21,29 @@ pub use filter::{
 
 /// Metadata-only recheck before opening an admitted source's data stream.
 pub fn local_candidate_is_readable(path: &Path, root: &Path) -> bool {
-    fs::canonicalize(root).is_ok_and(|root| readable_under_resolved_root(path, &root))
+    fs::canonicalize(root).is_ok_and(|root| resolved_candidate(path, &root).is_some())
 }
 
-pub fn readable_under_resolved_root(path: &Path, resolved_root: &Path) -> bool {
-    resolved_root.is_absolute()
-        && matches!(
+fn resolved_candidate(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute()
+        || !matches!(
             access::inspect(path),
             Ok(EntryAccess::Local | EntryAccess::LocalCloud)
         )
-        && fs::canonicalize(path).is_ok_and(|path| path.starts_with(resolved_root))
+    {
+        return None;
+    }
+    fs::canonicalize(path)
+        .ok()
+        .filter(|path| path.starts_with(root))
+}
+
+impl DiscoveredFileOut {
+    pub fn still_at_discovered_path(&self, resolved_root: &Path) -> bool {
+        resolved_candidate(Path::new(&self.path), resolved_root).is_some_and(|actual| {
+            self.file_identity == bootstrap_file_identity_from_text(&contract_path_string(&actual))
+        })
+    }
 }
 
 pub fn discover_files_with_diagnostics(request: &DiscoveryRequest) -> io::Result<DiscoveryReport> {
