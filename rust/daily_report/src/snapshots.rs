@@ -5,10 +5,10 @@ use crate::infra::json::{
 };
 use crate::{
     infra::{
-        fs::reject_redirects,
+        fs::{reject_redirects, temporary_file, write_immutable_file},
         json::{decode_frozen_json, valid_run_id},
     },
-    processing_cache::{write_immutable, write_reservation_bytes, CacheReservation},
+    processing_cache::{write_reservation_bytes, CacheQuota, CacheReservation},
     types::{parse_snapshot_filename, snapshot_relative_path},
     ReportError,
 };
@@ -20,6 +20,8 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+
+const REDIRECTED: &str = "SNAPSHOT_PATH_REDIRECTED";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,12 +39,14 @@ impl SnapshotRef {
         }
     }
 
+    fn parts(&self) -> Option<(&str, &str, &str)> {
+        let (run, filename) = self.path.split_once('/')?;
+        let (kind, hash) = parse_snapshot_filename(filename)?;
+        valid_run_id(run).then_some((run, kind, hash))
+    }
+
     pub(crate) fn matches_kind(&self, run_id: &str, kind: &str) -> bool {
-        self.path.split_once('/').is_some_and(|(run, filename)| {
-            run == run_id
-                && valid_run_id(run)
-                && parse_snapshot_filename(filename) == Some((kind, self.sha256.as_str()))
-        })
+        self.parts() == Some((run_id, kind, &self.sha256))
     }
 }
 
@@ -61,7 +65,7 @@ pub struct SnapshotStore {
     max_bytes: u64,
     max_file_bytes: u64,
     write_lock: Mutex<()>,
-    quota: Option<Arc<crate::processing_cache::CacheQuota>>,
+    quota: Option<Arc<CacheQuota>>,
 }
 
 const RESPONSE_RESERVATION_BYTES: u64 =
@@ -97,7 +101,7 @@ impl SnapshotStore {
     /// Open saved snapshots without creating directories or pruning content.
     pub(crate) fn retained(root: PathBuf, max_bytes: u64) -> Result<Self, ReportError> {
         let root = std::path::absolute(root)?;
-        reject_redirects(&root, "SNAPSHOT_PATH_REDIRECTED")?;
+        reject_redirects(&root, REDIRECTED)?;
         Ok(Self {
             root,
             max_bytes,
@@ -115,7 +119,7 @@ impl SnapshotStore {
     pub fn with_quota(
         root: PathBuf,
         max_bytes: u64,
-        quota: Arc<crate::processing_cache::CacheQuota>,
+        quota: Arc<CacheQuota>,
     ) -> Result<Self, ReportError> {
         let mut store = Self::new(root, max_bytes)?;
         store.quota = Some(quota);
@@ -131,35 +135,33 @@ impl SnapshotStore {
     ) -> Result<ModelSnapshots<'a>, ReportError> {
         let request = SnapshotRef::for_bytes(run, "model-request", request_bytes);
         let revision = SnapshotRef::for_bytes(run, "model-plan", plan_bytes);
-        let response_path = self.root.join(snapshot_relative_path(
-            run,
-            "model-response",
-            &request.sha256,
-        ));
+        // The reply hash is unknown, but its path has the same encoded length.
+        let response = snapshot_relative_path(run, "model-response", &request.sha256);
+        let response_path = self.root.join(response);
+        let inputs = [(&request, request_bytes), (&revision, plan_bytes)];
         let mut capacity = if let Some(quota) = &self.quota {
-            let mut inputs = Vec::new();
-            let mut missing = |reference, bytes: &[u8]| -> Result<u64, ReportError> {
-                Ok(if self.existing(reference, bytes)? {
-                    0
-                } else {
-                    inputs.push(self.root.join(&reference.path));
-                    bytes.len() as u64
-                })
-            };
-            let request_size = missing(&request, request_bytes)?;
-            let plan_size = missing(&revision, plan_bytes)?;
-            let peak = write_reservation_bytes(request_size)
-                .max(request_size + write_reservation_bytes(plan_size))
-                .max(request_size + plan_size + RESPONSE_RESERVATION_BYTES);
-            let mut held = quota.reserve(peak)?;
-            held.reserve_ledger(&inputs, &response_path)?;
+            let mut missing = Vec::new();
+            let mut retained = 0;
+            let mut peak = 0;
+            for (reference, bytes) in inputs {
+                let Some(path) = self.missing_path(reference, bytes)? else {
+                    continue;
+                };
+                missing.push(path);
+                let size = bytes.len() as u64;
+                peak = peak.max(retained + write_reservation_bytes(size));
+                retained += size;
+            }
+            let mut held = quota.reserve(peak.max(retained + RESPONSE_RESERVATION_BYTES))?;
+            held.reserve_ledger(&missing, &response_path)?;
             Some(held)
         } else {
             None
         };
         prepare()?;
-        self.install(&request, request_bytes, capacity.as_mut())?;
-        self.install(&revision, plan_bytes, capacity.as_mut())?;
+        for (reference, bytes) in inputs {
+            self.install(reference, bytes, capacity.as_mut())?;
+        }
         if let Some(held) = &mut capacity {
             held.reserve_ledger(&[], &response_path)?;
             held.shrink_to(RESPONSE_RESERVATION_BYTES)?;
@@ -175,14 +177,18 @@ impl SnapshotStore {
         })
     }
 
-    fn resolve(&self, relative: &str) -> Result<PathBuf, ReportError> {
-        let invalid = || ReportError::new("SNAPSHOT_PATH_INVALID", "无效快照路径");
-        let (run, filename) = relative.split_once('/').ok_or_else(invalid)?;
-        if !valid_run_id(run) || parse_snapshot_filename(filename).is_none() {
-            return Err(invalid());
+    fn resolve(&self, reference: &SnapshotRef) -> Result<PathBuf, ReportError> {
+        let (_, _, hash) = reference
+            .parts()
+            .ok_or_else(|| ReportError::new("SNAPSHOT_PATH_INVALID", "无效快照路径"))?;
+        if hash != reference.sha256 {
+            return Err(ReportError::new(
+                "SNAPSHOT_HASH_MISMATCH",
+                "快照文件名与引用哈希不符",
+            ));
         }
-        let path = self.root.join(run).join(filename);
-        reject_redirects(&path, "SNAPSHOT_PATH_REDIRECTED")?;
+        let path = self.root.join(&reference.path);
+        reject_redirects(&path, REDIRECTED)?;
         Ok(path)
     }
 
@@ -191,7 +197,7 @@ impl SnapshotStore {
         for entry in walkdir::WalkDir::new(&self.root).follow_links(false) {
             let entry =
                 entry.map_err(|_| ReportError::new("SNAPSHOT_READ_FAILED", "无法统计快照目录"))?;
-            reject_redirects(entry.path(), "SNAPSHOT_PATH_REDIRECTED")?;
+            reject_redirects(entry.path(), REDIRECTED)?;
             if entry.file_type().is_file() {
                 total += entry
                     .metadata()
@@ -219,20 +225,24 @@ impl SnapshotStore {
 
     fn verify(&self, reference: &SnapshotRef, bytes: &[u8]) -> Result<(), ReportError> {
         if let Some(quota) = &self.quota {
-            quota.check_snapshot(&self.resolve(&reference.path)?, true)?;
+            quota.check_snapshot(&self.resolve(reference)?, true)?;
         }
         self.read_checked(reference, Some(bytes)).map(drop)
     }
 
-    fn existing(&self, reference: &SnapshotRef, bytes: &[u8]) -> Result<bool, ReportError> {
-        let path = self.resolve(&reference.path)?;
+    fn missing_path(
+        &self,
+        reference: &SnapshotRef,
+        bytes: &[u8],
+    ) -> Result<Option<PathBuf>, ReportError> {
+        let path = self.resolve(reference)?;
         let exists = path.try_exists()?;
         if let Some(quota) = &self.quota {
             quota.check_snapshot(&path, exists)?;
         }
         if exists {
             self.read_checked(reference, Some(bytes))?;
-            return Ok(true);
+            return Ok(None);
         }
         if bytes.len() as u64 > self.max_file_bytes
             || self.quota.is_none()
@@ -243,7 +253,7 @@ impl SnapshotStore {
                 "快照容量达到上限",
             ));
         }
-        Ok(false)
+        Ok(Some(path))
     }
 
     fn install(
@@ -256,24 +266,22 @@ impl SnapshotStore {
             .write_lock
             .lock()
             .map_err(|_| ReportError::new("SNAPSHOT_WRITE_FAILED", "快照写入锁不可用"))?;
-        if self.existing(reference, bytes)? {
+        // Preflight preceded transport preparation. Check again under the write lock.
+        let Some(path) = self.missing_path(reference, bytes)? else {
             return Ok(());
-        }
-        let mut local;
-        let reservation = match (&self.quota, reserved) {
-            (Some(quota), None) => {
-                local = quota.reserve(write_reservation_bytes(bytes.len() as u64))?;
-                Some(&mut local)
-            }
-            (_, held) => held,
         };
-        write_immutable(
-            &self.resolve(&reference.path)?,
-            bytes,
-            reservation,
-            "SNAPSHOT_PATH_REDIRECTED",
-            |_| self.read_checked(reference, Some(bytes)).map(drop),
-        )
+        let verify = |_| self.read_checked(reference, Some(bytes)).map(drop);
+        let write =
+            |held: &mut CacheReservation| held.write_immutable(&path, bytes, REDIRECTED, verify);
+        match (&self.quota, reserved) {
+            (_, Some(held)) => write(held),
+            (Some(quota), None) => {
+                write(&mut quota.reserve(write_reservation_bytes(bytes.len() as u64))?)
+            }
+            (None, None) => {
+                write_immutable_file(&path, bytes, REDIRECTED, temporary_file, verify).map(drop)
+            }
+        }
     }
 
     pub fn read_bytes(&self, reference: &SnapshotRef) -> Result<Vec<u8>, ReportError> {
@@ -285,7 +293,7 @@ impl SnapshotStore {
         reference: &SnapshotRef,
         expected: Option<&[u8]>,
     ) -> Result<Vec<u8>, ReportError> {
-        let path = self.resolve(&reference.path)?;
+        let path = self.resolve(reference)?;
         let limit = expected.map_or(self.max_file_bytes, |data| {
             self.max_file_bytes.min(data.len() as u64)
         });
@@ -308,21 +316,17 @@ impl SnapshotStore {
 
     pub fn read(&self, reference: &SnapshotRef) -> Result<Value, ReportError> {
         let bytes = self.read_bytes(reference)?;
-        let filename = reference
-            .path
-            .split_once('/')
-            .map_or("", |(_, filename)| filename);
-        if ["personal-input-", "personal-materials-", "model-plan-"]
-            .iter()
-            .any(|prefix| filename.starts_with(prefix))
-            && frozen_version(&bytes).is_some_and(|version| {
-                if filename.starts_with("model-plan-") {
-                    matches!(version, 6..=8)
-                } else {
-                    matches!(version, 5..=7)
-                }
-            })
+        let filename = reference.path.rsplit('/').next().unwrap_or_default();
+        let frozen = if filename.starts_with("model-plan-") {
+            matches!(frozen_version(&bytes), Some(6..=8))
+        } else if filename.starts_with("personal-input-")
+            || filename.starts_with("personal-materials-")
         {
+            matches!(frozen_version(&bytes), Some(5..=7))
+        } else {
+            false
+        };
+        if frozen {
             return decode_frozen_json(serde_json::from_slice::<&RawValue>(&bytes)?, 0);
         }
         serde_json::from_slice(&bytes)

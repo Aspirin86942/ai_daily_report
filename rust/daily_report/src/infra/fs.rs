@@ -35,18 +35,29 @@ pub fn is_redirect(info: &fs::Metadata) -> bool {
 }
 
 pub fn reject_redirects(path: &Path, code: &'static str) -> Result<(), ReportError> {
-    for part in path.ancestors() {
+    checked_metadata(path, code).map(drop)
+}
+
+pub(crate) fn checked_metadata(
+    path: &Path,
+    code: &'static str,
+) -> Result<Option<fs::Metadata>, ReportError> {
+    let mut leaf = None;
+    for (level, part) in path.ancestors().enumerate() {
         match fs::symlink_metadata(part) {
             Ok(info) => {
                 if is_redirect(&info) {
                     return Err(ReportError::new(code, "路径包含链接或重定向"));
+                }
+                if level == 0 {
+                    leaf = Some(info);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    Ok(leaf)
 }
 
 pub(crate) fn write_synced(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
@@ -55,12 +66,59 @@ pub(crate) fn write_synced(file: &mut File, bytes: &[u8]) -> std::io::Result<()>
 }
 
 pub(crate) enum ImmutableInstall {
-    Created,
-    VerifiedExisting,
+    Created(File),
+    VerifiedExisting(File),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileId(u64, u64);
+
+pub(crate) fn immutable_file_info(file: &File) -> std::io::Result<(FileId, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if index == 0 || info.dwVolumeSerialNumber == 0 {
+            return Err(std::io::Error::other("无法确认文件身份"));
+        }
+        Ok((
+            FileId(info.dwVolumeSerialNumber.into(), index),
+            info.nNumberOfLinks.into(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        Ok((FileId(info.dev(), info.ino()), info.nlink()))
+    }
 }
 
 pub(crate) fn temporary_file(parent: &Path) -> Result<tempfile::NamedTempFile, ReportError> {
     Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+pub(crate) fn pin_file(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options.open(path)
 }
 
 pub(crate) fn write_immutable_file(
@@ -77,12 +135,21 @@ pub(crate) fn write_immutable_file(
     fs::create_dir_all(parent)?;
     reject_redirects(path, redirect_code)?;
     let mut temporary = create_stage(parent)?;
+    reject_redirects(temporary.path(), redirect_code)?;
+    let pin = pin_file(temporary.path())?;
+    if immutable_file_info(&pin)? != (immutable_file_info(temporary.as_file())?.0, 1) {
+        temporary.disable_cleanup(true);
+        return Err(ReportError::new(redirect_code, "临时文件已被替换或链接"));
+    }
     write_synced(temporary.as_file_mut(), bytes)?;
     reject_redirects(path, redirect_code)?;
-    match fs::hard_link(temporary.path(), path) {
-        Ok(()) => Ok(ImmutableInstall::Created),
+    let linked = fs::hard_link(temporary.path(), path);
+    drop(pin);
+    match linked {
+        Ok(()) => Ok(ImmutableInstall::Created(temporary.into_file())),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_existing(error).map(|()| ImmutableInstall::VerifiedExisting)
+            let existing = pin_file(path)?;
+            verify_existing(error).map(|()| ImmutableInstall::VerifiedExisting(existing))
         }
         Err(error) => Err(error.into()),
     }
@@ -101,7 +168,7 @@ pub fn read_bounded_bytes(
         return Err(ReportError::new(limit_code, "文件超过读取上限"));
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(ReportError::new(limit_code, "文件超过读取上限"));
     }
@@ -151,6 +218,17 @@ pub fn optional_file_sha256(
 #[cfg(test)]
 mod tests {
     use super::strip_verbatim_prefix;
+
+    #[test]
+    fn bounded_read_handles_the_largest_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        std::fs::write(&path, b"test").unwrap();
+        let read = |bytes| super::read_bounded_bytes(&path, bytes, "REDIRECT", "LIMIT");
+        assert_eq!(read(u64::MAX).unwrap(), b"test");
+        assert_eq!(read(4).unwrap(), b"test");
+        assert_eq!(read(3).unwrap_err().code, "LIMIT");
+    }
 
     #[test]
     fn strip_verbatim_prefix_handles_local_unc_and_plain_paths() {

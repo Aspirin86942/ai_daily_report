@@ -7,15 +7,188 @@ use std::{
 };
 
 fn open(root: &std::path::Path) -> ProcessingSession {
+    open_at(root, Utc::now())
+}
+
+fn open_at(root: &std::path::Path, now: chrono::DateTime<Utc>) -> ProcessingSession {
     ProcessingSession::at(
         root,
-        Utc::now(),
+        now,
         Instant::now() + Duration::from_secs(30),
         32_768,
         8_192,
         Duration::ZERO,
     )
     .unwrap()
+}
+
+#[test]
+fn reopening_an_unchanged_ledger_keeps_its_bytes_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let ledger = root.join(".cache-ledger.json");
+    let session = open(&root);
+    session
+        .quota
+        .write(&root.join("existing"), b"held")
+        .unwrap();
+    drop(session);
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_789_001_234);
+    let file = fs::File::options().write(true).open(&ledger).unwrap();
+    file.set_modified(stamp).unwrap();
+    drop(file);
+    let before = fs::read(&ledger).unwrap();
+    let session = open(&root);
+    assert_eq!(session.quota.used_bytes().unwrap(), 8196);
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+    assert_eq!(fs::metadata(&ledger).unwrap().modified().unwrap(), stamp);
+    session.quota.write(&root.join("second"), b"ok").unwrap();
+    assert_ne!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
+fn ledger_rejects_external_links_without_truncating_or_renaming_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let session = open(&root);
+    let ledger = root.join(".cache-ledger.json");
+    let next = root.join(".cache-ledger.next");
+    let external = dir.path().join("external");
+    let original = fs::read(&ledger).unwrap();
+    fs::write(&external, b"preserve").unwrap();
+    fs::hard_link(&external, &next).unwrap();
+    let result = session.quota.write(&root.join("test"), b"abc");
+    assert_eq!(fs::read(&external).unwrap(), b"preserve");
+    assert!(result.is_err() && !root.join("test").exists());
+    assert_eq!(fs::read(&next).unwrap(), b"preserve");
+    assert_eq!(fs::read(&ledger).unwrap(), original);
+    fs::remove_file(&next).unwrap();
+    fs::hard_link(&ledger, &next).unwrap();
+    assert!(session.quota.write(&root.join("test"), b"abc").is_err());
+    assert_eq!(fs::read(&ledger).unwrap(), original);
+}
+
+#[test]
+fn ledger_rejects_a_redirect_and_recovers_an_interrupted_regular_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let session = open(&root);
+    let next = root.join(".cache-ledger.next");
+    let external = dir.path().join("external");
+    fs::write(&external, b"preserve").unwrap();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&external, &next);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&external, &next);
+    if linked.is_ok() {
+        assert!(session.quota.write(&root.join("item"), b"abc").is_err());
+        assert_eq!(fs::read(&external).unwrap(), b"preserve");
+        fs::remove_file(&next).unwrap();
+    }
+    session.quota.write(&root.join("item"), b"abc").unwrap();
+    drop(session);
+    fs::write(&next, b"{\"unfinished\":").unwrap();
+    let recovered = open(&root);
+    assert_eq!(recovered.quota.used_bytes().unwrap(), 8195);
+    assert_eq!(fs::read(root.join("item")).unwrap(), b"abc");
+    assert_eq!(fs::read(next).unwrap(), b"{\"unfinished\":");
+}
+
+#[test]
+fn missing_material_cannot_grant_ownership_of_a_future_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let path = session.quota.path("uninstalled").unwrap();
+    let mut held = session.quota.reserve(32).unwrap();
+    held.track(&path).unwrap();
+    assert!(held.commit(std::slice::from_ref(&path)).is_err());
+    fs::write(&path, b"foreign").unwrap();
+    assert!(session.quota.remove(&path).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"foreign");
+}
+
+#[test]
+fn missing_expired_file_releases_its_original_charge_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let session = open_at(dir.path(), now - chrono::Duration::days(8));
+    let lost = session.snapshots_dir().join("lost.json");
+    session.quota.write(&lost, b"payload").unwrap();
+    drop(session);
+    let session = open_at(dir.path(), now);
+    let active = session.quota.reserve(64).unwrap();
+    fs::remove_file(lost).unwrap();
+    session.prune_snapshots().unwrap();
+    session.prune_snapshots().unwrap();
+    assert_eq!(session.quota.available_bytes().unwrap(), 24_576 - 64);
+    drop(active);
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192);
+}
+
+#[cfg(windows)]
+#[test]
+fn mixed_case_snapshot_root_prunes_expired_entries_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    fs::create_dir(dir.path().join("Snapshots")).unwrap();
+    let session = open_at(dir.path(), now - chrono::Duration::days(8));
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, session.quota.clone()).unwrap();
+    let reference = store.put_bytes(&"d".repeat(32), "input", b"old").unwrap();
+    let old = store.root.join(&reference.path);
+    let keep = dir.path().join("Snapshots-extra/old");
+    session.quota.write(&keep, b"other").unwrap();
+    drop(store);
+    drop(session);
+    let session = open_at(dir.path(), now);
+    session.prune_snapshots().unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read(keep).unwrap(), b"other");
+    assert!(session.snapshots_dir().is_dir());
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, session.quota.clone()).unwrap();
+    assert_eq!(
+        store.put_bytes(&"d".repeat(32), "input", b"old").unwrap(),
+        reference
+    );
+    session.prune_snapshots().unwrap();
+    assert_eq!(fs::read(old).unwrap(), b"old");
+}
+
+#[test]
+fn tracked_archive_charges_control_named_children_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let session = open(&root);
+    let folder = session.quota.path("archive").unwrap();
+    let mut held = session.quota.reserve(12).unwrap();
+    held.track(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("index.sqlite3"), b"fake").unwrap();
+    fs::write(folder.join("other"), b"retained").unwrap();
+    held.commit(std::slice::from_ref(&folder)).unwrap();
+    assert_eq!(session.quota.used_bytes().unwrap(), 8204);
+    drop(session);
+    let reopened = open(&root);
+    assert_eq!(reopened.quota.used_bytes().unwrap(), 8204);
+    let saved = dir.path().join("moved");
+    fs::rename(&folder, &saved).unwrap();
+    reopened.quota.remove(&folder).unwrap();
+    assert_eq!(reopened.quota.used_bytes().unwrap(), 8192);
+    assert_eq!(fs::read(saved.join("other")).unwrap(), b"retained");
+}
+
+#[test]
+fn reference_digest_must_also_match_the_requested_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SnapshotStore::new(dir.path().to_owned(), 8192).unwrap();
+    let mut reference = store.put_bytes(&"a".repeat(32), "input", b"old").unwrap();
+    fs::write(store.root.join(&reference.path), b"new").unwrap();
+    reference.sha256 = ai_daily_report::snapshots::digest(b"new");
+    assert_eq!(
+        store.read_bytes(&reference).unwrap_err().code,
+        "SNAPSHOT_HASH_MISMATCH"
+    );
 }
 
 #[test]
@@ -414,4 +587,184 @@ fn abandoned_writer_is_counted_and_over_limit_commit_cleans_only_its_paths() {
     assert!(over.commit(std::slice::from_ref(&rejected)).is_err());
     assert!(!rejected.exists());
     assert_eq!(fs::read(path).unwrap(), b"partial");
+}
+
+#[test]
+fn legacy_directory_is_metered_recursively_but_removal_never_descends() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let folder = session.quota.path("legacy").unwrap();
+    let mut held = session.quota.reserve(12).unwrap();
+    held.track(&folder).unwrap();
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    let first = folder.join(".cache-ledger.json");
+    let second = folder.join("nested/user.txt");
+    fs::write(&first, b"data").unwrap();
+    fs::write(&second, b"retained").unwrap();
+    held.commit(std::slice::from_ref(&folder)).unwrap();
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192 + 12);
+    drop(session);
+
+    let reopened = open(dir.path());
+    assert_eq!(reopened.quota.used_bytes().unwrap(), 8192 + 12);
+    assert_eq!(
+        reopened.quota.remove(&folder).unwrap_err().code,
+        "PROCESSING_WRITE_CONFLICT"
+    );
+    assert_eq!(fs::read(first).unwrap(), b"data");
+    assert_eq!(fs::read(second).unwrap(), b"retained");
+}
+
+#[test]
+fn expired_deadline_and_invalid_ledger_leave_existing_files_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join(".cache-ledger.json");
+    let path = dir.path().join("external.txt");
+    fs::write(&path, b"external").unwrap();
+    let acquire = |deadline| {
+        ProcessingSession::at(
+            dir.path(),
+            Utc::now(),
+            deadline,
+            32_768,
+            8_192,
+            Duration::ZERO,
+        )
+    };
+    for (raw, code) in [
+        (vec![b' '; 2049], "PROCESSING_CACHE_FULL"),
+        (b"{".to_vec(), "JSON_INVALID"),
+    ] {
+        fs::write(&ledger, &raw).unwrap();
+        assert_eq!(
+            acquire(Instant::now()).err().unwrap().code,
+            "PROCESSING_DEADLINE"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert_eq!(acquire(deadline).err().unwrap().code, code);
+        assert_eq!(fs::read(&ledger).unwrap(), raw);
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+    }
+}
+
+#[test]
+fn partial_prune_persists_only_completed_removals_and_keeps_changed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let at = |time| {
+        ProcessingSession::at(
+            dir.path(),
+            time,
+            Instant::now() + Duration::from_secs(30),
+            32_768,
+            8_192,
+            Duration::ZERO,
+        )
+        .unwrap()
+    };
+    let session = at(now - chrono::Duration::days(8));
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, session.quota.clone()).unwrap();
+    let first = store.put_bytes(&"a".repeat(32), "input", b"first").unwrap();
+    let last = store.put_bytes(&"b".repeat(32), "input", b"last").unwrap();
+    let first = store.root.join(first.path);
+    let last = store.root.join(last.path);
+    drop(store);
+    drop(session);
+
+    fs::write(&last, b"edited").unwrap();
+    let session = at(now);
+    assert_eq!(
+        session.prune_snapshots().unwrap_err().code,
+        "SNAPSHOT_HASH_MISMATCH"
+    );
+    assert!(!first.exists());
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192 + 6);
+    drop(session);
+
+    let reopened = at(now);
+    let expired = reopened.quota.expired().unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].canonicalize().unwrap(), last);
+    assert_eq!(fs::read(&last).unwrap(), b"edited");
+    assert_eq!(reopened.quota.used_bytes().unwrap(), 8192 + 6);
+}
+
+#[test]
+fn failed_extra_registration_keeps_the_first_file_and_can_retry_the_same_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let quota = &session.quota;
+    let keep = quota.root.join("保留.txt");
+    let temporary = quota.root.join("临时.txt");
+    let ledger = quota.root.join(".cache-ledger.json");
+    let blocked = quota.root.join(".cache-ledger.next");
+    let mut writer = quota.reserve(12).unwrap();
+    writer.track(&keep).unwrap();
+    fs::write(&keep, b"keep").unwrap();
+    let before = fs::read(&ledger).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    assert_eq!(writer.track(&temporary).unwrap_err().code, "IO_FAILED");
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+    assert_eq!(quota.available_bytes().unwrap(), 24_576 - 12);
+    fs::remove_dir(&blocked).unwrap();
+    writer.track(&temporary).unwrap();
+    fs::write(&temporary, b"temp").unwrap();
+    writer.commit(std::slice::from_ref(&keep)).unwrap();
+    assert!(!temporary.exists());
+    assert_eq!(fs::read(&keep).unwrap(), b"keep");
+    assert_eq!(quota.available_bytes().unwrap(), 24_576 - 4);
+    drop(session);
+    assert_eq!(open(dir.path()).quota.used_bytes().unwrap(), 8192 + 4);
+}
+
+#[test]
+fn snapshot_reuse_preserves_frozen_json_tokens_and_rejects_invalid_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = open(dir.path());
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, session.quota.clone()).unwrap();
+    let run = "a".repeat(32);
+    for (id, kind) in [
+        ("../escape", "input"),
+        (&run[..31], "input"),
+        (&run, "a/b"),
+        (&run, ".."),
+    ] {
+        assert_eq!(
+            store.put_bytes(id, kind, b"data").unwrap_err().code,
+            "SNAPSHOT_PATH_INVALID"
+        );
+    }
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192);
+    let mut used = 8192;
+    for (kind, version) in [
+        ("personal-input", 5),
+        ("personal-materials", 7),
+        ("model-plan", 8),
+    ] {
+        let raw =
+            format!(" {{\"version\":{version},\"n\":18446744073709551616001,\"d\":1E4096}} \r\n");
+        let snapshot = store.put_bytes(&run, kind, raw.as_bytes()).unwrap();
+        let value = store.read(&snapshot).unwrap();
+        assert_eq!(
+            ai_daily_report::snapshots::canonical_json(&value).unwrap(),
+            format!("{{\"d\":1e+4096,\"n\":18446744073709551616001,\"version\":{version}}}")
+                .as_bytes()
+        );
+        assert_eq!(store.read_bytes(&snapshot).unwrap(), raw.as_bytes());
+        assert_eq!(
+            store.put_bytes(&run, kind, raw.as_bytes()).unwrap(),
+            snapshot
+        );
+        used += raw.len() as u64;
+        assert_eq!(session.quota.used_bytes().unwrap(), used);
+    }
+    let ordinary = store
+        .put_bytes(&run, "model-request", br#"{"version":8,"d":1E4096}"#)
+        .unwrap();
+    assert_eq!(
+        store.read(&ordinary).unwrap_err().code,
+        "SNAPSHOT_JSON_INVALID"
+    );
 }

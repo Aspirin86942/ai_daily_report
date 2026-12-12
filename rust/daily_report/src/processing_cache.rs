@@ -2,8 +2,8 @@
 use crate::{
     infra::{
         fs::{
-            normalized_path, optional_file_sha256, reject_redirects, temporary_file,
-            write_immutable_file, write_synced, ImmutableInstall,
+            checked_metadata, immutable_file_info as file_info, normalized_path, reject_redirects,
+            write_immutable_file, write_synced, FileId, ImmutableInstall,
         },
         locking::{is_lock_filename, ReportLock},
     },
@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,24 @@ pub const RETENTION_DAYS: i64 = 7;
 pub const SNAPSHOTS_SUBDIR: &str = "snapshots";
 const STAGE_PREFIX: &str = ".tmp";
 const STAGE_RANDOM_CHARS: usize = 6;
+const LEDGER: &str = ".cache-ledger.json";
+const NEXT: &str = ".cache-ledger.next";
+const RECOVERY_STAGE: &str = ".cache-ledger.next-";
+
+fn conflict() -> ReportError {
+    ReportError::new(
+        "PROCESSING_WRITE_CONFLICT",
+        "处理文件归属不明或已发生变化，保留原文件",
+    )
+}
+
+fn check_file(file: &fs::File, owner: &fs::File) -> Result<FileId, ReportError> {
+    let id = file_info(file)?.0;
+    if id != file_info(owner)?.0 {
+        return Err(conflict());
+    }
+    Ok(id)
+}
 
 pub fn snapshots_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(DAILY_CACHE_DIR).join(SNAPSHOTS_SUBDIR)
@@ -42,13 +60,38 @@ pub fn acquire_lock(daily_cache_root: &Path, wait: Duration) -> Result<ReportLoc
 struct Entry {
     created: DateTime<Utc>,
     pending: bool,
+    #[serde(skip)]
+    charged: u64,
+    #[serde(skip)]
+    verified: Option<FileId>,
 }
 
+#[derive(Default)]
 struct State {
     used: u64,
     reserved: u64,
     reserved_ledger: usize,
     entries: BTreeMap<String, Entry>,
+    encoded_len: Option<usize>,
+    ledger: Option<fs::File>,
+}
+
+impl State {
+    fn peak(&self, encoded: usize, reserved: usize) -> u64 {
+        (encoded + reserved - usize::from(reserved != 0 && self.entries.is_empty())) as u64
+    }
+
+    // Reservations need the exact JSON length, including escaped keys and timestamps.
+    fn encode(&mut self) -> Result<Vec<u8>, ReportError> {
+        let bytes = serde_json::to_vec(&self.entries)?;
+        self.encoded_len = Some(bytes.len());
+        Ok(bytes)
+    }
+
+    fn entries_mut(&mut self) -> &mut BTreeMap<String, Entry> {
+        self.encoded_len = None;
+        &mut self.entries
+    }
 }
 
 pub struct CacheQuota {
@@ -78,8 +121,7 @@ impl ProcessingSession {
             deadline,
             MAX_BYTES,
             CONTROL_BYTES,
-            // Concurrent report commands share this lock; waiting uses the run budget.
-            // Waiting still consumes the caller's original application budget.
+            // Lock acquisition consumes the caller's original application budget.
             Duration::from_secs(120),
         )
     }
@@ -111,7 +153,7 @@ impl ProcessingSession {
 
     pub fn prune_snapshots(&self) -> Result<(), ReportError> {
         let snapshots = self.snapshots_dir();
-        let mut state = self.quota.state.lock().map_err(|_| full())?;
+        let mut state = self.quota.lock()?;
         let initial = state.entries.len();
         let paths = self.quota.expired_paths(&state)?;
         let result = paths
@@ -131,25 +173,57 @@ impl ProcessingSession {
                 Ok(())
             });
         if state.entries.len() != initial {
-            self.quota.save(&state)?;
+            self.quota.save(&mut state)?;
         }
         result
     }
 }
 
 fn control(path: &str) -> bool {
+    #[cfg(windows)]
+    let lower = path.to_ascii_lowercase();
+    #[cfg(windows)]
+    let path = lower.as_str();
     matches!(
         path,
-        ".cache-ledger.json"
-            | ".cache-ledger.next"
-            | "archive/index.sqlite3"
-            | "archive/index.sqlite3-journal"
-    ) || !path.contains('/') && is_lock_filename(path)
+        LEDGER | NEXT | "archive/index.sqlite3" | "archive/index.sqlite3-journal"
+    ) || !path.contains('/')
+        && (is_lock_filename(path)
+            || path.strip_prefix(RECOVERY_STAGE).is_some_and(|s| {
+                s.len() == STAGE_RANDOM_CHARS && s.bytes().all(|b| b.is_ascii_alphanumeric())
+            }))
+}
+
+fn cache_key(mut key: String) -> String {
+    if cfg!(windows) {
+        let end = key.find('/').unwrap_or(key.len());
+        let root = &mut key[..end];
+        if root.eq_ignore_ascii_case(SNAPSHOTS_SUBDIR) {
+            root.make_ascii_lowercase();
+        }
+    }
+    key
 }
 
 impl CacheQuota {
-    fn ledger_limit(control_bytes: u64) -> usize {
-        (control_bytes / 4).min(2 * 1024 * 1024) as usize
+    fn entry(&self, pending: bool) -> Entry {
+        Entry {
+            created: self.now,
+            pending,
+            charged: 0,
+            verified: None,
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, State>, ReportError> {
+        self.state.lock().map_err(|_| full())
+    }
+
+    fn check_ledger(&self, bytes: u64) -> Result<(), ReportError> {
+        if bytes > (self.control_bytes / 4).min(2 * 1024 * 1024) {
+            return Err(full());
+        }
+        Ok(())
     }
 
     fn open(
@@ -161,15 +235,7 @@ impl CacheQuota {
     ) -> Result<Self, ReportError> {
         let root = normalized_path(&std::path::absolute(root)?);
         let canonical_root = normalized_path(&fs::canonicalize(&root)?);
-        let ledger = root.join(".cache-ledger.json");
-        let entries: BTreeMap<String, Entry> = if ledger.exists() {
-            if fs::metadata(&ledger)?.len() > Self::ledger_limit(control_bytes) as u64 {
-                return Err(full());
-            }
-            serde_json::from_slice(&fs::read(&ledger)?)?
-        } else {
-            BTreeMap::new()
-        };
+        let ledger = root.join(LEDGER);
         let quota = Self {
             root,
             canonical_root,
@@ -177,36 +243,110 @@ impl CacheQuota {
             deadline,
             max_bytes,
             control_bytes,
-            state: Mutex::new(State {
-                used: 0,
-                reserved: 0,
-                reserved_ledger: 0,
-                entries,
-            }),
+            state: Mutex::default(),
         };
         {
-            let mut state = quota.state.lock().map_err(|_| full())?;
-            let mut uninstalled = Vec::new();
-            for (key, _) in state.entries.iter().filter(|(_, entry)| entry.pending) {
-                check_deadline(deadline)?;
-                if !quota.path(key)?.try_exists()? {
-                    uninstalled.push(key.clone());
+            let mut state = quota.lock()?;
+            reject_redirects(&ledger, "PROCESSING_PATH_REDIRECTED")?;
+            let mut pending = Vec::new();
+            let mut original = Vec::new();
+            if ledger.try_exists()? {
+                let file = fs::File::open(&ledger)?;
+                let size = file.metadata()?.len();
+                quota.check_ledger(size)?;
+                if file_info(&file)?.1 != 1 {
+                    return Err(conflict());
+                }
+                original.resize(size as usize, 0);
+                std::io::Read::read_exact(&mut &file, &mut original)?;
+                let entries: BTreeMap<String, Entry> = serde_json::from_slice(&original)?;
+                state.ledger = Some(file);
+                for (key, entry) in entries {
+                    let key = cache_key(key);
+                    if entry.pending {
+                        pending.push((key.clone(), entry.created));
+                    }
+                    if state.entries.insert(key, entry).is_some() {
+                        return Err(ReportError::new(
+                            "PROCESSING_WRITE_CONFLICT",
+                            "处理台账路径重复",
+                        ));
+                    }
                 }
             }
-            for key in uninstalled {
-                state.entries.remove(&key);
+            let recovered = quota.recover(&mut state, pending)?;
+            state.used = quota.measure(&quota.root, Some(&mut state.entries))?;
+            // Persist before changing true to false: a full recovered ledger may have no spare byte.
+            if original.is_empty()
+                || state.encode()? != original
+                || quota.material_info(&quota.root.join(NEXT))?.is_some()
+            {
+                quota.save(&mut state)?;
+            } else if let Some(owner) = &state.ledger {
+                if file_info(&fs::File::open(&ledger)?)? != (file_info(owner)?.0, 1) {
+                    return Err(conflict());
+                }
             }
-            let (used, control_used) = quota.measure(&state.entries)?;
-            if control_used > control_bytes {
-                return Err(full());
-            }
-            state.used = used;
-            quota.save(&state)?;
-            for entry in state.entries.values_mut() {
+            for (key, id) in recovered {
+                let entry = state.entries_mut().get_mut(&key).unwrap();
                 entry.pending = false;
+                entry.verified = Some(id);
             }
         }
         Ok(quota)
+    }
+
+    fn recover(
+        &self,
+        state: &mut State,
+        pending: Vec<(String, DateTime<Utc>)>,
+    ) -> Result<Vec<(String, FileId)>, ReportError> {
+        let mut targets = BTreeMap::new();
+        let mut stages = Vec::new();
+        let mut recovered = Vec::new();
+        for (key, created) in pending {
+            check_deadline(self.deadline)?;
+            let path = self.path(&key)?;
+            let Some(info) = self.material_info(&path)? else {
+                state.entries_mut().remove(&key);
+                continue;
+            };
+            if !info.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let file = fs::File::open(&path)?;
+            let (id, links) = file_info(&file)?;
+            let pair = (path.parent().unwrap().to_owned(), created, id);
+            if let Some((_, hash)) = parse_snapshot_filename(name) {
+                if links > 2
+                    || info.len() > self.max_bytes
+                    || daily_parsers::reader_sha256(file)? != hash
+                {
+                    continue;
+                }
+                if links == 2 {
+                    targets.insert(pair, key);
+                } else if links == 1 {
+                    state.entries.get_mut(&key).unwrap().verified = Some(id);
+                }
+            } else if links == 2
+                && name.strip_prefix(STAGE_PREFIX).is_some_and(|s| {
+                    s.len() == STAGE_RANDOM_CHARS && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            {
+                stages.push((pair, key));
+            }
+        }
+        for (pair, stage) in stages {
+            if let Some(target) = targets.remove(&pair) {
+                recovered.extend([(stage, pair.2), (target, pair.2)]);
+            }
+        }
+        Ok(recovered)
     }
 
     pub fn path(&self, relative: &str) -> Result<PathBuf, ReportError> {
@@ -239,30 +379,49 @@ impl CacheQuota {
                 "材料不能覆盖控制文件",
             ));
         }
-        Ok(relative)
+        Ok(cache_key(relative))
     }
 
-    fn measure(&self, entries: &BTreeMap<String, Entry>) -> Result<(u64, u64), ReportError> {
+    // At startup classify every file against the ledger. For a tracked directory,
+    // charge all descendants to that reservation, including control-like names.
+    fn measure(
+        &self,
+        root: &Path,
+        mut ledger: Option<&mut BTreeMap<String, Entry>>,
+    ) -> Result<u64, ReportError> {
         let mut used = 0u64;
         let mut controls = 0u64;
-        let read_failed = || ReportError::new("PROCESSING_READ_FAILED", "无法核对处理区");
-        for entry in self.measured_files(&self.root, read_failed) {
-            let (entry, size) = entry?;
-            let relative = entry
-                .path()
-                .strip_prefix(&self.root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if control(&relative) {
-                controls = controls.saturating_add(size);
-            } else if entries.contains_key(relative.as_str())
-                || !Path::new(&relative).starts_with(SNAPSHOTS_SUBDIR)
-                    && relative
-                        .match_indices('/')
-                        .any(|(index, _)| entries.contains_key(&relative[..index]))
-            {
+        for entry in walkdir::WalkDir::new(root).follow_links(false).max_open(16) {
+            check_deadline(self.deadline)?;
+            let entry = entry.map_err(|_| match ledger {
+                Some(_) => ReportError::new("PROCESSING_READ_FAILED", "无法核对处理区"),
+                None => full(),
+            })?;
+            reject_redirects(entry.path(), "PROCESSING_PATH_REDIRECTED")?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let size = entry.metadata().map_err(|_| full())?.len();
+            let Some(entries) = ledger.as_deref_mut() else {
                 used = used.saturating_add(size);
+                continue;
+            };
+            let relative = entry.path().strip_prefix(root).unwrap();
+            let relative = cache_key(relative.to_string_lossy().replace('\\', "/"));
+            let mut owner = relative.as_str();
+            while !entries.contains_key(owner)
+                && !Path::new(&relative).starts_with(SNAPSHOTS_SUBDIR)
+            {
+                let Some((parent, _)) = owner.rsplit_once('/') else {
+                    break;
+                };
+                owner = parent;
+            }
+            if let Some(entry) = entries.get_mut(owner) {
+                entry.charged = entry.charged.saturating_add(size);
+                used = used.saturating_add(size);
+            } else if control(&relative) {
+                controls = controls.saturating_add(size);
             } else {
                 return Err(ReportError::new(
                     "PROCESSING_UNKNOWN_FILE",
@@ -270,30 +429,65 @@ impl CacheQuota {
                 ));
             }
         }
-        Ok((used, controls))
-    }
-
-    fn save(&self, state: &State) -> Result<(), ReportError> {
-        let bytes = serde_json::to_vec(&state.entries)?;
-        if bytes.len() + state.reserved_ledger > Self::ledger_limit(self.control_bytes) {
+        if controls > self.control_bytes {
             return Err(full());
         }
-        let next = self.root.join(".cache-ledger.next");
-        reject_redirects(&next, "PROCESSING_PATH_REDIRECTED")?;
-        let mut file = fs::File::create(&next)?;
-        write_synced(&mut file, &bytes)?;
-        drop(file);
-        fs::rename(next, self.root.join(".cache-ledger.json"))?;
+        Ok(used)
+    }
+
+    fn save(&self, state: &mut State) -> Result<(), ReportError> {
+        let bytes = state.encode()?;
+        self.check_ledger(state.peak(bytes.len(), state.reserved_ledger))?;
+        let next = self.root.join(NEXT);
+        let mut stage = tempfile::Builder::new();
+        if let Some(info) = self.material_info(&next)? {
+            if !info.is_file() {
+                return Err(ReportError::new("IO_FAILED", "临时台账路径不可用"));
+            }
+            if file_info(&fs::File::open(&next)?)?.1 != 1 {
+                return Err(conflict());
+            }
+            stage.prefix(RECOVERY_STAGE).rand_bytes(STAGE_RANDOM_CHARS);
+        } else {
+            stage.prefix(NEXT).rand_bytes(0);
+        }
+        let mut stage = stage.make_in(&self.root, |p| fs::File::create_new(p))?;
+        stage.disable_cleanup(true);
+        let (mut file, stage) = stage.into_parts();
+        let path = stage.to_path_buf();
+        let id = file_info(&file)?.0;
+        let update = (|| {
+            write_synced(&mut file, &bytes)?;
+            let ledger = self.root.join(LEDGER);
+            reject_redirects(&path, "PROCESSING_PATH_REDIRECTED")?;
+            reject_redirects(&ledger, "PROCESSING_PATH_REDIRECTED")?;
+            if file_info(&fs::File::open(&path)?)? != (id, 1) {
+                return Err(conflict());
+            }
+            if let Some(owner) = &state.ledger {
+                if file_info(&fs::File::open(&ledger)?)? != (file_info(owner)?.0, 1) {
+                    return Err(conflict());
+                }
+                fs::rename(&path, ledger)?;
+            } else {
+                stage
+                    .persist_noclobber(ledger)
+                    .map_err(|error| error.error)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = update {
+            let _ = self.remove_path(&path, Some(id));
+            return Err(error);
+        }
+        state.ledger = Some(file);
         Ok(())
     }
 
     pub fn reserve(self: &Arc<Self>, bytes: u64) -> Result<CacheReservation, ReportError> {
         check_deadline(self.deadline)?;
-        let mut state = self.state.lock().map_err(|_| full())?;
-        if self
-            .remaining(&state)
-            .is_none_or(|remaining| bytes > remaining)
-        {
+        let mut state = self.lock()?;
+        if bytes > self.remaining(&state).ok_or_else(full)? {
             return Err(full());
         }
         state.reserved += bytes;
@@ -307,9 +501,15 @@ impl CacheQuota {
 
     pub(crate) fn check_snapshot(&self, path: &Path, exists: bool) -> Result<(), ReportError> {
         let key = self.relative(path)?;
-        let state = self.state.lock().map_err(|_| full())?;
+        let state = self.lock()?;
         match (state.entries.get(&key), exists) {
             (None, false) | (Some(Entry { pending: false, .. }), true) => Ok(()),
+            (
+                Some(Entry {
+                    verified: Some(id), ..
+                }),
+                true,
+            ) if file_info(&fs::File::open(path)?)?.0 == *id => Ok(()),
             (None, true) => Err(ReportError::new("PROCESSING_UNKNOWN_FILE", "快照未登记")),
             _ => Err(ReportError::new(
                 "PROCESSING_WRITE_CONFLICT",
@@ -319,21 +519,18 @@ impl CacheQuota {
     }
 
     pub fn used_bytes(&self) -> Result<u64, ReportError> {
-        Ok(self.state.lock().map_err(|_| full())?.used + self.control_bytes)
+        Ok(self.lock()?.used + self.control_bytes)
     }
 
     pub fn write(self: &Arc<Self>, path: &Path, bytes: &[u8]) -> Result<(), ReportError> {
-        write_immutable(
-            path,
-            bytes,
-            Some(&mut self.reserve(write_reservation_bytes(bytes.len() as u64))?),
-            "PROCESSING_PATH_REDIRECTED",
-            |error| Err(error.into()),
-        )
+        self.reserve(write_reservation_bytes(bytes.len() as u64))?
+            .write_immutable(path, bytes, "PROCESSING_PATH_REDIRECTED", |error| {
+                Err(error.into())
+            })
     }
 
     pub fn expired(&self) -> Result<Vec<PathBuf>, ReportError> {
-        let state = self.state.lock().map_err(|_| full())?;
+        let state = self.lock()?;
         self.expired_paths(&state)
     }
 
@@ -353,8 +550,7 @@ impl CacheQuota {
     }
 
     pub fn available_bytes(&self) -> Result<u64, ReportError> {
-        let state = self.state.lock().map_err(|_| full())?;
-
+        let state = self.lock()?;
         Ok(self.remaining(&state).unwrap_or(0))
     }
 
@@ -367,9 +563,9 @@ impl CacheQuota {
 
     /// The caller must release database references before removing a registered object.
     pub fn remove(&self, path: &Path) -> Result<(), ReportError> {
-        let mut state = self.state.lock().map_err(|_| full())?;
+        let mut state = self.lock()?;
         self.remove_entry(&mut state, path)?;
-        self.save(&state)
+        self.save(&mut state)
     }
 
     fn remove_entry(&self, state: &mut State, path: &Path) -> Result<(), ReportError> {
@@ -384,82 +580,88 @@ impl CacheQuota {
                 "禁止清理待写材料",
             ));
         }
+        let charged = entry.charged;
+        self.remove_path(path, entry.verified)?;
+        state.used = state.used.saturating_sub(charged);
+        state.entries_mut().remove(&relative);
+        Ok(())
+    }
+
+    fn material_info(&self, path: &Path) -> Result<Option<fs::Metadata>, ReportError> {
+        check_deadline(self.deadline)?;
+        checked_metadata(path, "PROCESSING_PATH_REDIRECTED")
+    }
+
+    fn size(&self, path: &Path) -> Result<u64, ReportError> {
+        match self.material_info(path)? {
+            Some(info) if info.is_file() => Ok(info.len()),
+            Some(_) => self.measure(path, None),
+            None => Ok(0),
+        }
+    }
+
+    fn remove_path(&self, path: &Path, owner: Option<FileId>) -> Result<(), ReportError> {
+        let Some(info) = self.material_info(path)? else {
+            return Ok(());
+        };
+        if !info.is_file() {
+            return Err(conflict());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::*};
+            options
+                .access_mode(GENERIC_READ | DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let file = options.open(path)?;
+        if crate::infra::fs::is_redirect(&file.metadata()?) {
+            return Err(conflict());
+        }
+        if owner.is_some() && owner != Some(file_info(&file)?.0) {
+            return Err(conflict());
+        }
         if let Some((_, expected)) = path
             .file_name()
-            .and_then(|name| name.to_str())
+            .and_then(|s| s.to_str())
             .and_then(parse_snapshot_filename)
         {
-            if optional_file_sha256(path, "PROCESSING_PATH_REDIRECTED")?
-                .is_some_and(|actual| actual != expected)
-            {
+            if daily_parsers::reader_sha256(&file)? != expected {
                 return Err(ReportError::new(
                     "SNAPSHOT_HASH_MISMATCH",
                     "已登记的快照内容发生变化，保留原文件",
                 ));
             }
         }
-        let size = self.remove_path(path)?;
-        state.used = state.used.saturating_sub(size);
-        state.entries.remove(&relative);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            };
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    (&raw const disposition).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            check_file(&fs::File::open(path)?, &file)?;
+            fs::remove_file(path)?;
+        }
         Ok(())
-    }
-
-    fn measured_files(
-        &self,
-        root: &Path,
-        read_failed: fn() -> ReportError,
-    ) -> impl Iterator<Item = Result<(walkdir::DirEntry, u64), ReportError>> + '_ {
-        walkdir::WalkDir::new(root)
-            .follow_links(false)
-            .max_open(16)
-            .into_iter()
-            .filter_map(move |entry| {
-                let read = || -> Result<_, ReportError> {
-                    check_deadline(self.deadline)?;
-                    let entry = entry.map_err(|_| read_failed())?;
-                    reject_redirects(entry.path(), "PROCESSING_PATH_REDIRECTED")?;
-                    if !entry.file_type().is_file() {
-                        return Ok(None);
-                    }
-                    let size = entry.metadata().map_err(|_| full())?.len();
-                    Ok(Some((entry, size)))
-                };
-                read().transpose()
-            })
-    }
-
-    fn material_info(&self, path: &Path) -> Result<Option<fs::Metadata>, ReportError> {
-        check_deadline(self.deadline)?;
-        reject_redirects(path, "PROCESSING_PATH_REDIRECTED")?;
-        match fs::symlink_metadata(path) {
-            Ok(info) => Ok(Some(info)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn size(&self, path: &Path) -> Result<u64, ReportError> {
-        match self.material_info(path)? {
-            Some(info) if info.is_file() => Ok(info.len()),
-            Some(_) => self
-                .measured_files(path, full)
-                .try_fold(0_u64, |sum, item| Ok(sum.saturating_add(item?.1))),
-            None => Ok(0),
-        }
-    }
-
-    fn remove_path(&self, path: &Path) -> Result<u64, ReportError> {
-        let Some(info) = self.material_info(path)? else {
-            return Ok(0);
-        };
-        if !info.is_file() {
-            return Err(ReportError::new(
-                "PROCESSING_WRITE_CONFLICT",
-                "登记路径不是普通文件",
-            ));
-        }
-        fs::remove_file(path)?;
-        Ok(info.len())
     }
 }
 
@@ -467,14 +669,15 @@ pub struct CacheReservation {
     quota: Arc<CacheQuota>,
     bytes: u64,
     ledger_bytes: usize,
-    paths: BTreeMap<PathBuf, (String, TrackedPath)>,
+    paths: BTreeMap<PathBuf, (String, Ownership)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrackedPath {
-    Owned,
+// Registration alone never permits rollback to remove another writer's file.
+enum Ownership {
+    Declared,
+    Owned(fs::File),
     Uninstalled,
-    VerifiedExisting,
+    VerifiedExisting(fs::File),
 }
 
 impl CacheReservation {
@@ -483,13 +686,9 @@ impl CacheReservation {
         inputs: &[PathBuf],
         output: &Path,
     ) -> Result<(), ReportError> {
-        let entry = |pending| Entry {
-            created: self.quota.now,
-            pending,
-        };
         let mut additions = BTreeMap::new();
         for input in inputs {
-            additions.insert(self.quota.relative(input)?, entry(false));
+            additions.insert(self.quota.relative(input)?, self.quota.entry(false));
         }
         let output_key = self.quota.relative(output)?;
         let (directory, _) = output_key.rsplit_once('/').ok_or_else(full)?;
@@ -497,31 +696,49 @@ impl CacheReservation {
             "{directory}/{STAGE_PREFIX}{}",
             "0".repeat(STAGE_RANDOM_CHARS)
         );
-        additions.insert(temporary, entry(true));
-        additions.insert(output_key, entry(true));
-        let mut state = self.quota.state.lock().map_err(|_| full())?;
-        let growth =
-            serde_json::to_vec(&additions)?.len() - 1 - usize::from(state.entries.is_empty());
+        additions.insert(temporary, self.quota.entry(true));
+        additions.insert(output_key, self.quota.entry(true));
+        let mut state = self.quota.lock()?;
+        let growth = serde_json::to_vec(&additions)?.len() - 1;
         let reserved = state.reserved_ledger - self.ledger_bytes + growth;
-        if serde_json::to_vec(&state.entries)?.len() + reserved
-            > CacheQuota::ledger_limit(self.quota.control_bytes)
-        {
-            return Err(full());
-        }
+        let current = match state.encoded_len {
+            Some(len) => len,
+            None => state.encode()?.len(),
+        };
+        self.quota.check_ledger(state.peak(current, reserved))?;
         state.reserved_ledger = reserved;
         self.ledger_bytes = growth;
         Ok(())
     }
 
     pub fn track(&mut self, path: &Path) -> Result<(), ReportError> {
-        self.track_paths(&[(path, TrackedPath::Owned)])
+        self.track_paths(&[path], false)
+    }
+
+    pub(crate) fn write_immutable(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        redirect_code: &'static str,
+        verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
+    ) -> Result<(), ReportError> {
+        check_deadline(self.quota.deadline)?;
+        self.quota.relative(path)?;
+        if self.bytes < write_reservation_bytes(bytes.len() as u64) {
+            return Err(full());
+        }
+        let installed = write_immutable_file(
+            path,
+            bytes,
+            redirect_code,
+            |parent| self.stage_immutable(path, parent),
+            verify_existing,
+        )?;
+        self.commit_immutable(path, installed)
     }
 
     fn track_immutable(&mut self, path: &Path, temporary: &Path) -> Result<(), ReportError> {
-        self.track_paths(&[
-            (path, TrackedPath::Uninstalled),
-            (temporary, TrackedPath::Uninstalled),
-        ])
+        self.track_paths(&[path, temporary], true)
     }
 
     fn stage_immutable(
@@ -534,7 +751,7 @@ impl CacheReservation {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let temporary = tempfile::Builder::new()
+        let mut temporary = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .rand_bytes(STAGE_RANDOM_CHARS)
             .make_in(parent, |candidate| {
@@ -545,17 +762,19 @@ impl CacheReservation {
                 options.open(candidate).map_err(std::io::Error::other)
             })
             .map_err(|error| registration_error.unwrap_or_else(|| error.into()))?;
-        self.paths.get_mut(temporary.path()).unwrap().1 = TrackedPath::Owned;
+        temporary.disable_cleanup(true);
+        self.paths.get_mut(temporary.path()).unwrap().1 =
+            Ownership::Owned(temporary.as_file().try_clone()?);
         Ok(temporary)
     }
 
-    fn track_paths(&mut self, paths: &[(&Path, TrackedPath)]) -> Result<(), ReportError> {
-        let mut state = self.quota.state.lock().map_err(|_| full())?;
-        let mut tracked: BTreeMap<_, (String, TrackedPath)> = BTreeMap::new();
-        for &(path, kind) in paths {
+    fn track_paths(&mut self, paths: &[&Path], immutable: bool) -> Result<(), ReportError> {
+        let mut state = self.quota.lock()?;
+        let mut tracked = BTreeMap::new();
+        for &path in paths {
             let key = self.quota.relative(path)?;
             if state.entries.contains_key(&key)
-                || tracked.values().any(|(tracked_key, _)| tracked_key == &key)
+                || tracked.contains_key(&key)
                 || path.try_exists()?
             {
                 return Err(ReportError::new(
@@ -563,26 +782,30 @@ impl CacheReservation {
                     "处理路径已经存在",
                 ));
             }
-            tracked.insert(path.to_owned(), (key, kind));
+            tracked.insert(key, path);
         }
-        let entries = tracked.values().map(|(key, _)| {
-            (
-                key.clone(),
-                Entry {
-                    created: self.quota.now,
-                    pending: true,
-                },
-            )
-        });
-        state.entries.extend(entries);
-        state.reserved_ledger -= std::mem::take(&mut self.ledger_bytes);
-        if let Err(error) = self.quota.save(&state) {
-            for (key, _) in tracked.values() {
-                state.entries.remove(key);
+        for key in tracked.keys() {
+            state
+                .entries_mut()
+                .insert(key.clone(), self.quota.entry(true));
+        }
+        state.reserved_ledger -= self.ledger_bytes;
+        if let Err(error) = self.quota.save(&mut state) {
+            state.reserved_ledger += self.ledger_bytes;
+            for key in tracked.keys() {
+                state.entries_mut().remove(key);
             }
             return Err(error);
         }
-        self.paths.append(&mut tracked);
+        self.ledger_bytes = 0;
+        for (key, path) in tracked {
+            let ownership = if immutable {
+                Ownership::Uninstalled
+            } else {
+                Ownership::Declared
+            };
+            self.paths.insert(path.to_owned(), (key, ownership));
+        }
         Ok(())
     }
 
@@ -592,8 +815,8 @@ impl CacheReservation {
         installed: ImmutableInstall,
     ) -> Result<(), ReportError> {
         self.paths.get_mut(path).unwrap().1 = match installed {
-            ImmutableInstall::Created => TrackedPath::Owned,
-            ImmutableInstall::VerifiedExisting => TrackedPath::VerifiedExisting,
+            ImmutableInstall::Created(file) => Ownership::Owned(file),
+            ImmutableInstall::VerifiedExisting(file) => Ownership::VerifiedExisting(file),
         };
         self.commit_paths(&[path.to_owned()])
     }
@@ -605,26 +828,57 @@ impl CacheReservation {
     fn commit_paths(&mut self, paths: &[PathBuf]) -> Result<(), ReportError> {
         let mut total = 0u64;
         let mut retained = 0u64;
-        for path in self.paths.keys() {
+        let mut kept = Vec::with_capacity(paths.len());
+        for (path, (key, ownership)) in &mut self.paths {
             let size = self.quota.size(path)?;
+            let verified = match ownership {
+                Ownership::Owned(file) | Ownership::VerifiedExisting(file) => {
+                    Some(check_file(&fs::File::open(path)?, file)?)
+                }
+                Ownership::Declared if path.is_file() => {
+                    let file = fs::File::open(path)?;
+                    let id = file_info(&file)?.0;
+                    *ownership = Ownership::Owned(file);
+                    Some(id)
+                }
+                Ownership::Declared if path.is_dir() => None,
+                _ => return Err(conflict()),
+            };
             total = total.saturating_add(size);
             if paths.contains(path) {
                 retained = retained.saturating_add(size);
+                let pending = matches!(ownership, Ownership::VerifiedExisting(_));
+                kept.push((
+                    key.clone(),
+                    Entry {
+                        charged: size,
+                        verified,
+                        ..self.quota.entry(pending)
+                    },
+                ));
             }
         }
         if total > self.bytes || paths.iter().any(|path| !self.paths.contains_key(path)) {
             return Err(full());
         }
-        let mut state = self.quota.state.lock().map_err(|_| full())?;
-        for (path, (key, _)) in &self.paths {
-            if paths.contains(path) {
-                state.entries.get_mut(key).ok_or_else(full)?.pending = false;
-            } else {
-                self.quota.remove_path(path)?;
-                state.entries.remove(key);
+        let mut state = self.quota.lock()?;
+        for (path, (key, ownership)) in &self.paths {
+            if !paths.contains(path) {
+                let Ownership::Owned(file) = ownership else {
+                    return Err(conflict());
+                };
+                self.quota.remove_path(path, Some(file_info(file)?.0))?;
+                state.entries_mut().remove(key);
             }
         }
-        self.quota.save(&state)?;
+        state.entries_mut().extend(kept);
+        if let Err(error) = self.quota.save(&mut state) {
+            for path in paths {
+                let key = &self.paths[path].0;
+                *state.entries_mut().get_mut(key).unwrap() = self.quota.entry(true);
+            }
+            return Err(error);
+        }
         state.used = state.used.saturating_add(retained);
         state.reserved -= retained;
         self.bytes -= retained;
@@ -634,7 +888,7 @@ impl CacheReservation {
 
     pub(crate) fn shrink_to(&mut self, bytes: u64) -> Result<(), ReportError> {
         let release = self.bytes.checked_sub(bytes).ok_or_else(full)?;
-        self.quota.state.lock().map_err(|_| full())?.reserved -= release;
+        self.quota.lock()?.reserved -= release;
         self.bytes = bytes;
         Ok(())
     }
@@ -642,68 +896,40 @@ impl CacheReservation {
 
 impl Drop for CacheReservation {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.quota.state.lock() {
-            state.reserved -= self.bytes;
-            state.reserved_ledger -= self.ledger_bytes;
-            if self.paths.is_empty() {
-                return;
-            }
-            let mut residual = 0_u64;
-            for (path, (key, kind)) in &self.paths {
-                let forget = match kind {
-                    TrackedPath::Uninstalled => true,
-                    TrackedPath::VerifiedExisting => false,
-                    TrackedPath::Owned => self.quota.remove_path(path).is_ok(),
-                };
-                if forget {
-                    state.entries.remove(key);
-                } else {
-                    // Keep verified files and failed cleanups pending and charged.
-                    if let Some(entry) = state.entries.get_mut(key) {
-                        entry.pending = true;
-                    }
-                    residual = residual.saturating_add(self.quota.size(path).unwrap_or(self.bytes));
-                }
-            }
-            state.used = state.used.saturating_add(residual);
-            let _ = self.quota.save(&state);
+        let Ok(mut state) = self.quota.lock() else {
+            return;
+        };
+        state.reserved -= self.bytes;
+        state.reserved_ledger -= self.ledger_bytes;
+        if self.paths.is_empty() {
+            return;
         }
+        for (path, (key, ownership)) in &self.paths {
+            let forget = match ownership {
+                Ownership::Uninstalled => true,
+                Ownership::Declared => matches!(path.try_exists(), Ok(false)),
+                Ownership::VerifiedExisting(_) => false,
+                Ownership::Owned(file) => file_info(file)
+                    .is_ok_and(|(id, _)| self.quota.remove_path(path, Some(id)).is_ok()),
+            };
+            if forget {
+                state.entries_mut().remove(key);
+                continue;
+            }
+            // Keep verified files and failed cleanups pending and charged.
+            if let Some(entry) = state.entries_mut().get_mut(key) {
+                entry.pending = true;
+            }
+            let size = self.quota.size(path).unwrap_or(self.bytes);
+            state.used = state.used.saturating_add(size);
+        }
+        let _ = self.quota.save(&mut state);
     }
 }
 
 pub(crate) const fn write_reservation_bytes(bytes: u64) -> u64 {
     // The staged and installed names may coexist until the temporary handle closes.
     bytes.saturating_mul(2)
-}
-
-pub(crate) fn write_immutable(
-    path: &Path,
-    bytes: &[u8],
-    mut reservation: Option<&mut CacheReservation>,
-    redirect_code: &'static str,
-    verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
-) -> Result<(), ReportError> {
-    if let Some(held) = &reservation {
-        check_deadline(held.quota.deadline)?;
-        held.quota.relative(path)?;
-        if held.bytes < write_reservation_bytes(bytes.len() as u64) {
-            return Err(full());
-        }
-    }
-    let installed = write_immutable_file(
-        path,
-        bytes,
-        redirect_code,
-        |parent| match &mut reservation {
-            Some(reservation) => reservation.stage_immutable(path, parent),
-            None => temporary_file(parent),
-        },
-        verify_existing,
-    )?;
-    if let Some(reservation) = reservation {
-        reservation.commit_immutable(path, installed)?;
-    }
-    Ok(())
 }
 
 pub fn check_deadline(deadline: Instant) -> Result<(), ReportError> {
@@ -855,7 +1081,10 @@ mod tests {
         let session = acquire();
         let folder = session.snapshots_dir().join("a".repeat(32));
         fs::create_dir_all(&folder).unwrap();
-        let path = folder.join(format!("model-request-{}.json", "b".repeat(64)));
+        let path = folder.join(format!(
+            "model-request-{}.json",
+            crate::infra::json::digest(CONTENT)
+        ));
         let temporary = folder.join(".tmp123456");
         let mut reservation = session.quota.reserve(128).unwrap();
         reservation.track_immutable(&path, &temporary).unwrap();
@@ -875,6 +1104,295 @@ mod tests {
         }
         recovered.quota.remove(&temporary).unwrap();
         assert_eq!(fs::read(path).unwrap(), CONTENT);
+    }
+
+    #[test]
+    fn mismatched_pending_links_are_not_recovered_as_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = open(dir.path());
+        let root = quota.root.join("snapshots");
+        fs::create_dir(&root).unwrap();
+        let path = root.join(format!(
+            "input-{}.json",
+            crate::infra::json::digest(CONTENT)
+        ));
+        let temporary = root.join(".tmp123456");
+        let mut held = quota.reserve(128).unwrap();
+        held.track_immutable(&path, &temporary).unwrap();
+        fs::write(&temporary, b"unverified").unwrap();
+        fs::hard_link(&temporary, &path).unwrap();
+        std::mem::forget(held);
+        drop(quota);
+        let reopened = open(dir.path());
+        assert!(reopened.remove(&temporary).is_err());
+        assert!(reopened.check_snapshot(&path, true).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"unverified");
+        assert_eq!(fs::read(&path).unwrap(), b"unverified");
+    }
+
+    #[test]
+    fn response_reservation_counts_recovered_entries_and_excludes_failed_registrations() {
+        let now = DateTime::from_timestamp(1_798_000_000, 123_456_789).unwrap();
+        let entry = |pending| Entry {
+            created: now,
+            pending,
+            charged: 0,
+            verified: None,
+        };
+        let hashed = format!(
+            "恢复记录/input-{}.json",
+            crate::infra::json::digest(CONTENT)
+        );
+        for (existing, pending) in [
+            ("恢复记录.json", true),
+            (hashed.as_str(), true),
+            (hashed.as_str(), false),
+        ] {
+            let response = "snapshots/response.json";
+            let peak = serde_json::to_vec(&BTreeMap::from([
+                (existing, entry(pending)),
+                (response, entry(true)),
+                ("snapshots/.tmp000000", entry(true)),
+            ]))
+            .unwrap()
+            .len() as u64;
+
+            for limit in [peak - 1, peak] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let ledger =
+                    serde_json::to_vec(&BTreeMap::from([(existing, entry(pending))])).unwrap();
+                fs::write(root.join(".cache-ledger.json"), &ledger).unwrap();
+                fs::create_dir_all(root.join(existing).parent().unwrap()).unwrap();
+                fs::write(root.join(existing), CONTENT).unwrap();
+                let session = ProcessingSession::at(
+                    root,
+                    now,
+                    Instant::now() + Duration::from_secs(30),
+                    32_768,
+                    limit * 4,
+                    Duration::ZERO,
+                )
+                .unwrap();
+                let quota = &session.quota;
+                assert_eq!(quota.lock().unwrap().entries[existing].pending, pending);
+                let check = || {
+                    let mut held = quota.reserve(16).unwrap();
+                    let result = held.reserve_ledger(&[], &root.join(response));
+                    if limit < peak {
+                        assert_eq!(result.unwrap_err().code, "PROCESSING_CACHE_FULL");
+                    } else {
+                        result.unwrap();
+                    }
+                };
+                check();
+                let blocker = root.join(".cache-ledger.next");
+                fs::create_dir(&blocker).unwrap();
+                let mut failed = quota.reserve(32).unwrap();
+                assert_eq!(
+                    failed.track(&root.join("other")).unwrap_err().code,
+                    "IO_FAILED"
+                );
+                drop(failed);
+                fs::remove_dir(blocker).unwrap();
+                check();
+                assert_eq!(fs::read(root.join(".cache-ledger.json")).unwrap(), ledger);
+                assert_eq!(fs::read(root.join(existing)).unwrap(), CONTENT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_stage_is_not_installed_at_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = open(dir.path());
+        let path = quota.root.join("snapshot.json");
+        let saved = quota.root.join("saved");
+        let mut stage = PathBuf::new();
+        let result = install_snapshot(
+            &quota,
+            &path,
+            |temporary| {
+                stage = temporary.to_owned();
+                fs::rename(temporary, &saved)?;
+                fs::write(temporary, b"external")?;
+                Ok(())
+            },
+            |_| panic!(),
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"external");
+        assert!(quota.remove(&stage).is_err());
+    }
+
+    #[test]
+    fn ledger_replacement_cannot_be_overwritten_by_a_stale_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = open(dir.path());
+        let path = dir.path().join(LEDGER);
+        fs::rename(&path, dir.path().join("saved")).unwrap();
+        fs::write(&path, b"new owner").unwrap();
+        assert_eq!(
+            quota
+                .write(&dir.path().join("item"), CONTENT)
+                .unwrap_err()
+                .code,
+            "PROCESSING_WRITE_CONFLICT"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new owner");
+        assert!(!dir.path().join(NEXT).exists());
+    }
+
+    #[test]
+    fn identical_replacement_is_not_owned_by_the_failed_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let quota = open(dir.path());
+        let path = quota.root.join("snapshot.json");
+        let mut held = quota.reserve(128).unwrap();
+        let installed = write_immutable_file(
+            &path,
+            CONTENT,
+            "SNAPSHOT_PATH_REDIRECTED",
+            |parent| held.stage_immutable(&path, parent),
+            |_| panic!(),
+        )
+        .unwrap();
+        fs::rename(&path, quota.root.join("saved")).unwrap();
+        fs::write(&path, CONTENT).unwrap();
+        fs::create_dir(quota.root.join(".cache-ledger.next")).unwrap();
+        assert!(held.commit_immutable(&path, installed).is_err());
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), CONTENT);
+        assert!(quota.remove(&path).is_err());
+    }
+
+    #[test]
+    fn recovered_matching_bytes_allow_reuse_but_not_automatic_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let run = "c".repeat(32);
+        let path = format!("{run}/input-{}.json", crate::infra::json::digest(CONTENT));
+        let acquire = |days| {
+            ProcessingSession::at(
+                dir.path(),
+                now + chrono::Duration::days(days),
+                Instant::now() + Duration::from_secs(30),
+                32_768,
+                8192,
+                Duration::ZERO,
+            )
+            .unwrap()
+        };
+        let s = acquire(0);
+        let file = s.snapshots_dir().join(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut held = s.quota.reserve(128).unwrap();
+        held.track_immutable(&file, &file.with_file_name(".tmp123456"))
+            .unwrap();
+        fs::write(&file, CONTENT).unwrap();
+        std::mem::forget(held);
+        drop(s);
+        for days in [8, 9] {
+            let s = acquire(days);
+            s.prune_snapshots().unwrap();
+            assert_eq!(fs::read(&file).unwrap(), CONTENT);
+            let store = crate::snapshots::SnapshotStore::with_quota(
+                s.snapshots_dir(),
+                24_576,
+                s.quota.clone(),
+            )
+            .unwrap();
+            assert_eq!(store.put_bytes(&run, "input", CONTENT).unwrap().path, path);
+            assert!(s.quota.remove(&file).is_err());
+            assert_eq!(s.quota.used_bytes().unwrap(), 8192 + CONTENT.len() as u64);
+        }
+    }
+
+    #[test]
+    fn unproven_temporary_is_not_adopted_after_a_failed_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let acquire = |time| {
+            ProcessingSession::at(
+                dir.path(),
+                time,
+                Instant::now() + Duration::from_secs(30),
+                32_768,
+                8192,
+                Duration::ZERO,
+            )
+            .unwrap()
+        };
+        let session = acquire(now);
+        let folder = session.snapshots_dir().join("a".repeat(32));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!(
+            "input-{}.json",
+            crate::infra::json::digest(CONTENT)
+        ));
+        let stage = folder.join(".tmp123456");
+        let mut held = session.quota.reserve(128).unwrap();
+        held.track_immutable(&path, &stage).unwrap();
+        fs::write(&stage, b"foreign").unwrap();
+        let blocker = dir.path().join(".cache-ledger.next");
+        fs::create_dir(&blocker).unwrap();
+        drop(held);
+        fs::remove_dir(blocker).unwrap();
+        drop(session);
+        for days in [8, 9] {
+            let recovered = acquire(now + chrono::Duration::days(days));
+            recovered.prune_snapshots().unwrap();
+            assert_eq!(fs::read(&stage).unwrap(), b"foreign");
+            assert!(recovered.quota.remove(&stage).is_err());
+            assert_eq!(recovered.quota.used_bytes().unwrap(), 8199);
+        }
+    }
+
+    #[test]
+    fn empty_ledger_reservation_accounts_for_the_first_separator() {
+        let now = Utc::now();
+        let key = format!(
+            "snapshots/{}/model-response-{}.json",
+            "a".repeat(32),
+            "b".repeat(64)
+        );
+        let temp = format!("snapshots/{}/.tmp123456", "a".repeat(32));
+        let pending = || Entry {
+            created: now,
+            pending: true,
+            charged: 0,
+            verified: None,
+        };
+        let peak = serde_json::to_vec(&BTreeMap::from([
+            (&*key, pending()),
+            (&*temp, pending()),
+            ("other", pending()),
+        ]))
+        .unwrap()
+        .len() as u64;
+        for limit in [peak - 1, peak] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = ProcessingSession::at(
+                dir.path(),
+                now,
+                Instant::now() + Duration::from_secs(30),
+                32_768,
+                4 * limit,
+                Duration::ZERO,
+            )
+            .unwrap();
+            let mut held = s.quota.reserve(128).unwrap();
+            let path = s.quota.root.join(&key);
+            held.reserve_ledger(&[], &path).unwrap();
+            let mut other = s.quota.reserve(128).unwrap();
+            assert_eq!(
+                other.track(&s.quota.root.join("other")).is_ok(),
+                limit == peak
+            );
+            held.track_immutable(&path, &s.quota.root.join(&temp))
+                .unwrap();
+        }
     }
 
     #[test]
