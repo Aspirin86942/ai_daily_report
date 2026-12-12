@@ -214,6 +214,7 @@ impl<'a> Publisher<'a> {
         config: Option<&crate::config::AppConfig>,
         require_installed: bool,
     ) -> Result<PathBuf, ReportError> {
+        run.check_publication_conflict()?;
         let staged = run.phase == RunPhase::DbCommitted;
         let markdown = run
             .markdown
@@ -232,12 +233,6 @@ impl<'a> Publisher<'a> {
         let changed = || ReportError::new("OUTPUT_CONFLICT", "恢复期间已安装的日报正文发生变化");
         if require_installed && !already_written {
             return Err(changed());
-        }
-        if already_written && run.error_code.as_deref() == Some("OUTPUT_CONFLICT_CAPTURED") {
-            return Err(ReportError::new(
-                "OUTPUT_CONFLICT_CAPTURED",
-                "替换期间的外部修改已保存，需先处理冲突",
-            ));
         }
         if !already_written && existing.is_some() && !(staged && existing == run.previous_sha256) {
             self.conflict(run, body)?;
@@ -261,7 +256,8 @@ impl<'a> Publisher<'a> {
                 &run.run_id,
                 &expected,
                 now,
-                report.as_ref().map(|report| (run, report)),
+                Some(run),
+                report.as_ref(),
             )?;
         }
         Ok(target)

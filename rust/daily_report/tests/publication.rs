@@ -330,13 +330,30 @@ fn captured_race_requires_conflict_resolution_before_history_changes() {
     f.stage(&id, body);
     let path = f.publisher().output_path("2026-10-11").unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, body).unwrap();
+    fs::write(&path, body).unwrap();
     f.store
         .fail(&id, "OUTPUT_CONFLICT_CAPTURED", false, now())
         .unwrap();
     assert_eq!(
         f.publisher().publish(&id, now()).unwrap_err().code,
         "OUTPUT_CONFLICT_CAPTURED"
+    );
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        f.publisher().publish(&id, now()).unwrap_err().code,
+        "OUTPUT_CONFLICT_CAPTURED"
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        f.store
+            .mark_published(&id, &digest(body.as_bytes()), now())
+            .unwrap_err()
+            .code,
+        "OUTPUT_CONFLICT_CAPTURED"
+    );
+    assert_eq!(
+        f.store.get(&id).unwrap().error_code.as_deref(),
+        Some("OUTPUT_CONFLICT_CAPTURED")
     );
     assert!(f.store.current("2026-10-11").unwrap().is_none());
 }

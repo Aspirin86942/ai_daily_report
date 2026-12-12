@@ -873,6 +873,45 @@ fn interrupted_replacement_only_finishes_the_installed_authorized_report() {
 }
 
 #[test]
+fn retained_conflict_does_not_prevent_repair_of_a_later_publication() {
+    let fixture = Fixture::new();
+    let app = &fixture.app;
+    let first = run_daily(fixture.request(), app).unwrap();
+    let captured = fixture.request().context;
+    app.store
+        .create_personal(
+            &captured,
+            "report",
+            &captured.run_id,
+            Some("冲突候选"),
+            captured.started_at,
+        )
+        .unwrap();
+    app.store.connection().unwrap().execute(
+        "UPDATE report_runs SET phase='db_committed',status='failed',previous_run_id=?1,error_code='OUTPUT_CONFLICT_CAPTURED' WHERE run_id=?2",
+        [&first.run_id, &captured.run_id],
+    ).unwrap();
+    let mut request = fixture.request();
+    request.scheduled = false;
+    request.regeneration_reason = Some("使用当前资料重新生成".into());
+    let latest = run_daily(request, app).unwrap();
+    let path = latest.output_path.unwrap();
+    fs::remove_file(&path).unwrap();
+    let fixed = ai_daily_report::run::repair_output(app, &latest.target_date, Utc::now()).unwrap();
+    assert_eq!(fixed.run_id, latest.run_id);
+    assert_eq!(fs::read_to_string(path).unwrap(), latest.markdown);
+    assert_eq!(
+        app.store
+            .get(&captured.run_id)
+            .unwrap()
+            .error_code
+            .as_deref(),
+        Some("OUTPUT_CONFLICT_CAPTURED")
+    );
+    assert!(fixture.sent.lock().unwrap().is_empty());
+}
+
+#[test]
 fn staged_first_publication_rechecks_permissions_but_published_byte_repair_is_historical() {
     use ai_daily_report::{publish::Publisher, store::StagedReport};
     let f = Fixture::new();

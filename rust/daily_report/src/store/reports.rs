@@ -29,6 +29,18 @@ pub struct StagedReport<'a> {
     pub publication_fingerprint: &'a str,
 }
 
+impl RunRecord {
+    pub(crate) fn check_publication_conflict(&self) -> Result<(), ReportError> {
+        if self.error_code.as_deref() == Some("OUTPUT_CONFLICT_CAPTURED") {
+            return Err(ReportError::new(
+                "OUTPUT_CONFLICT_CAPTURED",
+                "替换期间的外部修改已保存，需先处理冲突",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn insert_sources(conn: &Connection, id: &str, sources: &[Value]) -> Result<(), ReportError> {
     let mut insert = conn
         .prepare("INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES (?,?,?)")?;
@@ -111,7 +123,7 @@ impl Store {
         verified_sha256: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
-        self.confirm_publication(id, verified_sha256, now, None)
+        self.confirm_publication(id, verified_sha256, now, None, None)
     }
 
     pub(crate) fn confirm_publication(
@@ -119,14 +131,16 @@ impl Store {
         id: &str,
         verified_sha256: &str,
         now: DateTime<Utc>,
-        checked: Option<(&RunRecord, &PersonalReport)>,
+        observed: Option<&RunRecord>,
+        checked: Option<&PersonalReport>,
     ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = read_run(&tx, id)?;
+        run.check_publication_conflict()?;
         if run.phase != RunPhase::DbCommitted
             || run.expected_sha256.as_deref() != Some(verified_sha256)
-            || checked.is_some_and(|(observed, _)| observed != &run)
+            || observed.is_some_and(|prior| prior != &run)
         {
             return Err(ReportError::new(
                 "PUBLICATION_NOT_VERIFIED",
@@ -136,7 +150,7 @@ impl Store {
         if matches!(run.run_kind.as_str(), "weekly" | "monthly") {
             super::periods::mark_published(&tx, &run, now)?;
         } else {
-            mark_daily_published(&tx, &run, now, checked.map(|(_, report)| report))?;
+            mark_daily_published(&tx, &run, now, observed.and(checked))?;
         }
         tx.execute("UPDATE report_runs SET phase='published',status='succeeded',error_code=NULL,updated_at=?,finished_at=? WHERE run_id=?", params![timestamp(now),timestamp(now),id])?;
         tx.commit()?;
@@ -588,13 +602,20 @@ mod tests {
         db.execute("UPDATE report_runs SET phase='db_committed',markdown=?,report_json=?,expected_sha256=? WHERE run_id=?",
             params![text,raw,sha,id]).unwrap();
         let observed = store.get(&id).unwrap();
-        let commit = || store.confirm_publication(&id, &sha, now, Some((&observed, &report)));
+        let commit = || store.confirm_publication(&id, &sha, now, Some(&observed), Some(&report));
         db.execute(
             "UPDATE report_runs SET report_json='{}' WHERE run_id=?",
             [&id],
         )
         .unwrap();
         assert_eq!(commit().unwrap_err().code, "PUBLICATION_NOT_VERIFIED");
+        assert_eq!(
+            store
+                .confirm_publication(&id, &sha, now, Some(&observed), None)
+                .unwrap_err()
+                .code,
+            "PUBLICATION_NOT_VERIFIED"
+        );
         db.execute(
             "UPDATE report_runs SET report_json=?,markdown='变更' WHERE run_id=?",
             params![raw, id],

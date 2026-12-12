@@ -176,12 +176,16 @@ pub fn repair_output(
 ) -> Result<ReportOutcome, ReportError> {
     crate::types::parse_date(date)?;
     let _lock = app.acquire_report_lock()?;
+    let current = app.store.current(date)?;
     let run = app
         .store
         .pending(Some(date))?
         .into_iter()
-        .find(|r| r.phase == RunPhase::DbCommitted)
-        .or(app.store.current(date)?)
+        .find(|r| {
+            r.phase == RunPhase::DbCommitted
+                && r.previous_run_id.as_ref() == current.as_ref().map(|current| &current.run_id)
+        })
+        .or(current)
         .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "目标日期没有可恢复的正文"))?;
     repair_record(app, run, now, false)
 }
