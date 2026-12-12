@@ -33,7 +33,7 @@ pub(crate) fn prepare_scan(
     full: &Selection,
     publication: Option<&PublicationRules>,
 ) -> Result<PlannedStep, ReportError> {
-    full.validate()?;
+    full.validate_admission()?;
     let (version, prompt_version) = if publication.is_some() {
         (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
     } else {

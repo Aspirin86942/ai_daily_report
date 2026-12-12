@@ -118,11 +118,11 @@ impl Selection {
         self.materials.iter().map(|material| &material.source)
     }
 
-    pub fn validate(&self) -> Result<(), ReportError> {
+    pub(crate) fn validate_admission(&self) -> Result<(), ReportError> {
         self.validate_with_file_limit(MAX_FILE_CHARS)
     }
 
-    pub(crate) fn validate_frozen(&self) -> Result<(), ReportError> {
+    pub fn validate(&self) -> Result<(), ReportError> {
         self.validate_with_file_limit(MAX_INPUT_CHARS)
     }
 

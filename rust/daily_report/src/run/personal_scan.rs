@@ -314,7 +314,7 @@ fn select_files(
     }
     input::sort_gaps(&mut selection.gaps);
     selection.gaps.extend(selection_gaps);
-    selection.validate()?;
+    selection.validate_admission()?;
     Ok(selection)
 }
 

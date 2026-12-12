@@ -345,7 +345,7 @@ impl FrozenPersonalInput {
                 })?;
                 let input: PersonalInput = serde_json::from_value(value)?;
                 input.context.validate()?;
-                input.selection.validate_frozen()?;
+                input.selection.validate()?;
                 if input.input_fingerprint != fingerprint(&input.fingerprint_fields())? {
                     return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
                 }

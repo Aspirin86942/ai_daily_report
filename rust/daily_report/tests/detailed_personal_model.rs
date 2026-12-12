@@ -813,7 +813,7 @@ fn file_and_user_budgets_do_not_borrow_unused_characters() {
     let exact = selection(vec![file.clone(), notes(&"中".repeat(MAX_USER_CHARS))]);
     exact.validate().unwrap();
     let full = selection(vec![file, row("b.xlsx", 1, "多")]);
-    assert_eq!(full.validate().unwrap_err().code, "PERSONAL_REPORT_INVALID");
+    full.validate().unwrap();
     assert_eq!(
         prepare_detailed_scan(&llm(), &context(), &full)
             .unwrap_err()

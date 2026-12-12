@@ -47,14 +47,16 @@ impl PersonalReport {
         template: &str,
         frozen_link: Option<&str>,
     ) -> Result<EvidenceAttachment, ReportError> {
+        self.validate_content()?;
         let current = self.render_bounded_attachment(template, true);
         let Some(expected) = frozen_link else {
             return current;
         };
-        match current {
-            Ok(attachment) if attachment.link(&self.date) == expected => return Ok(attachment),
-            Err(error) if error.code != "PERSONAL_REPORT_TOO_LARGE" => return Err(error),
-            _ => {}
+        if current
+            .as_ref()
+            .is_ok_and(|attachment| attachment.link(&self.date) == expected)
+        {
+            return current;
         }
         let historical = self.render_bounded_attachment(template, false)?;
         if historical.link(&self.date) != expected {
@@ -71,7 +73,6 @@ impl PersonalReport {
         template: &str,
         exact_columns: bool,
     ) -> Result<EvidenceAttachment, ReportError> {
-        self.validate_content()?;
         let env = template::environment();
         let render = compile_template(&env, template)?;
         let mut markdown = fragment(
@@ -357,6 +358,26 @@ mod tests {
         assert_eq!(
             bounded.sha256,
             "df0fad3fae54d1a5ee7453d7f82042c4418d76aa4e283bbeab73133ffc456f6d"
+        );
+    }
+
+    #[test]
+    fn historical_custom_template_may_only_render_the_frozen_range_count() {
+        let (report, _) = test_report(3, 2);
+        let template = format!("{{% if section != 'material' or omitted|length <= 1 %}}{SCAN_TEMPLATE_V7}{{% endif %}}");
+        let old = report.render_bounded_attachment(&template, false).unwrap();
+        assert!(report.prepare_bounded_attachment(&template, None).is_err());
+        let restored = report
+            .prepare_bounded_attachment(&template, Some(&old.link(&report.date)))
+            .unwrap();
+        assert_eq!(old.markdown, restored.markdown);
+        let wrong = super::EvidenceAttachment::placeholder_link(&report.date);
+        assert_eq!(
+            report
+                .prepare_bounded_attachment(&template, Some(&wrong))
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_CONTEXT_MISMATCH"
         );
     }
 
