@@ -3,10 +3,7 @@ use crate::ReportError;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::mpsc::{channel, RecvTimeoutError},
     time::Duration,
 };
 
@@ -48,11 +45,14 @@ pub(crate) fn open_read_write_index(
         .map_err(open_error)
 }
 
+fn integrity_result(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row("PRAGMA quick_check(1)", [], |row| {
+        Ok(row.get::<_, String>(0)? == "ok")
+    })
+}
+
 pub fn quick_check(connection: &Connection) -> bool {
-    matches!(
-        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)),
-        Ok(value) if value == "ok"
-    )
+    integrity_result(connection).unwrap_or(false)
 }
 
 pub enum QuickCheckOutcome {
@@ -70,43 +70,47 @@ pub fn quick_check_yielding(
         return QuickCheckOutcome::Deferred;
     }
     let interrupt = connection.get_interrupt_handle();
-    let state = Arc::new((Mutex::new(false), Condvar::new()));
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let watcher_state = Arc::clone(&state);
-    let watcher_interrupted = Arc::clone(&interrupted);
-    let watcher_db = database.to_path_buf();
-    let watcher_scope = scope.to_owned();
-    let watcher = std::thread::spawn(move || {
-        let (lock, cvar) = &*watcher_state;
-        let mut done = lock.lock().unwrap_or_else(|error| error.into_inner());
-        while !*done {
-            if ReportLock::is_held(&watcher_db, &watcher_scope) {
-                watcher_interrupted.store(true, Ordering::Release);
-                interrupt.interrupt();
-                break;
+    let (result, interrupted) = std::thread::scope(|threads| {
+        let (done, wait) = channel::<()>();
+        let watcher = threads.spawn(move || {
+            while wait.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                if ReportLock::is_held(database, scope) {
+                    interrupt.interrupt();
+                    return true;
+                }
             }
-            let (guard, _) = cvar
-                .wait_timeout(done, Duration::from_millis(50))
-                .unwrap_or_else(|error| error.into_inner());
-            done = guard;
-        }
+            false
+        });
+        let result = integrity_result(connection);
+        drop(done);
+        (result, watcher.join().unwrap_or(false))
     });
-    let result = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0));
-    {
-        let (lock, cvar) = &*state;
-        let mut done = lock.lock().unwrap_or_else(|error| error.into_inner());
-        *done = true;
-        cvar.notify_one();
-    }
-    let _ = watcher.join();
     match result {
-        Ok(value) if value == "ok" => QuickCheckOutcome::Ok,
+        Ok(true) => QuickCheckOutcome::Ok,
         Err(rusqlite::Error::SqliteFailure(err, _))
-            if err.code == rusqlite::ErrorCode::OperationInterrupted
-                && interrupted.load(Ordering::Acquire) =>
+            if interrupted && err.code == rusqlite::ErrorCode::OperationInterrupted =>
         {
             QuickCheckOutcome::Deferred
         }
         _ => QuickCheckOutcome::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_check_yields_while_the_report_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("daily.sqlite3");
+        let connection = Connection::open(&file).unwrap();
+        let check = || quick_check_yielding(&connection, &file, "daily");
+        assert!(matches!(check(), QuickCheckOutcome::Ok));
+        let lock = ReportLock::acquire(&file, "daily", Duration::ZERO).unwrap();
+        assert!(matches!(check(), QuickCheckOutcome::Deferred));
+        drop(lock);
+        assert!(matches!(check(), QuickCheckOutcome::Ok));
+        assert!(quick_check(&connection));
     }
 }

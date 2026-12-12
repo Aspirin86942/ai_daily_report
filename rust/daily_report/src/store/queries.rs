@@ -31,6 +31,7 @@ pub(crate) struct PublishedDailyRow {
     pub report_json: Option<String>,
 }
 
+#[derive(Default)]
 pub(crate) struct RunAttentionCounts {
     pub pending: usize,
     pub recent_failures: usize,
@@ -159,67 +160,72 @@ pub(crate) fn run_attention_counts(
     now: DateTime<Utc>,
     active: &[(String, String)],
 ) -> Result<RunAttentionCounts, ReportError> {
-    let pending_sql = format!(
-        "SELECT run_id,created_at,(
-             SELECT p.created_at FROM daily_reports d JOIN report_runs p ON p.run_id=d.current_run_id
-             WHERE d.date=r.target_date AND p.scope_id=r.scope_id AND p.target_date=r.target_date
-             AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
-             AND {VALID_PUBLISHED_SUMMARY_PREDICATE})
-         FROM report_runs r WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}"
-    );
-    let mut pending_statement = conn.prepare(&pending_sql)?;
-    let mut pending = 0;
-    for row in pending_statement.query_map([], |row| row.try_into())? {
-        let (id, created, published): (String, String, Option<String>) = row?;
-        let resolved = published
-            .as_deref()
-            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-            .zip(DateTime::parse_from_rfc3339(&created).ok())
-            .is_some_and(|(publication, attempt)| publication > attempt);
-        if !resolved && !active.iter().any(|(active_id, _)| active_id == &id) {
-            pending += 1;
-        }
-    }
     let cutoff = now - Duration::hours(24);
-    let sql_cutoff = (cutoff - Duration::days(2)).format("%Y-%m-%d").to_string();
-    let failures_sql = format!(
-        "SELECT r.rowid,r.created_at,COALESCE(p.finished_at,p.created_at)
-         FROM report_runs r LEFT JOIN report_runs p
-           ON p.scope_id=r.scope_id AND p.target_date=r.target_date
-          AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
-          AND {VALID_PUBLISHED_SUMMARY_PREDICATE}
-         WHERE r.status='failed' AND r.created_at>=?1"
-    );
-    let mut statement = conn.prepare(&failures_sql)?;
-    let rows = statement.query_map([&sql_cutoff], |row| row.try_into())?;
-    let mut recent = BTreeMap::new();
-    for row in rows {
-        let (id, text, published): (i64, String, Option<String>) = row?;
-        let Ok(at) = DateTime::parse_from_rfc3339(&text) else {
-            continue;
+    let earliest = (cutoff - Duration::days(2)).format("%Y-%m-%d").to_string();
+    let mut attempts = conn.prepare(&format!(
+        "SELECT run_id,scope_id,target_date,created_at,
+            ({RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}) AS pending,
+            (status='failed' AND created_at>=?1) AS failed
+         FROM report_runs WHERE pending OR failed ORDER BY rowid"
+    ))?;
+    let mut publications = conn.prepare(&format!(
+        "SELECT CASE WHEN d.current_run_id=p.run_id THEN p.created_at END,
+                COALESCE(p.finished_at,p.created_at)
+         FROM report_runs p LEFT JOIN daily_reports d ON d.date=p.target_date
+         WHERE p.scope_id=? AND p.target_date=? AND p.run_kind='report'
+           AND p.status='succeeded' AND p.phase='published'
+           AND (? OR d.current_run_id=p.run_id) AND {VALID_PUBLISHED_SUMMARY_PREDICATE}"
+    ))?;
+    let active: BTreeSet<_> = active.iter().map(|(id, _)| id).collect();
+    let parse = |stamp: &str| DateTime::parse_from_rfc3339(stamp).ok();
+    let mut times = BTreeMap::new();
+    let mut counts = RunAttentionCounts::default();
+    for row in attempts.query_map([earliest], |row| row.try_into())? {
+        let (id, scope, date, created, pending, failed): (
+            String,
+            String,
+            String,
+            String,
+            bool,
+            bool,
+        ) = row?;
+        let (current, latest) = match times.entry((scope, date, failed)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let (scope, date, _) = entry.key();
+                let mut current = None;
+                let mut latest = None;
+                for row in
+                    publications.query_map(params![scope, date, failed], |row| row.try_into())?
+                {
+                    let (published, finished): (Option<String>, String) = row?;
+                    current = current.or_else(|| published.as_deref().and_then(parse));
+                    latest = latest.max(parse(&finished));
+                }
+                entry.insert((current, latest))
+            }
         };
-        let at = at.with_timezone(&Utc);
-        if at < cutoff {
-            continue;
+        let attempt = parse(&created);
+        if pending
+            && !active.contains(&id)
+            && current
+                .zip(attempt)
+                .is_none_or(|(published, at)| published <= at)
+        {
+            counts.pending += 1;
         }
-        let resolved = published
-            .and_then(|published_at| DateTime::parse_from_rfc3339(&published_at).ok())
-            .is_some_and(|published_at| published_at > at);
-        recent.entry(id).or_insert((text, false)).1 |= resolved;
+        if let Some(at) = attempt.filter(|at| failed && *at >= cutoff) {
+            if latest.is_some_and(|published| published > at) {
+                counts.resolved_failures += 1;
+            } else {
+                counts.recent_failures += 1;
+                if counts.failures.len() < 5 {
+                    counts.failures.push(created);
+                }
+            }
+        }
     }
-    let resolved_failures = recent.values().filter(|(_, resolved)| *resolved).count();
-    let recent_failures = recent.len() - resolved_failures;
-    let failures = recent
-        .into_values()
-        .filter_map(|(time, resolved)| (!resolved).then_some(time))
-        .take(5)
-        .collect();
-    Ok(RunAttentionCounts {
-        pending,
-        recent_failures,
-        resolved_failures,
-        failures,
-    })
+    Ok(counts)
 }
 
 pub(crate) fn has_verified_model_check(
@@ -622,6 +628,60 @@ mod recovery_tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn repeated_attempts_compare_current_creation_and_latest_success_separately() {
+        let conn = history(256);
+        conn.execute_batch(
+            "DELETE FROM daily_reports WHERE date!='2020-01-02';
+             UPDATE report_runs SET target_date='2020-01-02', created_at='2026-12-11T16:00:00Z',
+                finished_at='2026-12-12T00:00:00+08:00';
+             UPDATE report_runs SET finished_at='2026-12-11T16:00:00.000001Z' WHERE rowid=128;
+             UPDATE report_runs SET status='failed',phase='prepared' WHERE rowid>128;",
+        )
+        .unwrap();
+        let at: DateTime<Utc> = "2026-12-12T16:00:00Z".parse().unwrap();
+        let active = [(format!("{:032x}", 140), "2020-01-02".to_owned())];
+        let check = || run_attention_counts(&conn, at, &active).unwrap();
+        let counts = check();
+        assert_eq!(
+            (
+                counts.pending,
+                counts.resolved_failures,
+                counts.recent_failures
+            ),
+            (127, 128, 0)
+        );
+        conn.execute(
+            "UPDATE report_runs SET report_json=? WHERE rowid=128",
+            [r#"{"schema_version":6,"items":[]}"#],
+        )
+        .unwrap();
+        let counts = check();
+        assert_eq!(
+            (
+                counts.pending,
+                counts.resolved_failures,
+                counts.recent_failures
+            ),
+            (127, 0, 128)
+        );
+        assert_eq!(counts.failures, vec!["2026-12-11T16:00:00Z"; 5]);
+        conn.execute(
+            "UPDATE report_runs SET created_at='2026-12-12T00:00:00.000002+08:00' WHERE rowid=1",
+            [],
+        )
+        .unwrap();
+        let counts = check();
+        assert_eq!(
+            (
+                counts.pending,
+                counts.resolved_failures,
+                counts.recent_failures
+            ),
+            (0, 0, 128)
+        );
     }
 
     #[test]

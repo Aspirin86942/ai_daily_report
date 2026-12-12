@@ -200,11 +200,12 @@ pub fn issues(
         Ok(())
     })?;
     // Detailed failed runs expire; their compact daily summary must retain the alert.
+    let mut dates: BTreeSet<_> = result.iter().map(|issue| issue.target_date).collect();
     for row in personal_failure_summaries(conn, scope)? {
         let summary: Value = serde_json::from_str(&row)?;
         let date = types::parse_date(summary["target_date"].as_str().unwrap_or(""))
             .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报摘要日期无效"))?;
-        if result.iter().any(|issue| issue.target_date == date) {
+        if !dates.insert(date) {
             continue;
         }
         result.push(Issue {
@@ -222,10 +223,8 @@ pub fn issues(
             material_window_open: false,
         });
     }
-    result.sort_by(|left, right| {
-        left.target_date
-            .cmp(&right.target_date)
-            .then_with(|| left.run_id.cmp(&right.run_id))
+    result.sort_unstable_by(|left, right| {
+        (left.target_date, &left.run_id).cmp(&(right.target_date, &right.run_id))
     });
     Ok(result)
 }
