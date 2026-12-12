@@ -24,12 +24,7 @@ pub(super) fn visit_files(
         .iter()
         .map(|value| value.to_lowercase())
         .collect();
-    let excluded_names: Vec<_> = request
-        .excluded_dirs
-        .iter()
-        .filter(|p| p.components().count() == 1)
-        .filter_map(|p| p.to_str().map(str::to_lowercase))
-        .collect();
+    let excluded_names = super::filter::excluded_names(&request.excluded_dirs);
     let mut pending = vec![(request.work_dir.clone(), Vec::<PathBuf>::new())];
     while let Some((dir, mut ancestors)) = pending.pop() {
         check(&dir)?;
@@ -49,7 +44,7 @@ pub(super) fn visit_files(
             }
         };
         // A queued directory may have changed since enumeration.
-        if dir != request.work_dir && excluded.iter().any(|path| resolved.starts_with(path)) {
+        if dir != request.work_dir && is_excluded_dir(&resolved, excluded) {
             continue;
         }
         if request.follow_symlinks {
@@ -92,26 +87,25 @@ pub(super) fn visit_files(
                     continue;
                 }
             };
+            let directory_or_link = kind.is_dir() || kind.is_symlink();
+            if directory_or_link && excluded_names.contains(&name) {
+                continue;
+            }
             let eligible = has_allowed_extension(&name, &extensions)
                 && !matches_ignored_pattern(&name, patterns);
-            if kind.is_dir() || kind.is_symlink() {
-                if excluded_names.contains(&name) {
-                    continue;
-                }
-            } else if !eligible {
+            if !directory_or_link && !eligible {
                 continue;
             }
             check(&path)?;
             let inspected = access::inspect_entry(&entry);
-            if !excluded.is_empty() && (kind.is_dir() || kind.is_symlink()) {
+            if !excluded.is_empty() && directory_or_link {
                 check(&path)?;
-                let excluded_path = if matches!(&inspected, Ok((EntryAccess::Local, _))) {
-                    let ordinary = resolved.join(&file_name);
-                    excluded.iter().any(|dir| ordinary.starts_with(dir))
+                let comparable = if matches!(&inspected, Ok((EntryAccess::Local, _))) {
+                    resolved.join(&file_name)
                 } else {
-                    is_excluded_dir(&path, excluded)
+                    fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
                 };
-                if excluded_path {
+                if is_excluded_dir(&comparable, excluded) {
                     continue;
                 }
             }

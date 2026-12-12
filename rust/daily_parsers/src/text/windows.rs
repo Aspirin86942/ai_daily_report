@@ -41,83 +41,87 @@ pub(super) fn read_excerpts(
     profile: &TextParseProfile,
     deadline: Option<Instant>,
 ) -> Result<Vec<RawExcerpt>, LightTextError> {
+    let mut read = |window, range: Range<u64>| {
+        let bytes = read_window(file, range.clone(), deadline)?;
+        let end = range.start + bytes.len() as u64;
+        let (text, encoding, source, offset, truncated) = match window {
+            Window::Head => {
+                let partial = end < size;
+                let (text, encoding) = if extension == ".csv" {
+                    decode_csv(&bytes, partial, &profile.csv_encodings)?
+                } else {
+                    (decode_utf8(&bytes, partial)?.to_owned(), "utf-8")
+                };
+                (text, encoding, "head", 0, partial)
+            }
+            Window::LogTail(leading) => {
+                if leading > bytes.len() {
+                    return Err(LightTextError::ReadFailed);
+                }
+                let offset = aligned_start(&bytes, leading);
+                let text = decode_utf8(&bytes[offset..], false)?;
+                let text = if leading != 0 && bytes[leading - 1] != b'\n' {
+                    text.split_once('\n').map_or("", |(_, rest)| rest)
+                } else {
+                    text
+                };
+                (
+                    text.to_owned(),
+                    "utf-8",
+                    "tail",
+                    bytes.len() - text.len(),
+                    leading != 0,
+                )
+            }
+            Window::Sample(source) => {
+                if end != range.end {
+                    return Err(LightTextError::ReadFailed);
+                }
+                let (text, offset) = align_sample(&bytes, end < size)?;
+                (text.to_owned(), "utf-8", source, offset, true)
+            }
+        };
+        Ok(RawExcerpt {
+            text,
+            encoding,
+            source,
+            truncated,
+            text_byte_start: range.start + offset as u64,
+            read_bytes: range.start..end,
+        })
+    };
+
     let head = profile.read_head_bytes.min(MAX_TEXT_WINDOW_BYTES);
     let third = head / 3;
-    let plan = match extension {
+    match extension {
         ".log" => {
-            let tail = profile.read_tail_bytes.min(MAX_TEXT_WINDOW_BYTES);
-            let offset = size.saturating_sub(tail);
+            let offset = size.saturating_sub(profile.read_tail_bytes.min(MAX_TEXT_WINDOW_BYTES));
             let start = offset.saturating_sub(3);
-            vec![(Window::LogTail((offset - start) as usize), start..size)]
+            Ok(vec![read(
+                Window::LogTail((offset - start) as usize),
+                start..size,
+            )?])
         }
         ".txt" | ".md" if size > head && third >= 8 => {
             let gap = size - head;
-            let middle = third + gap / 2;
             let tail = size - third;
+            let mut excerpts = Vec::with_capacity(3);
             // A one-byte gap leaves adjacent windows. Read their prefix together.
-            let mut plan = vec![(Window::Head, 0..if gap == 1 { tail - gap } else { third })];
-            if gap != 1 {
-                plan.push((Window::Sample("middle"), middle..middle + head - 2 * third));
+            if gap == 1 {
+                excerpts.push(read(Window::Head, 0..tail - gap)?);
+            } else {
+                let middle = third + gap / 2;
+                excerpts.push(read(Window::Head, 0..third)?);
+                excerpts.push(read(
+                    Window::Sample("middle"),
+                    middle..middle + head - 2 * third,
+                )?);
             }
-            plan.push((Window::Sample("tail"), tail..size));
-            plan
+            excerpts.push(read(Window::Sample("tail"), tail..size)?);
+            Ok(excerpts)
         }
-        _ => vec![(Window::Head, 0..size.min(head))],
-    };
-    let csv = (extension == ".csv").then_some(profile.csv_encodings.as_slice());
-    plan.into_iter()
-        .map(|(window, range)| read_excerpt(file, window, range, size, csv, deadline))
-        .collect()
-}
-
-fn read_excerpt(
-    file: &mut File,
-    window: Window,
-    range: Range<u64>,
-    size: u64,
-    csv: Option<&[String]>,
-    deadline: Option<Instant>,
-) -> Result<RawExcerpt, LightTextError> {
-    let bytes = read_window(file, range.clone(), deadline)?;
-    let end = range.start + bytes.len() as u64;
-    let (text, encoding, source, offset, truncated) = match window {
-        Window::Head => {
-            let partial = end < size;
-            let (text, encoding) = match csv {
-                Some(allowed) => decode_csv(&bytes, partial, allowed)?,
-                None => (decode_utf8(&bytes, partial)?.to_owned(), "utf-8"),
-            };
-            (text, encoding, "head", 0, partial)
-        }
-        Window::LogTail(leading) => {
-            let (context, body) = bytes
-                .split_at_checked(leading)
-                .ok_or(LightTextError::ReadFailed)?;
-            let aligned = trim_leading_utf8_fragment(body, context);
-            (
-                decode_utf8(aligned, false)?.to_owned(),
-                "utf-8",
-                "tail",
-                bytes.len() - aligned.len(),
-                leading != 0,
-            )
-        }
-        Window::Sample(source) => {
-            if end != range.end {
-                return Err(LightTextError::ReadFailed);
-            }
-            let (text, offset) = align_sample(&bytes, end < size)?;
-            (text.to_owned(), "utf-8", source, offset, true)
-        }
-    };
-    Ok(RawExcerpt {
-        text,
-        encoding,
-        source,
-        truncated,
-        text_byte_start: range.start + offset as u64,
-        read_bytes: range.start..end,
-    })
+        _ => Ok(vec![read(Window::Head, 0..size.min(head))?]),
+    }
 }
 
 fn read_window(
@@ -131,19 +135,20 @@ fn read_window(
             .map_err(|_| LightTextError::ReadFailed)?;
     }
     let limit = (range.end - range.start) as usize;
-    let mut output = Vec::new();
-    let mut bytes = [0; 16 * 1024];
-    while output.len() < limit {
+    let mut output = vec![0; limit];
+    let mut filled = 0;
+    while filled < limit {
         check_time(deadline)?;
-        let chunk = bytes.len().min(limit - output.len());
-        match file.read(&mut bytes[..chunk]) {
+        let end = (filled + 16 * 1024).min(limit);
+        match file.read(&mut output[filled..end]) {
             Ok(0) => break,
-            Ok(size) => output.extend_from_slice(&bytes[..size]),
+            Ok(size) => filled += size,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(LightTextError::ReadFailed),
         }
     }
     check_time(deadline)?;
+    output.truncate(filled);
     Ok(output)
 }
 
@@ -153,15 +158,14 @@ fn align_sample(bytes: &[u8], partial_end: bool) -> Result<(&str, usize), LightT
         .iter()
         .rposition(|&b| matches!(b, b'\n' | 0x0c))
         .map_or(4, |i| i + 1);
-    let body = trim_leading_utf8_fragment(&bytes[guard..], &bytes[..guard]);
-    let offset = bytes.len() - body.len();
+    let offset = aligned_start(bytes, guard);
     let partial = bytes[..guard]
         .iter()
         .take(3)
         .take_while(|&&b| is_utf8_continuation(b))
         .count();
     std::str::from_utf8(&bytes[partial..offset]).map_err(|_| LightTextError::DecodeFailed)?;
-    let text = decode_utf8(body, partial_end)?;
+    let text = decode_utf8(&bytes[offset..], partial_end)?;
     if matches!(bytes[offset - 1], b'\n' | 0x0c) {
         return Ok((text, offset));
     }
@@ -218,26 +222,19 @@ fn decode_utf8(raw: &[u8], trim_trailing_fragment: bool) -> Result<&str, LightTe
     }
 }
 
-fn trim_leading_utf8_fragment<'a>(raw: &'a [u8], leading_context: &[u8]) -> &'a [u8] {
-    if raw.first().is_none_or(|byte| !is_utf8_continuation(*byte)) {
-        return raw;
+fn aligned_start(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start).is_none_or(|&b| !is_utf8_continuation(b)) {
+        return start;
     }
-    let context = &leading_context[leading_context.len().saturating_sub(3)..];
-    let Some(lead) = context
-        .iter()
-        .rposition(|&byte| !is_utf8_continuation(byte))
+    let Some(lead) = (start.saturating_sub(3)..start)
+        .rev()
+        .find(|&i| !is_utf8_continuation(bytes[i]))
     else {
-        return raw;
+        return start;
     };
-    let prefix = &context[lead..];
-    let mut character = [0; 4];
-    let available = raw.len().min(character.len() - prefix.len());
-    character[..prefix.len()].copy_from_slice(prefix);
-    character[prefix.len()..prefix.len() + available].copy_from_slice(&raw[..available]);
-    let skip = (1..=available)
-        .find(|&count| std::str::from_utf8(&character[..prefix.len() + count]).is_ok())
-        .unwrap_or(0);
-    &raw[skip..]
+    (start + 1..=bytes.len().min(lead + 4))
+        .find(|&end| std::str::from_utf8(&bytes[lead..end]).is_ok())
+        .unwrap_or(start)
 }
 
 fn is_utf8_continuation(value: u8) -> bool {

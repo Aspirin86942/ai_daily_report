@@ -1,6 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use daily_parsers::discovery::{
-    discover_files_until, discover_files_with_diagnostics, DiscoveryIssueKind, DiscoveryRequest,
+    archived_path_allowed, discover_files_until, discover_files_with_diagnostics,
+    ArchivedPathFilter, DiscoveryIssueKind, DiscoveryRequest,
 };
 use std::{fs, time::SystemTime};
 
@@ -185,6 +186,208 @@ fn ignored_directories_are_excluded_at_every_depth() {
     assert!(report.issues.is_empty());
     assert_eq!(report.files.len(), 1);
     assert!(report.files[0].path.ends_with("report.md"));
+}
+
+#[test]
+fn nested_exclusions_respect_component_boundaries_and_archived_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = request(dir.path());
+    input.excluded_dirs.push("reports/private".into());
+    for name in [
+        "reports/private/a.md",
+        "reports/private_backup/b.md",
+        "reports/public/.GiT/c.md",
+        "other/private/d.md",
+        "reports/public/e.md",
+    ] {
+        write_at(dir.path(), name, "2026-10-11T10:00:00Z");
+    }
+    let report = discover_files_with_diagnostics(&input).unwrap();
+    assert!(report.issues.is_empty());
+    let names: Vec<_> = report
+        .files
+        .iter()
+        .map(|file| {
+            std::path::Path::new(&file.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(names, ["d.md", "b.md", "e.md"]);
+    let allowed = |name: &str, patterns: &[String]| {
+        archived_path_allowed(
+            &dir.path().join(name),
+            dir.path(),
+            &input.allowed_extensions,
+            patterns,
+            &input.excluded_dirs,
+        )
+    };
+    assert!(!allowed("reports/private/a.md", &[]).unwrap());
+    assert!(!allowed("reports/private/missing.md", &[]).unwrap());
+    assert!(!allowed("reports/private/gone/missing.md", &[]).unwrap());
+    assert!(allowed("reports/private_backup/b.md", &[]).unwrap());
+    assert!(allowed("reports/private_backup/missing.md", &[]).unwrap());
+    assert!(!allowed("reports/public/.GiT/c.md", &[]).unwrap());
+    assert!(allowed("other/private/d.md", &[]).unwrap());
+    assert!(allowed("other/offline/missing.md", &[]).unwrap());
+    assert!(!allowed("reports/public/e.md", &["Pub*".into()]).unwrap());
+    assert_eq!(
+        allowed("reports/.git/denied.exe", &["[".into()])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn missing_nested_exclusions_match_only_the_configured_windows_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let excluded = [
+        r"reports\Private/ledger".into(),
+        root.canonicalize().unwrap().join(r"Old\Secrets"),
+    ];
+    let allowed = |name: &str| {
+        archived_path_allowed(&root.join(name), root, &[".md".into()], &[], &excluded).unwrap()
+    };
+    fs::create_dir_all(root.join("reports/private/ledger")).unwrap();
+    assert!(!allowed(r"REPORTS/private\Ledger/gone.md"));
+    fs::rename(root.join("reports"), root.join("moved")).unwrap();
+    assert!(!allowed(r"REPORTS/private\Ledger/sub/gone.md"));
+    assert!(!allowed(r"old\SECRETS/gone.md"));
+    for name in [
+        "reports/private/ledger_backup/a.md",
+        "moved/private/ledger/a.md",
+        "other/reports/private/ledger/a.md",
+        "reports/other/ledger/a.md",
+        "old/secrets2/a.md",
+    ] {
+        assert!(allowed(name), "{name}");
+    }
+}
+
+#[test]
+fn excluded_names_match_unicode_case_in_discovery_and_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = request(dir.path());
+    input.excluded_dirs.push("ÉQUIPE".into());
+    for name in ["branch/équipe/a.md", "branch/équipe-2/b.md"] {
+        write_at(dir.path(), name, "2026-10-11T10:00:00Z");
+    }
+    let report = discover_files_with_diagnostics(&input).unwrap();
+    assert!(report.issues.is_empty());
+    assert_eq!(report.files.len(), 1);
+    assert!(report.files[0].path.ends_with("b.md"));
+    for (name, allowed) in [
+        ("branch/équipe/a.md", false),
+        ("branch/éQuiPe/missing.md", false),
+        ("branch/équipe-2/b.md", true),
+    ] {
+        assert_eq!(
+            archived_path_allowed(
+                &dir.path().join(name),
+                dir.path(),
+                &input.allowed_extensions,
+                &input.ignored_patterns,
+                &input.excluded_dirs,
+            )
+            .unwrap(),
+            allowed,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn excluded_parent_components_survive_moving_the_original_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut input = request(root);
+    input.excluded_dirs.push("reports/old/../private".into());
+    fs::create_dir_all(root.join("reports/old")).unwrap();
+    write_at(root, "reports/private/a.md", "2026-10-11T10:00:00Z");
+    assert!(discover_files_with_diagnostics(&input)
+        .unwrap()
+        .files
+        .is_empty());
+    let filter =
+        ArchivedPathFilter::new(&input.allowed_extensions, &[], &input.excluded_dirs).unwrap();
+    drop(input);
+    let allowed = |name: &str| filter.allows(&root.join(name), root).unwrap();
+    assert!(!allowed("reports/private/a.md"));
+    fs::rename(root.join("reports/private"), root.join("reports/moved")).unwrap();
+    assert!(!allowed("reports/private/a.md"));
+    assert!(!allowed("reports/other/../private/deeper/a.md"));
+    assert!(allowed("reports/moved/a.md"));
+    assert!(allowed("reports/private_backup/a.md"));
+    assert!(allowed("elsewhere/reports/private/a.md"));
+}
+
+#[test]
+fn archived_filter_keeps_extension_and_pattern_checks_for_virtual_names() {
+    let extensions = vec![".docx".into(), ".xls".into()];
+    let patterns = vec!["blocked.docx".into(), "财务[12].xls".into(), "*.tmp".into()];
+    let filter = ArchivedPathFilter::new(&extensions, &patterns, &[]).unwrap();
+    let root = std::path::Path::new(".");
+    for (name, expected) in [
+        ("blocked.xls", true),
+        ("BLOCKED.docx", false),
+        ("财务1.XLS", false),
+        ("财务3.xls", true),
+        ("other.tmp/notes.docx", false),
+        ("notes.pdf", false),
+    ] {
+        let path = std::path::Path::new(name);
+        assert_eq!(filter.allows(path, root).unwrap(), expected, "{name}");
+        assert_eq!(
+            archived_path_allowed(path, root, &extensions, &patterns, &[]).unwrap(),
+            expected
+        );
+    }
+    assert!(ArchivedPathFilter::new(&extensions, &["[".into()], &[]).is_err());
+}
+
+#[test]
+fn archived_filter_owns_rules_and_resolves_exclusions_on_each_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let filter = ArchivedPathFilter::new(
+        &[".md".into()],
+        &["skip*.md".into()],
+        &["ÉQUIPE".into(), "policy/current".into()],
+    )
+    .unwrap();
+    let path = root.join("reports/a.md");
+    write_at(root, "reports/a.md", "2026-10-11T10:00:00Z");
+    assert!(filter.allows(&path, root).unwrap());
+    for name in [
+        "reports/a.xls",
+        "reports/Skip1.md",
+        "reports/équipe/a.md",
+        "policy/current/a.md",
+    ] {
+        assert!(!filter.allows(&root.join(name), root).unwrap(), "{name}");
+    }
+    assert!(filter
+        .allows(&root.join("policy/current/a.md"), &root.join("other"))
+        .unwrap());
+    fs::create_dir(root.join("policy")).unwrap();
+    #[cfg(windows)]
+    let linked =
+        std::os::windows::fs::symlink_dir(root.join("reports"), root.join("policy/current"));
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(root.join("reports"), root.join("policy/current"));
+    if let Err(error) = linked {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
+    assert!(!filter.allows(&path, root).unwrap());
+    fs::rename(root.join("policy/current"), root.join("policy/previous")).unwrap();
+    assert!(filter.allows(&path, root).unwrap());
 }
 
 #[test]

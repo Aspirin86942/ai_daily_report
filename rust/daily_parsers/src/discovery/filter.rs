@@ -3,7 +3,7 @@ use glob::Pattern;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     borrow::Cow,
-    fs,
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -121,12 +121,14 @@ pub(super) fn matches_ignored_pattern(file_name_lower: &str, patterns: &[Pattern
         .any(|pattern| pattern.matches(file_name_lower))
 }
 
-pub(super) fn is_excluded_dir(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
-    if excluded_dirs.is_empty() {
-        return false;
-    }
-    let comparable = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    excluded_dirs
+pub(super) fn excluded_names(paths: &[PathBuf]) -> HashSet<String> {
+    paths
         .iter()
-        .any(|excluded| comparable == *excluded || comparable.starts_with(excluded))
+        .filter(|path| path.components().count() == 1)
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_lowercase))
+        .collect()
+}
+
+pub(super) fn is_excluded_dir(path: &Path, excluded_dirs: &[PathBuf]) -> bool {
+    excluded_dirs.iter().any(|dir| path.starts_with(dir))
 }

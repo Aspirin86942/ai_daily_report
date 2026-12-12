@@ -133,14 +133,13 @@ fn build_json_content(
     let payload = if raw.truncated {
         None
     } else {
-        let normalized = normalize_json_for_preview(&raw.text, false);
-        match serde_json::from_str::<Value>(&normalized) {
+        match serde_json::from_str::<Value>(&raw.text) {
             Ok(value) => Some(value),
             Err(_) => {
                 check_time(deadline)?;
                 // Check the original number grammar with RawValue. The
                 // placeholders only let Value validate the surrounding JSON.
-                let bounded_numbers = normalize_json_for_preview(&normalized, true);
+                let bounded_numbers = normalize_json_for_preview(&raw.text);
                 serde_json::from_str::<Value>(&bounded_numbers).ok()
             }
         }
@@ -179,29 +178,22 @@ fn build_json_content(
     Ok((content, raw.truncated || clipped, warning))
 }
 
-fn normalize_json_for_preview(input: &str, replace_numbers: bool) -> Cow<'_, str> {
+fn normalize_json_for_preview(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     let mut output = String::new();
     let mut copied_until = 0;
     let mut index = 0;
     let mut in_string = false;
-    let mut escaped = false;
     while index < bytes.len() {
         let start = index;
         let byte = bytes[start];
         index += 1;
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
+        if byte == b'"' {
+            in_string = !in_string;
             continue;
         }
-        if byte == b'"' {
-            in_string = true;
+        if in_string {
+            index += usize::from(byte == b'\\');
             continue;
         }
 
@@ -211,7 +203,7 @@ fn normalize_json_for_preview(input: &str, replace_numbers: bool) -> Cow<'_, str
         let replacement = if let Some(token) = constant {
             index = start + token.len();
             "0.0"
-        } else if replace_numbers && matches!(byte, b'-' | b'0'..=b'9') {
+        } else if matches!(byte, b'-' | b'0'..=b'9') {
             index += bytes[index..]
                 .iter()
                 .take_while(|&&b| matches!(b, b'0'..=b'9' | b'e' | b'E' | b'.' | b'-' | b'+'))
@@ -241,15 +233,8 @@ fn python_json_constant_at(input: &str, index: usize, token: &str) -> bool {
     if !bytes[index..].starts_with(token) {
         return false;
     }
-    let before = bytes[..index]
-        .iter()
-        .rev()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace());
-    let after = bytes[index + token.len()..]
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace());
+    let before = bytes[..index].trim_ascii_end().last();
+    let after = bytes[index + token.len()..].trim_ascii_start().first();
     matches!(before, None | Some(b'[' | b',' | b':'))
         && matches!(after, None | Some(b',' | b']' | b'}'))
 }

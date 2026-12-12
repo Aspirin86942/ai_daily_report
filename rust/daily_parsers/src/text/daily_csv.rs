@@ -8,20 +8,24 @@ use crate::contract::{
     AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
     MAX_RANGES_PER_UNIT, MAX_READ_RANGES,
 };
+use std::borrow::Cow;
+use std::fmt::Write;
+use std::ops::Range;
 use std::time::Instant;
 
 const LEGACY_CSV_FIELD_SIZE_LIMIT: usize = 131_072;
+const BLANK_PRIORITY: u8 = 4;
 
 struct Record {
-    text: String,
-    cost: u64,
+    text: Range<usize>,
     kind: ContentUnitKind,
+    slot: usize,
     header: Option<usize>,
-    units: std::ops::Range<usize>,
+    units: Option<usize>,
     priority: u8,
 }
 
-fn is_unit_row(label: &str, cells: &[String]) -> bool {
+fn is_unit_row<'a>(label: &str, mut fields: impl Iterator<Item = &'a str>) -> bool {
     let (key, value) = label.split_once([':', '：']).unwrap_or((label, ""));
     let units = [
         "元",
@@ -50,11 +54,6 @@ fn is_unit_row(label: &str, cells: &[String]) -> bool {
     ) {
         return false;
     }
-    let mut fields = cells
-        .iter()
-        .map(|cell| cell.trim())
-        .filter(|cell| !cell.is_empty())
-        .skip(1);
     match (value.trim(), fields.next()) {
         ("", Some(unit)) => fields.next().is_none() && matches_label(unit, &units),
         ("", None) => false,
@@ -70,7 +69,7 @@ fn is_total_row(label: &str) -> bool {
         || matches_label(label, &["total", "subtotal", "grand total"])
 }
 
-fn section_header(row: &[String], columns: &[String]) -> bool {
+fn section_header(row: &[Cow<'_, str>], columns: &[&str]) -> bool {
     // A later header needs corroborating column labels. Data may legitimately
     // repeat a single label (for example "单位") alongside an amount.
     const LABELS: &[&str] = &[
@@ -111,7 +110,7 @@ fn section_header(row: &[String], columns: &[String]) -> bool {
         }
         if columns
             .get(i)
-            .is_some_and(|old| name.eq_ignore_ascii_case(column_label(old)))
+            .is_some_and(|old| name.eq_ignore_ascii_case(old))
             || matches_label(name, LABELS)
         {
             matches += 1;
@@ -137,7 +136,8 @@ pub(super) fn audited_csv(
     deadline: Option<Instant>,
 ) -> Result<TextOutcome, LightTextError> {
     let input = raw.text.trim_start_matches('\u{feff}');
-    let rows = match parse_csv(input, LEGACY_CSV_FIELD_SIZE_LIMIT, raw.truncated, deadline) {
+    let (cells, rows) = match parse_csv(input, LEGACY_CSV_FIELD_SIZE_LIMIT, raw.truncated, deadline)
+    {
         Ok(rows) => rows,
         Err(LightTextError::TimedOut) => return Err(LightTextError::TimedOut),
         Err(_) => {
@@ -167,86 +167,93 @@ pub(super) fn audited_csv(
     }
 
     let mut records = Vec::with_capacity(rows.len());
+    let mut costs = vec![0; rows.len()];
+    let field_bytes: usize = cells.iter().map(|field| field.len()).sum();
+    let mut body = String::with_capacity(field_bytes + rows.len() * 12);
     let mut header = None;
     let mut columns = Vec::new();
-    let mut units = 0..0;
+    let mut units = None;
     let mut after_fact = false;
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, range) in rows.into_iter().enumerate() {
         check_time(deadline)?;
-        let label = row
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
-        let kind = if is_unit_row(label, &row) {
-            if after_fact {
-                units.start = index;
-            }
-            units.end = index + 1;
-            after_fact = false;
+        let row = &cells[range];
+        let mut fields = row.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let label = fields.next().unwrap_or_default();
+        let kind = if is_unit_row(label, fields) {
             ContentUnitKind::Unit
-        } else if header.is_none() || section_header(&row, &columns) {
-            if after_fact {
-                units = index..index;
-            }
+        } else if header.is_none() || section_header(row, &columns) {
             header = Some(index);
-            after_fact = false;
+            columns.clear();
+            columns.extend(row.iter().map(|cell| column_label(cell)));
             ContentUnitKind::TableHeader
         } else if is_total_row(label) {
             ContentUnitKind::Total
         } else {
             ContentUnitKind::TableRow
         };
-        after_fact |= kind.is_usable();
-        let prefix = if kind == ContentUnitKind::TableHeader {
-            "header: ".into()
-        } else {
-            format!("row {index}: ")
-        };
-        let mut text = prefix + &format_csv_row(&row);
-        if kind == ContentUnitKind::TableHeader {
-            columns = row;
+        if !label.is_empty() {
+            if after_fact && !kind.is_usable() {
+                units = None;
+            }
+            after_fact = kind.is_usable();
         }
-        text.truncate(text.trim_end().len());
-        let priority = if kind == ContentUnitKind::Total {
-            0
-        } else if is_attention_fact(&text) {
-            1
+        let slot = if kind == ContentUnitKind::Unit {
+            *units.get_or_insert(index)
         } else {
-            3
+            index
         };
+        if index > 0 {
+            body.push('\n');
+        }
+        let start = body.len();
+        if kind == ContentUnitKind::TableHeader {
+            body.push_str("header: ");
+        } else {
+            write!(body, "row {index}: ").unwrap();
+        }
+        for (i, cell) in row.iter().enumerate() {
+            if i != 0 {
+                body.push_str(" | ");
+            }
+            body.push_str(cell.trim());
+        }
+        body.truncate(body.trim_end().len());
+        let text = &body[start..];
+        costs[slot] += text.chars().count() as u64 + 1;
         records.push(Record {
-            cost: text.chars().count() as u64 + 1,
-            text,
+            text: start..body.len(),
             kind,
+            slot,
             header,
-            units: units.clone(),
-            priority,
+            units,
+            priority: match kind {
+                ContentUnitKind::Total => 0,
+                ContentUnitKind::TableRow if label.is_empty() => BLANK_PRIORITY,
+                ContentUnitKind::TableRow if is_attention_fact(text) => 1,
+                _ => 3,
+            },
         });
     }
     // CSV packs selected rows into the output unit limit after selection.
     let mut selection = Selection::new(records.len(), max_chars.saturating_add(1), usize::MAX);
-    if !selection.keep(0..records.len(), |i| records[i].cost) {
+    if !selection.keep(0..records.len(), |i| costs[i]) {
         let mut order: Vec<_> = (0..records.len())
             .filter(|&i| records[i].kind.is_usable())
             .collect();
-        if let Some(&last) = order.last() {
+        if let Some(&last) = order
+            .iter()
+            .rfind(|&&i| records[i].priority != BLANK_PRIORITY)
+        {
             records[last].priority = records[last].priority.min(2);
         }
         order.sort_by_key(|&i| records[i].priority);
         for i in order {
             check_time(deadline)?;
-            let needed = records[i]
-                .header
-                .into_iter()
-                .chain(
-                    records[i]
-                        .units
-                        .clone()
-                        .filter(|&n| records[n].kind == ContentUnitKind::Unit),
-                )
-                .chain([i]);
-            selection.keep(needed, |i| records[i].cost);
+            let row = &records[i];
+            let context = row.header.into_iter().chain(row.units);
+            if row.priority != BLANK_PRIORITY || context.clone().all(|i| selection.kept[i]) {
+                selection.keep(context.chain([i]), |i| costs[i]);
+            }
         }
     }
 
@@ -255,23 +262,26 @@ pub(super) fn audited_csv(
     if include_meta {
         builder.push(&meta, ContentUnitKind::Heading, vec![]);
     }
-    let kept: Vec<_> = (0..records.len()).filter(|&i| selection.kept[i]).collect();
+    let kept: Vec<_> = (0..records.len())
+        .filter(|&i| selection.kept[records[i].slot])
+        .collect();
     let omitted = kept.len() != records.len();
-    write_records(&mut builder, &records, &kept, usize::from(include_meta));
+    write_records(&mut builder, &body, &records, &kept, include_meta);
     let (content, audit, bounded) = builder.finish();
     Ok((content, raw.truncated || omitted || bounded, None, audit))
 }
 
 fn write_records(
     builder: &mut AuditTextBuilder,
+    body: &str,
     records: &[Record],
     kept: &[usize],
-    metadata: usize,
+    include_meta: bool,
 ) {
     // Short CSVs retain one unit per record. Large ones may pack complete data records,
     // with their original row numbers and exact (possibly disjoint) source ranges.
     let structural = |i: usize| !records[i].kind.is_usable();
-    let available = MAX_CONTENT_UNITS - metadata;
+    let available = MAX_CONTENT_UNITS - usize::from(include_meta);
     let last_fact = kept.iter().rfind(|&&i| !structural(i)).copied();
     let mut single: Vec<_> = kept
         .iter()
@@ -316,11 +326,17 @@ fn write_records(
             }
         }
         let group = &kept[cursor..end];
-        let text = group
-            .iter()
-            .map(|&i| records[i].text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = if ranges.len() == 1 {
+            Cow::Borrowed(&body[records[first].text.start..records[kept[end - 1]].text.end])
+        } else {
+            Cow::Owned(
+                group
+                    .iter()
+                    .map(|&i| &body[records[i].text.clone()])
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
         let kind = if group
             .iter()
             .all(|&i| records[i].kind == records[first].kind)
@@ -334,23 +350,16 @@ fn write_records(
     }
 }
 
-fn format_csv_row(row: &[String]) -> String {
-    row.iter()
-        .map(|cell| cell.trim())
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
-enum CsvToken {
-    Value(char),
-    FieldEnd,
-    RowEnd,
-    Invalid,
-}
+type CsvRows<'a> = (Vec<Cow<'a, str>>, Vec<Range<usize>>);
 
 // Report each token's byte end. Both window selection and field decoding must agree on
 // literal quotes, escaped quotes, quoted newlines and CRLF.
-fn csv_tokens(input: &str) -> impl Iterator<Item = (usize, CsvToken)> + '_ {
+pub(super) fn parse_csv(
+    input: &str,
+    limit: usize,
+    partial: bool,
+    deadline: Option<Instant>,
+) -> Result<CsvRows<'_>, LightTextError> {
     #[derive(PartialEq)]
     enum Field {
         Start,
@@ -358,113 +367,70 @@ fn csv_tokens(input: &str) -> impl Iterator<Item = (usize, CsvToken)> + '_ {
         Quoted,
         Closed,
     }
-    let mut state = Field::Start;
-    let mut chars = input.chars();
-    std::iter::from_fn(move || loop {
-        let Some(ch) = chars.next() else {
-            return (std::mem::replace(&mut state, Field::Start) == Field::Quoted)
-                .then_some((input.len(), CsvToken::Invalid));
-        };
-        let token = match ch {
-            '"' if state == Field::Start => {
-                state = Field::Quoted;
-                continue;
-            }
-            '"' if state == Field::Quoted => {
-                if !chars.as_str().starts_with('"') {
-                    state = Field::Closed;
-                    continue;
-                }
-                chars.next();
-                CsvToken::Value('"')
-            }
-            _ if state == Field::Quoted => CsvToken::Value(ch),
-            ',' => {
-                state = Field::Start;
-                CsvToken::FieldEnd
-            }
-            '\r' if !chars.as_str().starts_with('\n') => {
-                state = Field::Unquoted;
-                CsvToken::Invalid
-            }
-            '\r' | '\n' => {
-                if ch == '\r' {
-                    chars.next();
-                }
-                state = Field::Start;
-                CsvToken::RowEnd
-            }
-            _ if state == Field::Closed => {
-                state = Field::Unquoted;
-                CsvToken::Invalid
-            }
-            _ => {
-                state = Field::Unquoted;
-                CsvToken::Value(ch)
-            }
-        };
-        return Some((input.len() - chars.as_str().len(), token));
-    })
-}
-
-pub(super) fn parse_csv(
-    input: &str,
-    limit: usize,
-    partial: bool,
-    deadline: Option<Instant>,
-) -> Result<Vec<Vec<String>>, LightTextError> {
     // A discarded tail can contain millions of separators. Find its boundary without
     // allocating fields or rejecting errors in that unfinished logical record.
     let input = if partial {
-        let mut end = 0;
-        for (index, (position, token)) in csv_tokens(input).enumerate() {
-            if index % 8192 == 0 {
-                check_time(deadline)?;
-            }
-            if matches!(token, CsvToken::RowEnd) {
-                end = position;
-            }
-        }
-        &input[..end]
+        &input[..input.rfind('\n').map_or(0, |i| i + 1)]
     } else {
         input
     };
+    let final_lf = (!partial && !input.is_empty() && !input.ends_with('\n')).then_some(b'\n');
     let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut field = String::new();
-    let mut field_chars = 0;
-    let mut row_start = 0;
-    let mut fields = 0;
-    for (index, (end, token)) in csv_tokens(input).enumerate() {
-        if index % 8192 == 0 {
+    let mut cells = Vec::new();
+    let mut state = Field::Start;
+    let (mut start, mut escaped, mut row) = (0, 0, 0);
+    let mut invalid = false;
+    for (end, byte) in input.bytes().chain(final_lf).enumerate() {
+        if end % 8192 == 0 {
             check_time(deadline)?;
         }
-        match token {
-            CsvToken::Value(ch) if field_chars < limit => {
-                field.push(ch);
-                field_chars += 1;
+        match byte {
+            b'"' if state != Field::Unquoted => {
+                escaped += usize::from(state == Field::Closed);
+                state = if state == Field::Quoted {
+                    Field::Closed
+                } else {
+                    Field::Quoted
+                };
+                continue;
             }
-            CsvToken::Invalid | CsvToken::Value(_) => return Err(LightTextError::DecodeFailed),
-            CsvToken::FieldEnd | CsvToken::RowEnd => {
-                fields += 1;
-                if fields > 65_536 || rows.len() >= 16_384 || row.len() >= 1024 {
-                    return Err(LightTextError::DecodeFailed);
-                }
-                row.push(std::mem::take(&mut field));
-                field_chars = 0;
-                if matches!(token, CsvToken::RowEnd) {
-                    rows.push(std::mem::take(&mut row));
-                    row_start = end;
-                }
+            _ if state == Field::Quoted => continue,
+            b'\r' if input.as_bytes().get(end + 1) == Some(&b'\n') => continue,
+            b',' | b'\n' => {}
+            _ => {
+                invalid |= byte == b'\r' || state == Field::Closed;
+                state = Field::Unquoted;
+                continue;
             }
         }
-    }
-    if row_start < input.len() {
-        if row.len() >= 1024 || rows.len() >= 16_384 || fields >= 65_536 {
+        invalid |= cells.len() >= 65_536 || rows.len() >= 16_384 || cells.len() - row >= 1024;
+        if !invalid {
+            let mut value = input[start..end].trim_end_matches('\r');
+            if state == Field::Closed {
+                value = &value[1..value.len() - 1];
+            }
+            if value.len() > limit && value.chars().count() - escaped > limit {
+                invalid = true;
+            } else if escaped == 0 {
+                cells.push(Cow::Borrowed(value));
+            } else {
+                cells.push(Cow::Owned(value.replace("\"\"", "\"")));
+            }
+        }
+        if invalid && (!partial || byte == b'\n') {
             return Err(LightTextError::DecodeFailed);
         }
-        row.push(field);
-        rows.push(row);
+        if byte == b'\n' {
+            rows.push(row..cells.len());
+            row = cells.len();
+        }
+        state = Field::Start;
+        start = end + 1;
+        escaped = 0;
     }
-    Ok(rows)
+    if !partial && state == Field::Quoted {
+        return Err(LightTextError::DecodeFailed);
+    }
+    cells.truncate(row);
+    Ok((cells, rows))
 }

@@ -3,21 +3,65 @@ use daily_parsers::settings::{default_csv_encodings, TextParseProfile};
 use daily_parsers::text::parse_light_text;
 use std::fs;
 
+fn profile(max_chars: u64) -> TextParseProfile {
+    TextParseProfile {
+        csv_encodings: default_csv_encodings(),
+        backend: "light_text_v2".into(),
+        read_head_bytes: 4096,
+        read_tail_bytes: 4096,
+        max_chars,
+        excerpt_max_chars: 4096,
+    }
+}
+
+#[test]
+fn blank_records_yield_to_values_only_when_csv_is_clipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blank.csv");
+    let parse = |limit| parse_light_text(&path, ".csv", &profile(limit), 4096).unwrap();
+    for (input, expected, numbers) in [
+        ("a,b\nx,1\n\n", "header: a | b\nrow 1: x | 1", &[1, 2][..]),
+        (
+            "a,b\n\nx,1\ny,2\n",
+            "header: a | b\nrow 2: x | 1\nrow 3: y | 2",
+            &[1, 3, 4],
+        ),
+        (
+            "a,b\r\nx,1\r\n,10\r\n \t,\"  \"\r\n",
+            "header: a | b\nrow 2:  | 10",
+            &[1, 3],
+        ),
+        (
+            "a,b\n,单位,万元\n\nx,1\n\n",
+            "header: a | b\nrow 1:  | 单位 | 万元\nrow 3: x | 1",
+            &[1, 2, 4],
+        ),
+    ] {
+        fs::write(&path, input).unwrap();
+        let parsed = parse(expected.chars().count() as u64);
+        assert_eq!(parsed.content, expected);
+        assert!(parsed.truncated && parsed.warnings.is_empty());
+        parsed.evidence_audit.validate(&parsed.content).unwrap();
+        let units = parsed.evidence_audit.content_units.unwrap();
+        assert_eq!(
+            units.iter().map(|u| u.ranges[0].start).collect::<Vec<_>>(),
+            numbers
+        );
+    }
+    fs::write(&path, "a,b\n\nx,1\n\n").unwrap();
+    let full = parse(4096);
+    assert_eq!(full.content, "CSV preview\nexcerpt_source: head\ntruncated: false\nheader: a | b\nrow 1:\nrow 2: x | 1\nrow 3:");
+    assert!(!full.truncated && full.warnings.is_empty());
+    full.evidence_audit.validate(&full.content).unwrap();
+}
+
 #[test]
 fn daily_csv_matches_rust_csv_values_record_positions_and_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.csv");
     let input = "项目,备注,金额（元）\r\nA,,1234.56\r\n\"B,B\",\"第一行\r\n第二行\",-8.20\r\nC,\"他说\"\"已核对\"\"\",0\r\nD,,\r\nE,下一步,9\r\n合计,,1235.36";
     fs::write(&path, input).unwrap();
-    let profile = TextParseProfile {
-        csv_encodings: default_csv_encodings(),
-        backend: "light_text_v2".into(),
-        read_head_bytes: 4096,
-        read_tail_bytes: 4096,
-        max_chars: 4096,
-        excerpt_max_chars: 4096,
-    };
-    let parsed = parse_light_text(&path, ".csv", &profile, 4096).unwrap();
+    let parsed = parse_light_text(&path, ".csv", &profile(4096), 4096).unwrap();
     parsed.evidence_audit.validate(&parsed.content).unwrap();
     assert!(!parsed.truncated);
     assert!(parsed.warnings.is_empty());

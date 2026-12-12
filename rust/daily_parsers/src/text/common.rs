@@ -1,5 +1,4 @@
 use crate::contract::ParsedContentAudit;
-use std::borrow::Cow;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -99,12 +98,14 @@ pub fn text_segments(text: &str, include_final_fragment: bool) -> impl Iterator<
         let first = lines.next()?;
         let trimmed = first.trim_start();
         let atomic = trimmed.starts_with('#')
-            || first.contains(['|', '\t'])
-            || label_value(trimmed, &["页眉", "页脚", "header", "footer"]).is_some();
+            || first.contains('|')
+            || first.contains('\t')
+            || (trimmed.starts_with(['页', 'h', 'H', 'f', 'F'])
+                && label_value(trimmed, &["页眉", "页脚", "header", "footer"]).is_some());
         let mut end = start + first.len();
         if !atomic && !trimmed.is_empty() {
             while let Some(next) = lines.next_if(|next| {
-                !next.contains(['|', '\t']) && qualifying_continuation(next.trim_start())
+                qualifying_continuation(next.trim_start()) && !next.contains(['|', '\t'])
             }) {
                 end += next.len();
             }
@@ -120,15 +121,16 @@ pub fn text_segments(text: &str, include_final_fragment: bool) -> impl Iterator<
                 return None;
             }
             if !atomic_line {
-                for (byte, ch) in rest.char_indices() {
-                    let after = &rest[byte + ch.len_utf8()..];
+                let mut chars = rest.chars();
+                while let Some(ch) = chars.next() {
+                    let after = chars.as_str();
                     let end = match ch {
                         '。' | '！' | '？' => true,
                         '!' | '?' => after.starts_with(char::is_whitespace),
                         '.' if after.starts_with(char::is_whitespace) => {
                             // Keep initials, abbreviated names and numbered items with the
                             // words they qualify. Decimal points never precede whitespace.
-                            rest[..byte]
+                            rest[..rest.len() - after.len() - 1]
                                 .split_whitespace()
                                 .next_back()
                                 .is_some_and(|word| {
@@ -144,6 +146,7 @@ pub fn text_segments(text: &str, include_final_fragment: bool) -> impl Iterator<
                         let next =
                             after.trim_start_matches(['。', '！', '？', '”', '’', '」', '』']);
                         if qualifying_continuation(next.trim_start()) {
+                            chars = next.chars();
                             continue;
                         }
                         let (part, tail) = rest.split_at(rest.len() - next.len());
@@ -162,47 +165,92 @@ fn qualifying_continuation(text: &str) -> bool {
     ["但", "否则", "除非", "仅当", "例外", "除外", "前提是"]
         .iter()
         .any(|s| text.starts_with(s))
-        || ["unless ", "except ", "but ", "only if "].iter().any(|s| {
-            text.get(..s.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(s))
-        })
+        || ["unless ", "except ", "but ", "only if "]
+            .iter()
+            .any(|s| starts_ascii_case_insensitive(text, s))
+}
+
+fn starts_ascii_case_insensitive(text: &str, marker: &str) -> bool {
+    text.get(..marker.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(marker))
 }
 
 /// Signals on the actual fact, independent of row numbers, dates or column headings.
 pub fn is_attention_fact(text: &str) -> bool {
-    let lower = if text.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(text.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(text)
-    };
-    [
-        "异常",
-        "失败",
-        "错误",
-        "风险",
-        "告警",
-        "下一步",
-        "待办",
-        "待处理",
-        "阻塞",
-        "合计",
-        "小计",
-        "总计",
-        "exception",
-        "error",
-        "failed",
-        "next step",
-        "todo",
-        "#ref!",
-        "#value!",
-        "#div/0!",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        || text.match_indices(['-', '−', '－']).any(|(at, sign)| {
-            !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
-                && text[at + sign.len()..].starts_with(|c: char| c.is_ascii_digit())
+    priority_marker(text, false)
+}
+
+pub(super) fn priority_marker(text: &str, prose: bool) -> bool {
+    type Bucket = Vec<(&'static str, bool)>;
+    fn bucket(ch: char) -> usize {
+        ch.to_ascii_lowercase() as usize % 256
+    }
+    static MARKERS: std::sync::LazyLock<[Bucket; 256]> = std::sync::LazyLock::new(|| {
+        let signals = [
+            "异常",
+            "失败",
+            "错误",
+            "风险",
+            "告警",
+            "下一步",
+            "待办",
+            "待处理",
+            "阻塞",
+            "合计",
+            "小计",
+            "总计",
+            "exception",
+            "error",
+            "failed",
+            "next step",
+            "todo",
+            "#ref!",
+            "#value!",
+            "#div/0!",
+        ];
+        let conditions = [
+            "结论",
+            "综上",
+            "仅当",
+            "除非",
+            "不得",
+            "不能",
+            "未经",
+            "例外",
+            "除外",
+            "仅限",
+            "如果",
+            "否则",
+            "未通过",
+            "尚未",
+            "不代表",
+            "conclusion",
+            "unless",
+            "only if",
+            "must not",
+        ];
+        let mut buckets = std::array::from_fn(|_| Bucket::new());
+        for (words, prose_only) in [(&signals[..], false), (&conditions[..], true)] {
+            for &word in words {
+                buckets[bucket(word.chars().next().unwrap())].push((word, prose_only));
+            }
+        }
+        buckets
+    });
+    let markers = &*MARKERS;
+    text.char_indices().any(|(at, ch)| {
+        if matches!(ch, '-' | '−' | '－') {
+            return !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+                && text[at + ch.len_utf8()..].starts_with(|c: char| c.is_ascii_digit());
+        }
+        markers[bucket(ch)].iter().any(|&(word, prose_only)| {
+            if prose_only {
+                prose && text[at..].starts_with(word)
+            } else {
+                starts_ascii_case_insensitive(&text[at..], word)
+            }
         })
+    })
 }
 
 pub(super) fn markdown_separator(text: &str) -> bool {

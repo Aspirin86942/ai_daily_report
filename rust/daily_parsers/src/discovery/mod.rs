@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use glob::Pattern;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,14 +84,11 @@ fn discover_files_report(
             error
         }
     })?;
-    match root_access {
-        EntryAccess::Local | EntryAccess::LocalCloud => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "work_dir is unavailable locally or is a link/unknown reparse point",
-            ))
-        }
+    if !matches!(root_access, EntryAccess::Local | EntryAccess::LocalCloud) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "work_dir is unavailable locally or is a link/unknown reparse point",
+        ));
     }
     check(&request.work_dir)?;
     validate_work_dir(&request.work_dir)?;
@@ -101,17 +99,15 @@ fn discover_files_report(
     let excluded_dirs = resolve_excluded_dirs(&request.excluded_dirs, &request.work_dir, &check)?;
     let mut report = DiscoveryReport::default();
     let observe = |path: &Path, report: &mut DiscoveryReport| -> io::Result<()> {
+        use DiscoveryIssueKind::{AbsolutePath, Canonicalize, ModifiedTime};
+        let mut failed = |kind, action: &str, error: io::Error| {
+            report.record_issue(kind, path, format!("{action} {}: {error}", path.display()));
+            Ok(())
+        };
         check(path)?;
         let resolved_path = match fs::canonicalize(path) {
             Ok(value) => value,
-            Err(error) => {
-                report.record_issue(
-                    DiscoveryIssueKind::Canonicalize,
-                    path,
-                    format!("cannot canonicalize {}: {error}", path.display(),),
-                );
-                return Ok(());
-            }
+            Err(error) => return failed(Canonicalize, "cannot canonicalize", error),
         };
         if !resolved_path.starts_with(&resolved_root) {
             report.record_issue(
@@ -134,14 +130,7 @@ fn discover_files_report(
         }
         let (modified_local, mtime_ns) = match observed_file_time(&metadata) {
             Ok(value) => value,
-            Err(error) => {
-                report.record_issue(
-                    DiscoveryIssueKind::ModifiedTime,
-                    path,
-                    format!("cannot read modified time {}: {error}", path.display(),),
-                );
-                return Ok(());
-            }
+            Err(error) => return failed(ModifiedTime, "cannot read modified time", error),
         };
         if !time_in_window(modified_local.to_utc(), request) {
             return Ok(());
@@ -152,15 +141,7 @@ fn discover_files_report(
         let discovered_path = match absolute_discovered_path(path) {
             Ok(value) => value,
             Err(error) => {
-                report.record_issue(
-                    DiscoveryIssueKind::AbsolutePath,
-                    path,
-                    format!(
-                        "cannot build absolute discovered path {}: {error}",
-                        path.display()
-                    ),
-                );
-                return Ok(());
+                return failed(AbsolutePath, "cannot build absolute discovered path", error)
             }
         };
         let resolved_path_text = contract_path_string(&resolved_path);
@@ -280,9 +261,8 @@ fn deduplicate_resolved_aliases(
     files: &mut Vec<DiscoveredFileOut>,
     issues: &mut Vec<DiscoveryIssue>,
 ) {
-    let mut chosen_paths = BTreeMap::new();
-    let mut unique_files = Vec::with_capacity(files.len());
-    for file in std::mem::take(files) {
+    let mut chosen_paths = HashMap::with_capacity(files.len());
+    files.retain(|file| {
         if let Some(chosen_path) = chosen_paths.get(&file.file_identity) {
             issues.push(DiscoveryIssue {
                 kind: DiscoveryIssueKind::Alias,
@@ -292,12 +272,11 @@ fn deduplicate_resolved_aliases(
                     file.path
                 ),
             });
-            continue;
+            return false;
         }
         chosen_paths.insert(file.file_identity.clone(), file.path.clone());
-        unique_files.push(file);
-    }
-    *files = unique_files;
+        true
+    });
 }
 
 fn validate_work_dir(work_dir: &Path) -> io::Result<()> {
@@ -334,7 +313,7 @@ fn resolve_excluded_dirs(
         .map(|path| {
             let rooted = root.join(path);
             check(&rooted)?;
-            Ok(fs::canonicalize(&rooted).unwrap_or(rooted))
+            fs::canonicalize(&rooted).or_else(|_| directory_key(&rooted))
         })
         .collect()
 }
@@ -359,9 +338,8 @@ fn validate_window(request: &DiscoveryRequest) -> io::Result<()> {
 }
 
 fn metadata_in_window(metadata: &Metadata, request: &DiscoveryRequest) -> io::Result<bool> {
-    if let (Some(start), Some(end)) = (request.window_start_utc, request.window_end_utc) {
-        let modified = DateTime::<Utc>::from(metadata.modified()?);
-        Ok(modified >= start && modified < end)
+    if request.window_start_utc.is_some() {
+        Ok(time_in_window(metadata.modified()?.into(), request))
     } else {
         is_within_date_range(
             observed_file_time(metadata)?.0.naive_local(),
@@ -380,11 +358,11 @@ fn time_in_window(modified: DateTime<Utc>, request: &DiscoveryRequest) -> bool {
     }
 }
 
-fn absolute_discovered_path(path: &Path) -> io::Result<PathBuf> {
+fn absolute_discovered_path(path: &Path) -> io::Result<Cow<'_, Path>> {
     if path.is_absolute() {
-        return Ok(path.to_path_buf());
+        return Ok(Cow::Borrowed(path));
     }
-    Ok(std::env::current_dir()?.join(path))
+    Ok(Cow::Owned(std::env::current_dir()?.join(path)))
 }
 
 fn bootstrap_file_identity_from_text(resolved_path: &str) -> String {
@@ -405,6 +383,62 @@ fn compile_patterns(patterns: &[String]) -> io::Result<Vec<Pattern>> {
         .collect()
 }
 
+#[cfg(windows)]
+fn directory_key(path: &Path) -> io::Result<PathBuf> {
+    std::path::absolute(strip_verbatim_prefix(&path.to_string_lossy()).to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn directory_key(path: &Path) -> io::Result<PathBuf> {
+    let mut key = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        if component == std::path::Component::ParentDir {
+            key.pop();
+        } else {
+            key.push(component);
+        }
+    }
+    Ok(key)
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchivedPathFilter {
+    extensions: Vec<String>,
+    patterns: Vec<Pattern>,
+    excluded: Vec<PathBuf>,
+    names: HashSet<String>,
+}
+
+impl ArchivedPathFilter {
+    pub fn new(
+        extensions: &[String],
+        patterns: &[String],
+        excluded: &[PathBuf],
+    ) -> io::Result<Self> {
+        Ok(Self {
+            patterns: compile_patterns(patterns)?,
+            extensions: extensions.to_vec(),
+            excluded: excluded.to_vec(),
+            names: filter::excluded_names(excluded),
+        })
+    }
+
+    pub fn allows(&self, path: &Path, root: &Path) -> io::Result<bool> {
+        if !self.extensions.contains(&lower_extension(path)) {
+            return Ok(false);
+        }
+        if (!self.patterns.is_empty() || !self.names.is_empty())
+            && path.components().rev().any(|part| {
+                let name = part.as_os_str().to_string_lossy().to_lowercase();
+                self.names.contains(&name) || matches_ignored_pattern(&name, &self.patterns)
+            })
+        {
+            return Ok(false);
+        }
+        Ok(self.excluded.is_empty() || !excluded_path(path, root, &self.excluded)?)
+    }
+}
+
 /// Apply the discovery permission boundary to an already archived path without reading it.
 pub fn archived_path_allowed(
     path: &Path,
@@ -413,28 +447,25 @@ pub fn archived_path_allowed(
     patterns: &[String],
     excluded: &[PathBuf],
 ) -> io::Result<bool> {
-    let patterns = compile_patterns(patterns)?;
-    let excluded_dirs = resolve_excluded_dirs(excluded, root, &|_| Ok(()))?;
-    let extension = lower_extension(path);
-    let excluded_name = excluded
-        .iter()
-        .filter(|p| p.components().count() == 1)
-        .any(|p| {
-            path.components().any(|part| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&p.to_string_lossy())
-            })
-        });
-    Ok(extensions.contains(&extension)
-        && !excluded_name
-        && !is_excluded_dir(path, &excluded_dirs)
-        && !path.components().any(|part| {
-            matches_ignored_pattern(
-                &part.as_os_str().to_string_lossy().to_lowercase(),
-                &patterns,
-            )
-        }))
+    ArchivedPathFilter::new(extensions, patterns, excluded)?.allows(path, root)
+}
+
+fn excluded_path(path: &Path, root: &Path, excluded: &[PathBuf]) -> io::Result<bool> {
+    let dirs = resolve_excluded_dirs(excluded, root, &|_| Ok(()))?;
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Ok(is_excluded_dir(&resolved, &dirs));
+    }
+    let key = directory_key(path)?;
+    for dir in &dirs {
+        if key.starts_with(directory_key(dir)?) {
+            return Ok(true);
+        }
+    }
+    Ok(path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| fs::canonicalize(parent).ok())
+        .is_some_and(|parent| is_excluded_dir(&parent, &dirs)))
 }
 
 pub fn lower_extension(path: &Path) -> String {

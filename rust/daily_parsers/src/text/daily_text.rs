@@ -1,5 +1,5 @@
 use super::common::{
-    check_time, column_label, is_attention_fact, label_value, markdown_separator, matches_label,
+    check_time, column_label, label_value, markdown_separator, matches_label, priority_marker,
     text_segments, LightTextError, LightTextWarning, Selection, TextOutcome,
 };
 use super::windows::RawExcerpt;
@@ -9,6 +9,7 @@ use crate::contract::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Instant;
 
 const MAX_PIECES: usize = 16_384;
@@ -72,11 +73,11 @@ struct WindowPieces<'a> {
 
 fn pieces(
     raw: &RawExcerpt,
-    bytes: bool,
-    ordinary: bool,
     log: bool,
+    ordinary: bool,
     deadline: Option<Instant>,
 ) -> Result<WindowPieces<'_>, LightTextError> {
+    let bytes = log || ordinary && raw.truncated;
     let eof = !raw.truncated || raw.source == "tail";
     let skip = if log {
         raw.text
@@ -90,13 +91,13 @@ fn pieces(
     };
     let input = &raw.text[skip..];
     let page_breaks = ordinary && input.contains('\x0c');
-    let mut pages = input.split(|c| page_breaks && c == '\x0c').peekable();
+    let mut pages = input
+        .splitn(if page_breaks { usize::MAX } else { 1 }, '\x0c')
+        .peekable();
     let mut seen = HashMap::<(bool, &str), usize>::new();
     let mut output: Vec<Piece<'_>> = Vec::new();
     let mut contexts = Vec::new();
     let (mut previous_byte, mut previous_char) = (0, 0);
-    let mut page_start = raw.text_byte_start == 0;
-    let mut page_number = 0;
     let mut bounded = skip != 0;
     while let Some(page) = pages.next() {
         check_time(deadline)?;
@@ -109,7 +110,7 @@ fn pieces(
         let first = page_body.lines().next().unwrap_or("").trim();
         let last = page_body.lines().next_back().unwrap_or("").trim();
         let mut context = PageContext {
-            header: (ordinary && page_start)
+            header: (ordinary && (raw.text_byte_start == 0 || !contexts.is_empty()))
                 .then(|| label_value(first, &["页眉", "header"]))
                 .flatten(),
             footer: (ordinary && complete_end)
@@ -168,7 +169,7 @@ fn pieces(
             output.push(Piece {
                 text,
                 chars,
-                page: page_number,
+                page: contexts.len(),
                 margin,
                 unit,
                 span,
@@ -176,11 +177,9 @@ fn pieces(
             });
         }
         contexts.push(context);
-        page_start = true;
-        page_number += 1;
     }
-    let chars_read =
-        (!bytes).then(|| previous_char + raw.text[previous_byte..].chars().count() as u64);
+    let chars_read = (ordinary && !bytes)
+        .then(|| previous_char + raw.text[previous_byte..].chars().count() as u64);
     Ok(WindowPieces {
         lines: output,
         pages: contexts,
@@ -191,9 +190,7 @@ fn pieces(
 
 struct Candidate {
     window: usize,
-    page_unit: Option<usize>,
-    units: Range<usize>,
-    header: Range<usize>,
+    prefix: Option<Rc<[usize]>>,
     rows: Range<usize>,
     kind: ContentUnitKind,
     heading: Option<usize>,
@@ -206,9 +203,7 @@ impl Candidate {
     fn line(window: usize, index: usize, piece: &Piece<'_>) -> Self {
         Self {
             window,
-            page_unit: None,
-            units: 0..0,
-            header: 0..0,
+            prefix: None,
             rows: index..index + 1,
             kind: ContentUnitKind::Text,
             heading: None,
@@ -245,31 +240,7 @@ fn heading_level(text: &str) -> usize {
 }
 
 fn fact_rank(text: &str) -> u8 {
-    if is_attention_fact(text)
-        || [
-            "结论",
-            "综上",
-            "仅当",
-            "除非",
-            "不得",
-            "不能",
-            "未经",
-            "例外",
-            "除外",
-            "仅限",
-            "如果",
-            "否则",
-            "未通过",
-            "尚未",
-            "不代表",
-            "conclusion",
-            "unless",
-            "only if",
-            "must not",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
-    {
+    if priority_marker(text, true) {
         1
     } else {
         4
@@ -320,13 +291,14 @@ fn unit_prefix_end(pieces: &[Piece<'_>], pages: &[PageContext<'_>], index: usize
 
 fn candidates(
     all: &mut Vec<Candidate>,
-    pieces: &[Piece<'_>],
-    pages: &[PageContext<'_>],
+    parts: &WindowPieces<'_>,
     window: usize,
     sampled: bool,
     budget: u64,
     deadline: Option<Instant>,
 ) -> Result<bool, LightTextError> {
+    let pieces = &parts.lines;
+    let pages = &parts.pages;
     let mut bounded = false;
     let mut section = None;
     let mut first = true;
@@ -378,14 +350,15 @@ fn candidates(
                         p.page == pieces[columns].page && !p.margin && p.text.contains(separator)
                     })
                     .count();
-            let prefix_rows = page_unit
+            let prefix_rows: Rc<[usize]> = page_unit
                 .into_iter()
                 .chain(units.clone())
                 .chain(header.clone())
-                .filter(|&i| !pieces[i].text.is_empty());
-            let prefix: u64 = prefix_rows.clone().map(|i| pieces[i].chars + 1).sum();
-            let prefix_lines = prefix_rows.count();
-            if row < end && prefix < budget && prefix_lines < MAX_RANGES_PER_UNIT {
+                .filter(|&i| !pieces[i].text.is_empty())
+                .take(MAX_RANGES_PER_UNIT)
+                .collect();
+            let prefix: u64 = prefix_rows.iter().map(|&i| pieces[i].chars + 1).sum();
+            if row < end && prefix < budget && prefix_rows.len() < MAX_RANGES_PER_UNIT {
                 while row < end {
                     check_time(deadline)?;
                     let start = row;
@@ -395,7 +368,7 @@ fn candidates(
                         let next = cost + pieces[row].chars + 1;
                         if row > start
                             && (next > budget.min(TABLE_GROUP_CHARS)
-                                || prefix_lines + row - start == MAX_RANGES_PER_UNIT
+                                || prefix_rows.len() + row - start == MAX_RANGES_PER_UNIT
                                 || fact_rank(pieces[row].text) != rank)
                         {
                             break;
@@ -405,9 +378,7 @@ fn candidates(
                     }
                     all.push(Candidate {
                         window,
-                        page_unit,
-                        units: units.clone(),
-                        header: header.clone(),
+                        prefix: Some(prefix_rows.clone()),
                         rows: start..row,
                         kind: ContentUnitKind::TableRow,
                         heading: section,
@@ -453,7 +424,11 @@ fn candidates(
                 section = all[i].heading;
             }
         }
-        let rank = fact_rank(text);
+        let rank = if level == 0 && pieces[index].chars < budget {
+            fact_rank(text)
+        } else {
+            4
+        };
         all.push(Candidate {
             kind,
             heading: section,
@@ -519,27 +494,16 @@ pub(super) fn audited_text(
         if let Some(range) = window.byte_range() {
             builder.read(range);
         }
-        let ordinary = !log && warning.is_none();
-        let WindowPieces {
-            lines: pieces,
-            pages,
-            chars_read,
-            bounded: limited,
-        } = pieces(
-            window,
-            log || ordinary && raw.truncated,
-            ordinary,
-            log,
-            deadline,
-        )?;
-        bounded |= limited;
-        if let Some(end) = chars_read.filter(|&n| n > 0 && warning.is_none()) {
+        let parsed = pieces(window, log, !log && warning.is_none(), deadline)?;
+        bounded |= parsed.bounded;
+        if let Some(end) = parsed.chars_read.filter(|&n| n > 0) {
             // A decoded extent lets later budgets take the complement of exact
             // character ranges without reopening the file or guessing UTF-8 widths.
             builder.read(SourceRange::new(SourceRangeUnit::TextChar, 0, end, None));
         }
         if log {
-            for (i, p) in pieces
+            for (i, p) in parsed
+                .lines
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| !p.text.is_empty())
@@ -547,9 +511,9 @@ pub(super) fn audited_text(
                 all.push(Candidate::line(w, i, p));
             }
         } else {
-            bounded |= candidates(&mut all, &pieces, &pages, w, sampled, budget, deadline)?;
+            bounded |= candidates(&mut all, &parsed, w, sampled, budget, deadline)?;
         }
-        parts.push(pieces);
+        parts.push(parsed.lines);
     }
     let title = if log {
         "Log tail preview"
@@ -596,20 +560,13 @@ pub(super) fn audited_text(
             continue;
         }
         let pieces = &parts[c.window];
-        if c.header.is_empty() {
-            let p = &pieces[c.rows.start];
-            kept[i] = builder.push_exact(p.text, c.kind, p.ranges().collect());
-        } else {
-            let lines = c
-                .page_unit
-                .into_iter()
-                .chain(c.units)
-                .chain(c.header)
-                .chain(c.rows)
-                .map(|i| &pieces[i])
-                .filter(|p| !p.text.is_empty());
+        if let Some(prefix) = c.prefix {
+            let lines = prefix.iter().copied().chain(c.rows).map(|i| &pieces[i]);
             let text = lines.clone().map(|p| p.text).collect::<Vec<_>>().join("\n");
             kept[i] = builder.push_exact(&text, c.kind, lines.flat_map(Piece::ranges).collect());
+        } else {
+            let p = &pieces[c.rows.start];
+            kept[i] = builder.push_exact(p.text, c.kind, p.ranges().collect());
         }
     }
     let (text, audit, truncated) = builder.finish();
