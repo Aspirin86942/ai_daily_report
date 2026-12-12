@@ -94,6 +94,6 @@ $Manifest = Join-Path $Evidence 'manifest.json'
 
 历史看板生成脚本保存在[可恢复的单文件归档](../.artifacts/kernel-phase2-20261121/offline-python/audit-board-script.zip)，原路径和 SHA-256 见[归档记录](../.artifacts/kernel-phase2-20261121/offline-python/archived.json)。历史 `scripts/pdf_benchmark/`（6 个脚本及 3 份结果 JSON）已于 2026-11-29 归档至[PDF 基准脚本归档](../.artifacts/pdf-benchmark-retirement-20261129/pdf-benchmark-scripts.zip)，文件清单与 SHA-256 见[归档清单](../.artifacts/pdf-benchmark-retirement-20261129/archived.json)。
 
-合成事实验收使用 [verify_rich_facts.py](verify_rich_facts.py) 和[验证依赖清单](requirements-validation.txt)。历史 PDF 基准使用的 `pdfplumber` 和 `reportlab` 固定版本可从归档前提交 `b042360e^` 的同一清单恢复。旧 Python 生成、发布与补录脚本随匹配的源码和解析器归档。恢复原路径、文件哈希和隔离演练见[内核优化验收](../docs/plans/2026-11-21-kernel-optimization.md)。
+合成事实验收使用 [verify_rich_facts.py](verify_rich_facts.py) 和[合成文档依赖](requirements-rich-facts.txt)。[完整验收依赖](requirements-validation.txt) 复用这四个版本，另含 Windows 图片识字验收需要的 `pywin32`。历史 PDF 基准使用的 `pdfplumber` 和 `reportlab` 固定版本可从归档前提交 `b042360e^` 的完整清单恢复。旧 Python 生成、发布与补录脚本随匹配的源码和解析器归档。恢复原路径、文件哈希和隔离演练见[内核优化验收](../docs/plans/2026-11-21-kernel-optimization.md)。
 
 一次性探查脚本与生成 dump 的移除清单、引用核对及恢复方法见[工程清理自检记录](../docs/plans/2026-10-18-engineering-cleanup-plan.md)。`.tmp/` 的历史日志、`outputs/` 中被归档文档引用的原始工作簿和业务证据继续保留。

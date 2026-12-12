@@ -82,9 +82,10 @@ jobs:
           tests/test_rich_facts.py
           tests/test_historical_artifact_compression.py
           tests/test_historical_artifact_deduplication.py
+          tests/test_windows_acceptance.py
 
       - name: Install synthetic document test dependencies
-        run: python -m pip install -r scripts/requirements-validation.txt
+        run: python -m pip install -r scripts/requirements-rich-facts.txt
 
       - name: Verify facts and source locations through the daily CLI
         run: >-

@@ -1,5 +1,8 @@
 """Exercise the ordinary Windows daily CLI using synthetic PDFs and a loopback model stub."""
 
+if not __debug__:
+    raise SystemExit("Python optimization disables acceptance assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.")
+
 import argparse
 import hashlib
 import io

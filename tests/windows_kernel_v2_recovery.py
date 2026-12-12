@@ -1,5 +1,8 @@
 """Exercise the isolated Phase 3 -> v2 -> Phase 3 recovery handoff."""
 
+if not __debug__:
+    raise SystemExit("Python optimization disables acceptance assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.")
+
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -10,7 +13,6 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
-import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -603,6 +605,35 @@ def file_inventory(root):
     return {path.relative_to(root).as_posix(): digest(path) for path in sorted(files)}
 
 
+def verify_package(directory, expected, *, candidate=False):
+    directory = directory.resolve(strict=True)
+    manifest = directory / "manifest.json"
+    assert manifest.resolve(strict=True) == manifest, manifest
+    raw = manifest.read_bytes()
+    assert data_sha(raw) == expected, f"Manifest SHA-256 mismatch: {directory}"
+    info = json.loads(raw.decode("utf-8-sig"))
+    assert info["target"] == "x86_64-pc-windows-msvc", "Unexpected release target"
+    files = {}
+    for row in info["files"]:
+        name = row["path"]
+        path = directory / name
+        assert path.is_relative_to(directory) and ".." not in path.parts, name
+        resolved = path.resolve(strict=True)
+        assert resolved == path and resolved.is_relative_to(directory) and name not in files, name
+        assert path.stat().st_size == row["size"] and digest(path) == row["sha256"], name
+        files[name] = row["sha256"]
+    actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()}
+    assert actual == set(files) | {"manifest.json"}, directory
+    package = {"directory": str(directory), "manifest_sha256": expected, "file_count": len(files),
+               "commit": info.get("git_commit"), "engine": info["engine_build"],
+               "worker_protocol": info.get("worker_protocol", info.get("pdf_worker_protocol")),
+               "source_dirty": info.get("source_dirty"), "files": files}
+    if candidate:
+        assert info["schema_version"] == "ai_daily_rust_release_v2", "Invalid candidate schema"
+        assert info["ocr_enabled"] is False, "Candidate must have OCR disabled"
+    return package
+
+
 def historical_health(box, old, new, baseline_path, published, commands):
     baseline = read_json(baseline_path)
     assert baseline["status"] == "passed" and baseline["unfinished"]["deployment_counts"] == {
@@ -679,10 +710,8 @@ def verify(old, new, output, baseline, published, candidate_sha):
     assert output.is_relative_to(acceptance) and output != acceptance
     assert published.is_relative_to(acceptance) and published.name == "reports"
     assert old != new
-    verifier = runpy.run_path(str(baseline.parent / "build_drivers.py"))["package"]
-    old_package, new_package = verifier(old, OLD_MANIFEST), verifier(new, candidate_sha)
-    assert read_json(new / "manifest.json")["schema_version"] == "ai_daily_rust_release_v2"
-    assert read_json(new / "manifest.json")["ocr_enabled"] is False
+    old_package = verify_package(old, OLD_MANIFEST)
+    new_package = verify_package(new, candidate_sha, candidate=True)
     output.mkdir(parents=True, exist_ok=False)
     commands = []
     proof = {"status": "failed", "old_manifest_sha256": OLD_MANIFEST, "candidate_manifest_sha256": candidate_sha,
@@ -726,7 +755,6 @@ def verify(old, new, output, baseline, published, candidate_sha):
 
 
 if __name__ == "__main__":
-    assert __debug__
     options = argparse.ArgumentParser(description=__doc__)
     for name in ("previous", "candidate", "output", "baseline-history", "published-evidence"):
         options.add_argument("--" + name, type=Path, required=True)

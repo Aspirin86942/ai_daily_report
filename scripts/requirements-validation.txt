@@ -1,8 +1,4 @@
-# Python dependencies for verify_rich_facts.py (synthetic Rust acceptance data).
-openpyxl==3.1.5
-pypdf==6.15.0
-python-docx==1.2.0
-python-pptx==1.0.2
+-r requirements-rich-facts.txt
 
 # Windows PDF acceptance uses win32api, win32con and win32job.
 pywin32; sys_platform == "win32"
