@@ -146,8 +146,21 @@ pub struct CacheHits {
 }
 
 impl CacheHits {
+    pub(in crate::scan) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(in crate::scan) fn get(&self, key: &CacheKey) -> Option<&CacheValue> {
         self.entries.get(key)?.value.as_ref()
+    }
+
+    pub(in crate::scan) fn into_used(mut self) -> Self {
+        self.entries.retain(|_, hit| hit.value.is_none());
+        self
+    }
+
+    pub(in crate::scan) fn discard(&mut self, key: &CacheKey) {
+        self.entries.remove(key);
     }
 
     pub(in crate::scan) fn retain_parse(
@@ -183,9 +196,12 @@ impl CacheHits {
     }
 
     pub fn extend(&mut self, other: Self) {
-        match (&self.session, other.session) {
-            (None, session) => self.session = session,
-            (Some(left), Some(right)) if !Arc::ptr_eq(left, &right) => {
+        match (&self.session, &other.session) {
+            (None, _) => {
+                *self = other;
+                return;
+            }
+            (Some(left), Some(right)) if !Arc::ptr_eq(left, right) => {
                 self.session = Some(Arc::new(()));
             }
             _ => {}

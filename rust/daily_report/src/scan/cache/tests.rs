@@ -442,6 +442,77 @@ fn all_hit_without_snapshot_stays_read_only_across_batch_boundaries() {
 }
 
 #[test]
+fn scan_touches_only_accepted_results_not_alternate_or_discarded_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let keys = ["body", "inspection", "denied"].map(|name| negative(key(name), no_text()));
+    let queries = keys.each_ref().map(|entry| entry.query.clone());
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                negatives: keys.into(),
+                ..Default::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let cache = open(dir);
+    let mut hits = cache.lookup(&queries).unwrap();
+    assert!(hits.take_for_scan(&queries[0]).is_some());
+    assert!(hits.take_for_scan(&queries[2]).is_some());
+    hits.discard(&queries[2].key);
+    let used = hits.into_used();
+    assert_eq!(used.len(), 1);
+    assert!(used
+        .proof(&CacheReference::Negative(queries[0].key.clone()))
+        .is_some());
+    cache
+        .commit_at(
+            CacheBatch {
+                hits: used,
+                ..Default::default()
+            },
+            TOMORROW,
+        )
+        .unwrap();
+    let db = direct(dir);
+    let day = |name: &str| {
+        db.query_row(
+            "SELECT last_access_day FROM pdf_negative_cache WHERE file_id=?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(day("body"), TOMORROW.div_euclid(86_400_000));
+    for name in ["inspection", "denied"] {
+        assert_eq!(day(name), TODAY.div_euclid(86_400_000));
+    }
+}
+
+#[test]
+fn v4_character_limit_counts_unicode_scalars_and_rejects_overflow_atomically() {
+    use crate::scan::config::MAX_PARSED_FILE_CHARS;
+    let temp = tempfile::tempdir().unwrap();
+    let text = "𠮷".repeat(MAX_PARSED_FILE_CHARS as usize);
+    let valid = || parsed(temp.path(), key("exact"), &text, false);
+    let extra = parsed(temp.path(), key("overflow"), &format!("{text}a"), false);
+    let query = valid().query;
+    let batch = |parsed| CacheBatch {
+        parsed,
+        ..CacheBatch::default()
+    };
+    let failed = open(temp.path())
+        .commit(batch(vec![valid(), extra]))
+        .unwrap_err();
+    assert_eq!(failed.code, "SCAN_CACHE_INVALID");
+    assert!(!temp.path().join(CACHE_FILENAME).exists());
+    open(temp.path()).commit(batch(vec![valid()])).unwrap();
+    let hits = open(temp.path()).lookup([&query]).unwrap();
+    assert_eq!(parsed_value(&hits, &query.key).result.content, text);
+}
+
+#[test]
 fn office_admission_cache_requires_the_original_suffix_and_detected_backend() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

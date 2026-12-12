@@ -119,11 +119,8 @@ impl ParsePayload {
             || result.file_path.is_empty()
             || result.file_path.contains('\0')
             || !result.matches_route()
-            || result
-                .content
-                .chars()
-                .nth(MAX_PARSED_FILE_CHARS as usize)
-                .is_some()
+            || (result.content.len() > MAX_PARSED_FILE_CHARS as usize
+                && result.content.chars().count() > MAX_PARSED_FILE_CHARS as usize)
         {
             return false;
         }

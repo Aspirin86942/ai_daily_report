@@ -1,7 +1,7 @@
 use daily_parsers::contract::{
     ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 pub(super) const ROUND_TARGET: usize = 512;
 pub(in crate::scan) struct ExcerptInput<'a> {
     pub relative_path: &'a str,
@@ -36,13 +36,31 @@ pub(crate) struct ExcerptBlock {
 }
 
 pub(crate) fn ranges_for(units: &[ContentUnit]) -> Vec<SourceRange> {
-    let mut ranges = Vec::new();
-    for range in units.iter().flat_map(|unit| &unit.ranges) {
-        if !ranges.contains(range) {
-            ranges.push(range.clone());
-        }
+    let ranges = units.iter().flat_map(|unit| &unit.ranges);
+    if ranges.clone().is_sorted_by(|a, b| a.start < b.start) {
+        return ranges.cloned().collect();
     }
-    ranges
+    uncovered_ranges(units, &[])
+}
+
+pub(super) fn uncovered_ranges(units: &[ContentUnit], emitted: &[SourceRange]) -> Vec<SourceRange> {
+    fn key(range: &SourceRange) -> impl Eq + std::hash::Hash + '_ {
+        (
+            std::mem::discriminant(&range.unit),
+            range.start,
+            range.end,
+            &range.label,
+            range.column_start,
+            range.column_end,
+        )
+    }
+    let mut seen: HashSet<_> = emitted.iter().map(key).collect();
+    units
+        .iter()
+        .flat_map(|unit| &unit.ranges)
+        .filter(|range| seen.insert(key(range)))
+        .cloned()
+        .collect()
 }
 
 pub(super) struct Piece<'a> {

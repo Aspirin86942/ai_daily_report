@@ -170,6 +170,7 @@ pub(super) struct SnapshotRules<'a>(
 struct SnapshotProfile {
     report_mode: ReportMode,
     discovery: DiscoveryProfile,
+    #[serde(with = "SnapshotExecution")]
     execution: ExecutionProfile,
     parse: ParseProfile,
     #[serde(serialize_with = "snapshot_context")]
@@ -184,6 +185,21 @@ struct SnapshotProfile {
     worker_max_requests: u64,
     worker_idle_ttl_ms: u64,
     worker_rss_limit_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(remote = "ExecutionProfile")]
+struct SnapshotExecution {
+    #[serde(getter = "snapshot_workers")]
+    max_workers: u64,
+    max_file_size_bytes: u64,
+    discovery_timeout_ms: u64,
+    file_timeout_ms: u64,
+    file_timeout_by_extension_ms: BTreeMap<String, u64>,
+}
+
+fn snapshot_workers(_: &ExecutionProfile) -> u64 {
+    1
 }
 
 fn snapshot_context<S: Serializer>(
@@ -252,6 +268,12 @@ mod tests {
         assert_eq!(
             crate::infra::json::digest(&bytes),
             "d00dcb35660e8c41541675a62838798469a9dffa9086258815c30369f671404f"
+        );
+        raw.max_workers = Some(4);
+        let parallel = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&SnapshotRules(&parallel)).unwrap(),
+            bytes
         );
         raw.ignored_patterns = None;
         let current = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();

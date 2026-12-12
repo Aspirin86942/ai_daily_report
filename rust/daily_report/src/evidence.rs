@@ -3,25 +3,25 @@ pub use crate::reports::data::EvidenceRef;
 use crate::{config::AppConfig, reports::data::ReportSource, ReportError};
 use daily_parsers::{
     contract::{ParserBackend, WorkerLane},
-    discovery::lower_extension,
+    discovery::{lower_extension, ArchivedPathFilter},
     settings::NormalizedScannerSettings,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-fn comparable(path: &Path) -> String {
-    crate::infra::fs::strip_verbatim_prefix(&path.to_string_lossy())
+fn comparable(path: &Path) -> PathBuf {
+    let text = crate::infra::fs::strip_verbatim_prefix(&path.to_string_lossy())
         .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_lowercase()
-}
-fn within(path: &Path, root: &Path) -> bool {
-    let path = comparable(path);
-    let root = comparable(root);
-    path == root
-        || path
-            .strip_prefix(&root)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+        .to_lowercase();
+    let mut result = PathBuf::new();
+    for part in Path::new(&text).components() {
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+        }
+    }
+    result
 }
 
 pub fn permitted(config: &AppConfig, path: &Path) -> bool {
@@ -29,9 +29,12 @@ pub fn permitted(config: &AppConfig, path: &Path) -> bool {
 }
 
 pub(crate) struct EvidencePermissions<'a> {
-    config: &'a AppConfig,
+    root: &'a Path,
+    work: Option<PathBuf>,
+    model_roots: Vec<PathBuf>,
+    local_roots: Vec<PathBuf>,
     profile: NormalizedScannerSettings,
-    excluded: Vec<PathBuf>,
+    filter: ArchivedPathFilter,
 }
 
 impl<'a> EvidencePermissions<'a> {
@@ -41,41 +44,35 @@ impl<'a> EvidencePermissions<'a> {
             daily_parsers::settings::ReportMode::Daily,
         )
         .ok()?;
-        let excluded = profile
-            .discovery
-            .excluded_dirs
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let rules = &profile.discovery;
+        let paths = |roots: &[PathBuf]| roots.iter().map(|path| comparable(path)).collect();
+        let excluded: Vec<_> = rules.excluded_dirs.iter().map(PathBuf::from).collect();
+        let filter = ArchivedPathFilter::new(
+            &rules.allowed_extensions,
+            &rules.ignored_patterns,
+            &excluded,
+        )
+        .ok()?;
         Some(Self {
-            config,
+            root: &config.paths.work_dir,
+            work: config
+                .archive
+                .allow_work_dir_for_model
+                .then(|| comparable(&config.paths.work_dir)),
+            model_roots: paths(&config.archive.model_roots),
+            local_roots: paths(&config.archive.roots),
             profile,
-            excluded,
+            filter,
         })
     }
 
     pub fn permits(&self, path: &Path) -> bool {
-        let config = self.config;
+        let key = comparable(path);
+        let within = |root: &PathBuf| !root.as_os_str().is_empty() && key.starts_with(root);
         // Additional roots stay local until explicitly granted, including nested roots.
-        let allowed = config
-            .archive
-            .model_roots
-            .iter()
-            .any(|root| within(path, root))
-            || config.archive.allow_work_dir_for_model
-                && within(path, &config.paths.work_dir)
-                && !config.archive.roots.iter().any(|root| within(path, root));
-        if !allowed {
-            return false;
-        }
-        daily_parsers::discovery::archived_path_allowed(
-            path,
-            &config.paths.work_dir,
-            &self.profile.discovery.allowed_extensions,
-            &self.profile.discovery.ignored_patterns,
-            &self.excluded,
-        )
-        .unwrap_or(false)
+        let allowed = self.model_roots.iter().any(within)
+            || self.work.as_ref().is_some_and(within) && !self.local_roots.iter().any(within);
+        allowed && self.filter.allows(path, self.root).unwrap_or(false)
     }
 
     fn permits_source(&self, path: &Path, source: &ReportSource, detected: Option<&str>) -> bool {
@@ -194,6 +191,14 @@ mod tests {
         )
         .unwrap();
         let config = AppConfig::load_with_env(root, None, &BTreeMap::new()).unwrap();
+        let mut restricted = config.clone();
+        let work = &restricted.paths.work_dir;
+        restricted.archive.roots = vec![work.join("local")];
+        let permissions = EvidencePermissions::new(&restricted).unwrap();
+        assert!(permissions.permits(&work.join("nested/../public.xlsx")));
+        assert!(!permissions.permits(&work.join("nested/../local/a.xlsx")));
+        assert!(!permissions.permits(&work.join("../other/a.xlsx")));
+        assert!(!permissions.permits(&work.with_file_name("work-two").join("a.xlsx")));
         let source = |extension: &str, format: &str, backend: &str, lane: &str| {
             let mut source = ReportSource::user("verified", chrono::Utc::now());
             let name = format!("sample{extension}");
@@ -243,6 +248,7 @@ mod tests {
 
     #[test]
     fn verbatim_drive_and_unc_paths_match_their_regular_spelling() {
+        let within = |path: &Path, root: &Path| comparable(path).starts_with(comparable(root));
         for (verbatim, plain, root, verbatim_root) in [
             (
                 r"\\?\C:\work\a.txt",

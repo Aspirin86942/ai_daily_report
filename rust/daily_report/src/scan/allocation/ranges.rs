@@ -1,8 +1,11 @@
 use super::types::{
-    part_ranges, prose_segments, ranges_for, splittable_prose, AllocatedExcerpt, ExcerptInput,
-    Piece,
+    part_ranges, prose_segments, ranges_for, splittable_prose, uncovered_ranges, AllocatedExcerpt,
+    ExcerptInput, Piece,
 };
-use daily_parsers::contract::{ContentUnit, ParsedContentAudit, SourceRange, SourceRangeUnit};
+use daily_parsers::contract::{
+    ContentUnit, ParsedContentAudit, SourceRange, SourceRangeUnit, MAX_AUDIT_BYTES,
+    MAX_CONTENT_UNITS,
+};
 use std::collections::HashSet;
 
 pub(crate) fn range_spans(ranges: &[SourceRange], unit: SourceRangeUnit) -> Vec<(u64, u64)> {
@@ -92,12 +95,12 @@ pub(super) fn full_unit_starts(
     csv: bool,
 ) -> Vec<usize> {
     let units = audit.content_units.as_deref().unwrap_or_default();
-    let mut slots = 512usize.saturating_sub(units.len());
+    let mut slots = MAX_CONTENT_UNITS.saturating_sub(units.len());
     let mut long = units.iter().filter(|u| splittable_prose(u)).count();
     if csv || slots == 0 || long == 0 {
         return (0..=units.len()).collect();
     }
-    let mut bytes = (256usize * 1024)
+    let mut bytes = MAX_AUDIT_BYTES
         .saturating_sub(serde_json::to_vec(audit).expect("serializable audit").len());
     let units = audit.content_units.take().unwrap();
     let ids: HashSet<_> = units.iter().map(|u| u.unit_id.clone()).collect();
@@ -183,17 +186,11 @@ impl AllocatedExcerpt {
         let emitted = self.ranges.as_deref();
         self.omitted_ranges = omitted_text_ranges(item, truncated, emitted);
         if truncated && self.omitted_ranges.is_empty() {
-            for range in item
+            if let Some(units) = item
                 .evidence_audit
-                .iter()
-                .flat_map(|audit| audit.content_units.iter().flatten())
-                .flat_map(|unit| &unit.ranges)
+                .and_then(|audit| audit.content_units.as_deref())
             {
-                if !emitted.unwrap_or_default().contains(range)
-                    && !self.omitted_ranges.contains(range)
-                {
-                    self.omitted_ranges.push(range.clone());
-                }
+                self.omitted_ranges = uncovered_ranges(units, emitted.unwrap_or_default());
             }
         }
         self

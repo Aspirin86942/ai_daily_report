@@ -156,7 +156,7 @@ impl PdfClient {
         let mut command = Command::new(&self.worker_path);
         command.arg("--stdio");
         let mut process = PdfProcess::spawn(command, Arc::clone(&self.requests))?;
-        let hello = match process.exchange(0, PdfCommand::Hello, deadline)? {
+        let hello = match process.exchange(0, PdfCommand::Hello, deadline, &mut false)? {
             PdfReply::Hello(hello)
                 if hello.pid == process.child().id()
                     && hello.parser_identity == PARSER_CONTENT_IDENTITY
@@ -183,7 +183,9 @@ impl PdfClient {
         &mut self,
         request: &InspectAndExtract,
         deadline: Instant,
+        submitted: &mut bool,
     ) -> Result<PdfResponse, PdfClientError> {
+        *submitted = false;
         request.validate().map_err(PdfClientError::InvalidRequest)?;
         let deadline = deadline
             .min(Instant::now() + Duration::from_millis(request.parse.remaining_timeout_ms));
@@ -200,6 +202,7 @@ impl PdfClient {
                 id,
                 PdfCommand::InspectAndExtract(Box::new(dispatched)),
                 deadline,
+                submitted,
             )
             .and_then(|reply| match reply {
                 PdfReply::InspectAndExtract(response) => {
@@ -324,6 +327,7 @@ impl PdfProcess {
         id: u64,
         command: PdfCommand,
         deadline: Instant,
+        submitted: &mut bool,
     ) -> Result<PdfReply, PdfClientError> {
         remaining(deadline)?;
         let (sender, reply) = mpsc::channel();
@@ -335,6 +339,7 @@ impl PdfProcess {
         self.frames
             .send((frame, sender))
             .map_err(|_| PdfClientError::WorkerExited)?;
+        *submitted = true;
         let frame = reply
             .recv_timeout(remaining(deadline)?)
             .map_err(|error| match error {
@@ -532,7 +537,9 @@ mod tests {
         let mut recycled = test_client(worker_path.clone());
         recycled.limits.max_requests = 1;
         let first = recycled.check(deadline()).unwrap().pid;
-        recycled.inspect_and_extract(&request, deadline()).unwrap();
+        recycled
+            .inspect_and_extract(&request, deadline(), &mut false)
+            .unwrap();
         assert_ne!(recycled.check(deadline()).unwrap().pid, first);
         assert_eq!(recycled.business_requests_sent(), 1);
 
@@ -575,7 +582,9 @@ mod tests {
             );
             assert_ne!(contained, 0);
             for _ in 0..2 {
-                let response = client.inspect_and_extract(&request, deadline()).unwrap();
+                let response = client
+                    .inspect_and_extract(&request, deadline(), &mut false)
+                    .unwrap();
                 assert_eq!(response.native_document_opens, 1);
                 assert_eq!(response.negative_kind(), Some(PdfNegativeKind::InvalidPdf));
             }
@@ -592,10 +601,12 @@ mod tests {
         let mut timed = fake_worker("Start-Sleep -Seconds 30");
         let handle = timed.child().as_handle().try_clone_to_owned().unwrap();
         let short = Instant::now() + Duration::from_millis(250);
+        let mut submitted = false;
         assert!(matches!(
-            timed.exchange(0, PdfCommand::Hello, short),
+            timed.exchange(0, PdfCommand::Hello, short, &mut submitted),
             Err(PdfClientError::Timeout)
         ));
+        assert!(submitted);
         drop(timed);
         assert_terminated(&handle);
 
@@ -604,12 +615,12 @@ mod tests {
              $out.Write($bytes,0,$bytes.Length); $out.Flush()",
         );
         assert!(matches!(
-            partial.exchange(0, PdfCommand::Hello, deadline()),
+            partial.exchange(0, PdfCommand::Hello, deadline(), &mut false),
             Err(PdfClientError::Protocol(_))
         ));
         let exited = fake_worker("exit 71");
         assert!(matches!(
-            exited.exchange(0, PdfCommand::Hello, deadline()),
+            exited.exchange(0, PdfCommand::Hello, deadline(), &mut false),
             Err(PdfClientError::WorkerExited)
         ));
     }

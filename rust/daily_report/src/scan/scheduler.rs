@@ -1,8 +1,12 @@
 use super::{
-    cache::{CacheHits, CacheQuery, CacheValue, PdfNegative, PdfObservation, PdfWindow, ScanCache},
+    cache::{
+        CacheHits, CacheKey, CacheQuery, CacheValue, PdfNegative, PdfObservation, PdfWindow,
+        ScanCache,
+    },
     config::{char_budget, MIB},
     parse::{self, Candidate, Completed, Outcome, PdfScan, PDF},
     pdf::{PdfActivity, PdfClient},
+    source_guard::Access,
 };
 use crate::{infra::json::digest, ReportError};
 use daily_parsers::{
@@ -11,7 +15,7 @@ use daily_parsers::{
     settings::{ErrorCode, NormalizedScannerSettings, ParseStatus, RefillRoundAudit},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::{mpsc, Arc, Mutex},
@@ -19,7 +23,7 @@ use std::{
 };
 
 pub(super) const REFILL_ROUNDS: u64 = 2;
-pub(super) const PDF_PAGE_QUOTA: &str = "pdf_classification_page_quota_exhausted";
+const PDF_PAGE_QUOTA: &str = "pdf_classification_page_quota_exhausted";
 
 #[cfg(test)]
 thread_local! {
@@ -30,7 +34,8 @@ const WORKING_SET_LIMIT: u64 = 52 * MIB;
 const PDF_WORKING_SET: u64 = 20 * MIB + MIB / 2;
 
 pub(super) struct Scheduler<'a> {
-    pub(super) root: &'a Path,
+    root: &'a Path,
+    pdf_path: &'a Path,
     pub(super) profile: &'a NormalizedScannerSettings,
     pub(super) deadline: Instant,
     pdf_clients: [Mutex<PdfClient>; 2],
@@ -50,11 +55,12 @@ impl<'a> Scheduler<'a> {
         root: &'a Path,
         profile: &'a NormalizedScannerSettings,
         deadline: Instant,
-        pdf_path: &Path,
+        pdf_path: &'a Path,
     ) -> Self {
         let pdf_activity = Arc::new(PdfActivity::default());
         Self {
             root,
+            pdf_path,
             profile,
             deadline,
             pdf_clients: std::array::from_fn(|_| {
@@ -84,6 +90,25 @@ impl<'a> Scheduler<'a> {
     ) -> Result<(), ReportError> {
         #[cfg(test)]
         SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
+        self.run_waves(files, cache, pdf_identity, None)?;
+        Ok(())
+    }
+
+    pub(super) fn discard_replay(&mut self, untouched: bool) {
+        let mut fresh = Self::new(self.root, self.profile, self.deadline, self.pdf_path);
+        if untouched && self.pdf_lookup_count == 0 {
+            fresh.hits = std::mem::take(&mut self.hits);
+        }
+        *self = fresh;
+    }
+
+    pub(super) fn run_waves(
+        &mut self,
+        files: &mut [Candidate],
+        cache: &mut ScanCache,
+        pdf_identity: Option<&str>,
+        replay: Option<&HashSet<&CacheKey>>,
+    ) -> Result<bool, ReportError> {
         let full_window = self.profile.parse.pdf.max_pages;
         for wave in 0..=REFILL_ROUNDS {
             let mut work = Vec::new();
@@ -115,6 +140,9 @@ impl<'a> Scheduler<'a> {
                 });
             }
             if work.is_empty() {
+                if !later_pdf {
+                    break;
+                }
                 continue;
             }
             let pdf_in_wave = work
@@ -134,17 +162,30 @@ impl<'a> Scheduler<'a> {
                 .flat_map(|item| std::iter::once(&item.body).chain(&item.inspection));
             self.lookup_count += work.len() as u64;
             self.pdf_lookup_count += pdf_in_wave;
-            let mut hits = cache.lookup(queries)?;
-            for item in &work {
-                hits.retain_parse(&item.body.key, |result| files[item.index].accepts(result));
-            }
+            let hits = cache.lookup(queries.filter(|query| {
+                replay.is_none_or(|keys| keys.contains(&query.key))
+                    && self.hits.get(&query.key).is_none()
+            }))?;
+            let incomplete = replay.is_some() && hits.len() != work.len();
             self.hits.extend(hits);
-
+            if incomplete {
+                return Ok(false);
+            }
             let before_refunds = self.pages_refunded;
             let before_extraction = self.extraction_slots_left;
-            let close_pdf =
-                (!later_pdf || wave == REFILL_ROUNDS) && self.profile.parse.pdf.image_ocr.is_none();
-            self.run_wave(&work, files, close_pdf)?;
+            if replay.is_some() {
+                if !self.replay_wave(&work, files) {
+                    return Ok(false);
+                }
+            } else {
+                for item in &work {
+                    self.hits
+                        .retain_parse(&item.body.key, |result| files[item.index].accepts(result));
+                }
+                let close_pdf = (!later_pdf || wave == REFILL_ROUNDS)
+                    && self.profile.parse.pdf.image_ocr.is_none();
+                self.run_wave(&work, files, close_pdf)?;
+            }
             if wave > 0 {
                 let keys: Vec<_> = work.iter().map(|item| &item.body.key).collect();
                 self.rounds.push(refill_round(
@@ -154,6 +195,9 @@ impl<'a> Scheduler<'a> {
                     before_extraction - self.extraction_slots_left,
                     self.pages_refunded - before_refunds,
                 )?);
+            }
+            if !later_pdf {
+                break;
             }
         }
         for candidate in files
@@ -167,8 +211,10 @@ impl<'a> Scheduler<'a> {
             };
             candidate.completed = Some(Completed::new(outcome));
         }
-        if self.profile.parse.pdf.image_ocr.is_some() {
-            self.run_ocr(files, cache, pdf_identity)?;
+        if self.profile.parse.pdf.image_ocr.is_some()
+            && !self.run_ocr(files, cache, pdf_identity, replay)?
+        {
+            return Ok(false);
         }
         for client in &mut self.pdf_clients {
             client
@@ -176,12 +222,12 @@ impl<'a> Scheduler<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .close();
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub(super) fn plan_ocr<'f>(
+    fn plan_ocr(
         &self,
-        files: impl Iterator<Item = (&'f Candidate, &'f Completed)> + Clone,
+        files: &[Candidate],
         pdf_identity: Option<&str>,
     ) -> Vec<(usize, Result<CacheQuery, &'static str>)> {
         let settings = self
@@ -194,14 +240,15 @@ impl<'a> Scheduler<'a> {
         let mut pages_left = settings.max_pages;
         let mut chars_left = char_budget(self.profile).saturating_sub(
             files
-                .clone()
-                .filter_map(|(_, native)| native.obtained())
+                .iter()
+                .filter_map(|file| file.result().obtained())
                 .map(|(result, _)| result.content.chars().count() as u64)
                 .sum(),
         );
         let chars = parse::ocr_char_limit(self.profile);
         let mut plan = Vec::new();
-        for (index, (file, native)) in files.enumerate() {
+        for (index, file) in files.iter().enumerate() {
+            let native = file.result();
             if !matches!(native.outcome, Outcome::Negative(PdfNegativeKind::NoText)) {
                 continue;
             }
@@ -254,9 +301,13 @@ impl<'a> Scheduler<'a> {
         files: &mut [Candidate],
         cache: &mut ScanCache,
         pdf_identity: Option<&str>,
-    ) -> Result<(), ReportError> {
-        let plan = self.plan_ocr(files.iter().map(|file| (file, file.result())), pdf_identity);
+        replay: Option<&HashSet<&CacheKey>>,
+    ) -> Result<bool, ReportError> {
+        let plan = self.plan_ocr(files, pdf_identity);
         let queries = plan.iter().filter_map(|(_, action)| action.as_ref().ok());
+        if replay.is_some_and(|keys| queries.clone().any(|query| !keys.contains(&query.key))) {
+            return Ok(false);
+        }
         let count = queries.clone().count();
         if count > 0 {
             self.hits.extend(cache.lookup(queries)?);
@@ -267,7 +318,7 @@ impl<'a> Scheduler<'a> {
             let query = match action {
                 Ok(query) => query,
                 Err(reason) => {
-                    file.ocr = Some(Completed::new(Outcome::Omitted(reason)));
+                    file.ocr = Some(Box::new(Completed::new(Outcome::Omitted(reason))));
                     continue;
                 }
             };
@@ -278,9 +329,13 @@ impl<'a> Scheduler<'a> {
                 lane: Some(0),
                 bytes: 0,
             };
-            let mut result =
-                read_cached(file, query, true, &mut self.hits, self.root, self.deadline)
-                    .unwrap_or_else(|| self.execute(file, job));
+            let cached = read_cached(file, query, true, &mut self.hits, self.root, self.deadline);
+            if replay.is_some()
+                && !matches!(&cached, Some(result) if matches!(result.outcome, Outcome::Parsed { .. }))
+            {
+                return Ok(false);
+            }
+            let mut result = cached.unwrap_or_else(|| self.execute(file, job));
             if let Outcome::Failed { reason, status, .. } = &mut result.outcome {
                 *reason = if *status == ParseStatus::Timeout {
                     "pdf_image_ocr_timeout"
@@ -288,9 +343,43 @@ impl<'a> Scheduler<'a> {
                     "pdf_image_ocr_failed"
                 };
             }
-            file.ocr = Some(result);
+            file.ocr = Some(Box::new(result));
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn replay_wave(&mut self, work: &[Work], files: &mut [Candidate]) -> bool {
+        let mut budget = WaveBudget {
+            extractions: self.extraction_slots_left,
+            ..WaveBudget::default()
+        };
+        for item in work {
+            let file = &mut files[item.index];
+            let extract = item.body.pdf_window.is_some() && budget.extractions > 0;
+            let query = item.query(&self.hits, extract);
+            let Some(result) = read_cached(
+                file,
+                query,
+                extract,
+                &mut self.hits,
+                self.root,
+                self.deadline,
+            ) else {
+                return false;
+            };
+            if matches!(result.outcome, Outcome::Failed { .. }) {
+                return false;
+            }
+            file.completed = Some(budget.finish(item, result));
+        }
+        self.settle(budget);
+        true
+    }
+
+    fn settle(&mut self, budget: WaveBudget) {
+        self.extraction_slots_left = budget.extractions;
+        self.pages_refunded += budget.refunded;
+        self.page_slots_left += budget.refunded;
     }
 
     fn run_wave(
@@ -325,9 +414,7 @@ impl<'a> Scheduler<'a> {
             self.run_jobs(None, work, files, &mut hits, close_pdf)
         };
         self.hits = hits;
-        self.extraction_slots_left = budget.extractions;
-        self.pages_refunded += budget.refunded;
-        self.page_slots_left += budget.refunded;
+        self.settle(budget);
         for (index, result) in results {
             files[index].completed = Some(result);
         }
@@ -430,8 +517,9 @@ impl<'a> Scheduler<'a> {
                     let done = done.clone();
                     scope.spawn_fifo(move |_| {
                         let result = catch_unwind(AssertUnwindSafe(|| self.execute(file, job)))
-                            .unwrap_or_else(|_| {
-                                Completed::new(parse::failed(
+                            .unwrap_or_else(|_| Completed {
+                                attempted: true,
+                                ..Completed::new(parse::failed(
                                     file,
                                     ErrorCode::ParserFailed,
                                     "parser task panicked".into(),
@@ -445,7 +533,7 @@ impl<'a> Scheduler<'a> {
                 let result =
                     read_cached(file, job.query, job.extract, hits, self.root, self.deadline)
                         .unwrap_or_else(|| self.execute(file, job));
-                results.push((job.index, budget.finish(item, job, result)));
+                results.push((job.index, budget.finish(item, result)));
             } else if budget.active != 0 {
                 let (item, job, result) = completed.recv().expect("scoped parser task completed");
                 budget.active -= 1;
@@ -454,7 +542,7 @@ impl<'a> Scheduler<'a> {
                 if let Some(lane) = job.lane {
                     budget.lanes[lane] = false;
                 }
-                results.push((job.index, budget.finish(item, job, result)));
+                results.push((job.index, budget.finish(item, result)));
             } else if resident != 0 && (!pdf.is_empty() || !local.is_empty()) {
                 // Retire idle processes so one large operation can use its full allowance.
                 for client in &self.pdf_clients {
@@ -565,7 +653,7 @@ fn cached_pdf(
     }
 }
 
-pub(super) fn read_cached(
+fn read_cached(
     file: &Candidate,
     query: &CacheQuery,
     extract: bool,
@@ -574,13 +662,15 @@ pub(super) fn read_cached(
     deadline: Instant,
 ) -> Option<Completed> {
     let value = hits.take_for_scan(query)?;
-    if let Err(error) = parse::verify_source(file, root, deadline) {
+    if let Err(error) = parse::verify_source(file, root, deadline, Access::CachedRead) {
+        hits.discard(&query.key);
         return Some(Completed::new(parse::source_error(file, &error)));
     }
     let window = query.pdf_window.as_ref();
     let (outcome, observation, diagnostic) = match value {
         CacheValue::Parsed(mut cached) => {
             if !file.accepts(&cached.result) {
+                hits.discard(&query.key);
                 return None;
             }
             cached.result.file_path.clone_from(&file.file.path);
@@ -609,7 +699,14 @@ pub(super) fn read_cached(
     Some(Completed {
         query: Some(query.clone()),
         reused: true,
-        pdf: window.map(|window| cached_pdf(window.max_pages, observation, diagnostic, extract)),
+        pdf: window.map(|window| {
+            Box::new(cached_pdf(
+                window.max_pages,
+                observation,
+                diagnostic,
+                extract,
+            ))
+        }),
         ..Completed::new(outcome)
     })
 }
@@ -654,21 +751,41 @@ struct WaveBudget {
 }
 
 impl WaveBudget {
-    fn finish(&mut self, item: &Work, job: Job<'_>, mut result: Completed) -> Completed {
-        if let Some(window) = &job.query.pdf_window {
-            self.refunded += refunded_pages(window.max_pages, &result);
-            if result.pdf.as_ref().is_some_and(|pdf| pdf.extraction_slot) {
-                self.extractions -= 1;
-            }
-            if matches!(result.outcome, Outcome::Negative(_)) {
-                result.query = Some(item.body.clone());
+    fn finish(&mut self, item: &Work, mut result: Completed) -> Completed {
+        if let Some(window) = &item.body.pdf_window {
+            let pages = window.max_pages;
+            let Some(pdf) = &result.pdf else {
+                if !result.attempted {
+                    self.refunded += pages;
+                }
+                return result;
+            };
+            let used = match (&result.outcome, pdf.classification.status) {
+                (
+                    Outcome::Negative(PdfNegativeKind::InvalidPdf | PdfNegativeKind::Protected),
+                    _,
+                ) => 0,
+                (_, ClassifyStatus::TextInParseWindow | ClassifyStatus::NoTextInParseWindow) => {
+                    pdf.classification.result_examined_pages.unwrap_or(pages)
+                }
+                _ => pages,
+            };
+            self.refunded += pages.saturating_sub(used);
+            self.extractions -= u64::from(pdf.extraction_slot);
+            if let (Outcome::Negative(_), Some(query)) = (&result.outcome, &mut result.query) {
+                if query.key.profile_hash != item.body.key.profile_hash {
+                    query
+                        .key
+                        .profile_hash
+                        .clone_from(&item.body.key.profile_hash);
+                }
             }
         }
         result
     }
 }
 
-pub(super) fn reserve_pages(left: &mut u64, full_window: u64, wave: u64) -> Option<u64> {
+fn reserve_pages(left: &mut u64, full_window: u64, wave: u64) -> Option<u64> {
     if *left == 0 || (wave == 0 && *left < full_window) {
         return None;
     }
@@ -677,7 +794,7 @@ pub(super) fn reserve_pages(left: &mut u64, full_window: u64, wave: u64) -> Opti
     Some(pages)
 }
 
-pub(super) fn refill_round(
+fn refill_round(
     round: u64,
     keys: &[impl serde::Serialize],
     pages: u64,
@@ -697,24 +814,6 @@ pub(super) fn refill_round(
     })
 }
 
-pub(super) fn refunded_pages(pages: u64, result: &Completed) -> u64 {
-    let used = match &result.outcome {
-        Outcome::Negative(PdfNegativeKind::InvalidPdf | PdfNegativeKind::Protected) => 0,
-        _ => result
-            .pdf
-            .as_ref()
-            .filter(|pdf| {
-                matches!(
-                    pdf.classification.status,
-                    ClassifyStatus::TextInParseWindow | ClassifyStatus::NoTextInParseWindow
-                )
-            })
-            .and_then(|pdf| pdf.classification.result_examined_pages)
-            .unwrap_or(pages),
-    };
-    pages.saturating_sub(used)
-}
-
 fn deadline_outcome(file: &Candidate) -> Outcome {
     parse::failed(
         file,
@@ -722,4 +821,56 @@ fn deadline_outcome(file: &Candidate) -> Outcome {
         "scan dispatch deadline reached".into(),
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_dispatch_does_not_return_pages_even_with_zero_confirmed_writes() {
+        let work = Work {
+            index: 0,
+            body: CacheQuery {
+                key: CacheKey {
+                    file_id: "01.pdf".into(),
+                    source_guard: "guard".into(),
+                    profile_hash: "a".repeat(64),
+                },
+                pdf_window: Some(PdfWindow {
+                    max_pages: 2,
+                    policy_version: "pdf_text_presence_v2".into(),
+                    extract_max_pages: 2,
+                    selected_pages: None,
+                }),
+            },
+            inspection: None,
+        };
+        let mut unknown = cached_pdf(2, None, None, false);
+        unknown.classification.status = ClassifyStatus::Unknown;
+        for pdf in [None, Some(Box::new(unknown))] {
+            let mut budget = WaveBudget::default();
+            let outcome = Outcome::Failed {
+                status: ParseStatus::Timeout,
+                reason: "parser_timeout",
+                diagnostic: daily_parsers::contract::WorkerDiagnostic {
+                    error_code: "PARSER_TIMEOUT".into(),
+                    message: "timeout".into(),
+                    retryable: true,
+                    stage: "parse".into(),
+                    file_path: None,
+                    backend: None,
+                },
+            };
+            budget.finish(
+                &work,
+                Completed {
+                    pdf,
+                    attempted: true,
+                    ..Completed::new(outcome)
+                },
+            );
+            assert_eq!(budget.refunded, 0);
+        }
+    }
 }

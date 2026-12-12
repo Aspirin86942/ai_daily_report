@@ -2,7 +2,7 @@ use super::{
     cache::{CacheKey, CacheQuery, PdfNegative, PdfObservation, PdfWindow},
     config::{DEFAULT_MAX_FILE_SIZE_BYTES, MAX_PARSED_FILE_CHARS},
     pdf::{PdfClient, PdfClientError},
-    source_guard::{observe, source_changed, source_sha256, SourceGuard},
+    source_guard::{observe, source_changed, source_sha256, Access, SourceGuard},
 };
 use crate::infra::json::digest;
 use daily_parsers::{
@@ -11,7 +11,7 @@ use daily_parsers::{
         WorkerDiagnostic, WorkerLane, OCR_CHARS_PER_FILE, OCR_TIMEOUT_MS,
         OFFICE_CONTENT_MISSING_MESSAGE,
     },
-    discovery::{archived_path_allowed, DiscoveredFileOut},
+    discovery::{ArchivedPathFilter, DiscoveredFileOut},
     office::{self, OfficeRoute},
     pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfSourceGuard},
     settings::{
@@ -38,7 +38,7 @@ pub(super) struct Candidate {
     pub office_routes: Vec<OfficeRoute>,
     pub guard: Option<SourceGuard>,
     pub completed: Option<Completed>,
-    pub ocr: Option<Completed>,
+    pub ocr: Option<Box<Completed>>,
 }
 
 fn extension_timeout(execution: &ExecutionProfile, extension: &str) -> u64 {
@@ -55,50 +55,64 @@ pub(crate) fn office_route(
     original: &str,
     actual: &str,
 ) -> Option<OfficeRoute> {
-    let planned = backend(original, profile)?;
-    let detected = backend(actual, profile)?;
-    let discovery = &profile.discovery;
-    if planned.lane() != WorkerLane::RustOfficeInProcess
-        || detected.lane() != planned.lane()
-        || !discovery
-            .allowed_extensions
-            .iter()
-            .any(|ext| ext == original)
-        || !archived_path_allowed(
-            &Path::new(path.file_name()?).with_extension(actual.strip_prefix('.')?),
-            path.parent()?,
-            &discovery.allowed_extensions,
-            &discovery.ignored_patterns,
-            &[],
-        )
-        .ok()?
-    {
-        return None;
-    }
-    Some(OfficeRoute {
-        extension: actual.to_owned(),
-        backend: detected,
-        max_file_size_bytes: file_size_limit(profile, Some(planned))
-            .min(file_size_limit(profile, Some(detected))),
-        timeout_ms: extension_timeout(&profile.execution, original)
-            .min(extension_timeout(&profile.execution, actual)),
-    })
+    OfficeRoutes::new(profile).route(path, original, actual)
 }
 
-impl Candidate {
-    pub fn plan_office_routes(&mut self, profile: &NormalizedScannerSettings) {
-        if self.backend.map(ParserBackend::lane) != Some(WorkerLane::RustOfficeInProcess) {
-            return;
+pub(super) struct OfficeRoutes<'a> {
+    profile: &'a NormalizedScannerSettings,
+    filter: Option<ArchivedPathFilter>,
+}
+
+impl<'a> OfficeRoutes<'a> {
+    pub fn new(profile: &'a NormalizedScannerSettings) -> Self {
+        let rules = &profile.discovery;
+        let filter =
+            ArchivedPathFilter::new(&rules.allowed_extensions, &rules.ignored_patterns, &[]).ok();
+        Self { profile, filter }
+    }
+
+    fn route(&self, path: &Path, original: &str, actual: &str) -> Option<OfficeRoute> {
+        let detected = backend(actual, self.profile)?;
+        let planned = backend(original, self.profile)?;
+        if planned.lane() != WorkerLane::RustOfficeInProcess
+            || detected.lane() != planned.lane()
+            || !self
+                .profile
+                .discovery
+                .allowed_extensions
+                .iter()
+                .any(|ext| ext == original)
+        {
+            return None;
         }
-        let path = Path::new(&self.file.path);
-        self.office_routes = profile
+        let name = Path::new(path.file_name()?).with_extension(actual.strip_prefix('.')?);
+        if !self.filter.as_ref()?.allows(&name, path.parent()?).ok()? {
+            return None;
+        }
+        let execution = &self.profile.execution;
+        Some(OfficeRoute {
+            extension: actual.to_owned(),
+            backend: detected,
+            max_file_size_bytes: file_size_limit(self.profile, Some(planned))
+                .min(file_size_limit(self.profile, Some(detected))),
+            timeout_ms: extension_timeout(execution, original)
+                .min(extension_timeout(execution, actual)),
+        })
+    }
+
+    pub fn plan(&self, file: &mut Candidate) {
+        let path = Path::new(&file.file.path);
+        file.office_routes = self
+            .profile
             .discovery
             .allowed_extensions
             .iter()
-            .filter_map(|ext| office_route(profile, path, &self.file.extension, ext))
+            .filter_map(|ext| self.route(path, &file.file.extension, ext))
             .collect();
     }
+}
 
+impl Candidate {
     fn office_route_for(&self, result: &ParseResult) -> Option<&OfficeRoute> {
         self.office_routes.iter().find(|route| {
             route.backend == result.parser_backend
@@ -127,13 +141,13 @@ impl Candidate {
 
     pub fn result(&self) -> &Completed {
         self.ocr
-            .as_ref()
+            .as_deref()
             .or(self.completed.as_ref())
             .expect("completed scan")
     }
 
     pub fn results(&self) -> impl Iterator<Item = &Completed> {
-        self.completed.iter().chain(self.ocr.iter())
+        self.completed.iter().chain(self.ocr.as_deref())
     }
 }
 
@@ -143,7 +157,7 @@ pub(super) struct Completed {
     pub reused: bool,
     pub attempted: bool,
     pub duration_ms: u64,
-    pub pdf: Option<PdfScan>,
+    pub pdf: Option<Box<PdfScan>>,
 }
 
 pub(super) enum Outcome {
@@ -400,7 +414,7 @@ pub(super) fn run(
     let timeout_ms = file.timeout_ms(&profile.execution, query.pdf_window.as_ref());
     let mut deadline = dispatch_deadline.min(started + Duration::from_millis(timeout_ms));
     let guard = file.guard.as_ref().expect("admitted source has a guard");
-    if let Err(error) = verify_source(file, root, deadline) {
+    if let Err(error) = verify_source(file, root, deadline, Access::Metadata) {
         return Completed::new(source_error(file, &error));
     }
     let mut pdf_scan = None;
@@ -422,7 +436,10 @@ pub(super) fn run(
             deadline,
             profile.pdf_classification_timeout_ms,
         );
-        pdf_scan = Some(evidence);
+        let Some(evidence) = evidence else {
+            return Completed::new(result);
+        };
+        pdf_scan = Some(Box::new(evidence));
         result
     } else if backend == ParserBackend::LightTextV2 {
         let profile_text = text_profile(profile);
@@ -478,9 +495,12 @@ pub(super) fn run(
     {
         outcome = parsed_outcome(file, result, guard, root, deadline, inspection_only);
     }
-    if let Some(error) = verify_source(file, root, deadline).err().filter(|error| {
-        error.kind() != io::ErrorKind::TimedOut || outcome.status() != ParseStatus::Timeout
-    }) {
+    if let Some(error) = verify_source(file, root, deadline, Access::Metadata)
+        .err()
+        .filter(|error| {
+            error.kind() != io::ErrorKind::TimedOut || outcome.status() != ParseStatus::Timeout
+        })
+    {
         outcome = source_error(file, &error);
         if let Some(pdf) = pdf_scan.as_mut() {
             // A verified preflight does not attest to observations from a changed source.
@@ -526,9 +546,8 @@ fn parse_pdf(
     extract: bool,
     deadline: Instant,
     inspect_timeout_ms: u64,
-) -> (Outcome, PdfScan) {
+) -> (Outcome, Option<PdfScan>) {
     let guard = file.guard.as_ref().expect("PDF source has a guard");
-    let inspected_version = parse.expected_source_version.clone();
     let mut wire = InspectAndExtract::new(
         parse,
         window.max_pages,
@@ -541,7 +560,8 @@ fn parse_pdf(
     });
     wire.inspect_timeout_ms = Some(inspect_timeout_ms);
     let before = client.business_requests_sent();
-    let response = client.inspect_and_extract(&wire, deadline);
+    let mut submitted = false;
+    let response = client.inspect_and_extract(&wire, deadline, &mut submitted);
     let requests = client.business_requests_sent().saturating_sub(before);
     let response = match response {
         Ok(response) => response,
@@ -559,14 +579,14 @@ fn parse_pdf(
             let outcome = failed(file, code, error.to_string(), true);
             return (
                 outcome,
-                PdfScan {
+                submitted.then(|| PdfScan {
                     classification: unknown(),
                     charged_pages: window.max_pages,
                     extraction_slot: false,
                     requests,
                     document_opens: 0,
                     page_reads: 0,
-                },
+                }),
             );
         }
     };
@@ -613,7 +633,7 @@ fn parse_pdf(
                 worker_lane: PDF.lane(),
                 truncated: false,
                 duration_ms: 0,
-                observed_source_version: inspected_version,
+                observed_source_version: wire.parse.expected_source_version,
             }),
             None => match response.extraction {
                 Some(Ok(result)) => body(result),
@@ -622,11 +642,16 @@ fn parse_pdf(
             },
         }
     };
-    (outcome, scan)
+    (outcome, Some(scan))
 }
 
-pub(super) fn verify_source(file: &Candidate, root: &Path, deadline: Instant) -> io::Result<()> {
-    if file.guard.as_ref() == Some(&observe(&file.file, root, deadline)?) {
+pub(super) fn verify_source(
+    file: &Candidate,
+    root: &Path,
+    deadline: Instant,
+    access: Access,
+) -> io::Result<()> {
+    if file.guard.as_ref() == Some(&observe(&file.file, root, deadline, access)?) {
         Ok(())
     } else {
         Err(source_changed())

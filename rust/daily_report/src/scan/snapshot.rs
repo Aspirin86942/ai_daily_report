@@ -1,11 +1,8 @@
 use super::{
-    cache::{CacheKey, CacheQuery, CacheReference, CacheSnapshot, ScanCache},
+    cache::{CacheKey, CacheReference, CacheSnapshot, ScanCache},
     config,
-    parse::{self, Candidate, Completed, Outcome, PDF},
-    scheduler::{
-        read_cached, refill_round, refunded_pages, reserve_pages, Scheduler, PDF_PAGE_QUOTA,
-        REFILL_ROUNDS,
-    },
+    parse::{Candidate, Completed, Outcome},
+    scheduler::{Scheduler, REFILL_ROUNDS},
 };
 use crate::{infra::json::digest, ReportError};
 use daily_parsers::{
@@ -38,9 +35,6 @@ pub(super) fn snapshot_key(
             )
         })
         .collect();
-    let mut rules = profile.clone();
-    // Scheduling resources affect when work finishes, never which inputs are admitted.
-    rules.execution.max_workers = 1;
     Ok(digest(&serde_json::to_vec(&(
         SNAPSHOT_POLICY,
         PARSER_CONTENT_IDENTITY,
@@ -50,7 +44,7 @@ pub(super) fn snapshot_key(
         request.end_date,
         request.window_start_utc,
         request.window_end_utc,
-        config::SnapshotRules(&rules),
+        config::SnapshotRules(profile),
         candidates,
     ))?))
 }
@@ -161,6 +155,8 @@ pub(super) fn snapshot_manifest(
 }
 
 impl Scheduler<'_> {
+    // Verify the saved admissions with the same reservation and refund rules.
+    // No worker lanes, ready queues, pool threads or new parser requests are needed.
     pub fn restore_snapshot(
         &mut self,
         files: &mut [Candidate],
@@ -183,241 +179,46 @@ impl Scheduler<'_> {
             return Ok(None);
         }
 
-        let mut rows = rows.iter().peekable();
-        let mut plan = Vec::with_capacity(files.len());
-        for file in files.iter() {
-            let Some(row) = rows.next().filter(|row| row.0 == file.relative_path) else {
-                return Ok(None);
-            };
-            let ocr = rows.next_if(|row| row.0 == file.relative_path);
-            let query = if file.completed.is_none() && row.3.is_some() {
-                let Some(query) = self.snapshot_query(file, row, pdf_identity) else {
-                    return Ok(None);
-                };
-                Some(query)
-            } else {
-                None
-            };
-            plan.push((row, ocr, query));
-        }
-        if rows.next().is_some() {
-            return Ok(None);
-        }
-        let queries = plan
+        let keys = rows.iter().filter_map(|row| row.3.as_deref()).collect();
+        let pending: Vec<_> = files
             .iter()
-            .filter_map(|(_, _, query)| query.as_ref().map(|(query, _)| query));
-        let mut lookup_count = queries.clone().count() as u64;
-        let pdf_lookup_count = queries
-            .clone()
-            .filter(|query| query.pdf_window.is_some())
-            .count() as u64;
-        let mut hits = cache.lookup(queries)?;
-        let mut native = Vec::with_capacity(files.len());
-        for (file, (row, _, query)) in files.iter().zip(&plan) {
-            let restored = match query {
-                Some((query, extract)) => {
-                    let Some(complete) =
-                        read_cached(file, query, *extract, &mut hits, self.root, self.deadline)
-                    else {
-                        return Ok(None);
-                    };
-                    Some(complete)
-                }
-                None if file.completed.is_some() => None,
-                None if file.backend == Some(PDF) => {
-                    Some(Completed::new(Outcome::Omitted(PDF_PAGE_QUOTA)))
-                }
-                None => return Ok(None),
-            };
-            let complete = restored
-                .as_ref()
-                .or(file.completed.as_ref())
-                .expect("restored native result");
-            if *row != &SnapshotRow::new(file, complete)
-                || matches!(complete.outcome, Outcome::Failed { .. })
-            {
-                return Ok(None);
-            }
-            native.push(restored);
-        }
-        let Some(refunded) = self.verify_reservations(files, &native, &rounds, pdf_identity)?
-        else {
-            return Ok(None);
-        };
-
-        let mut ocr: Vec<_> = std::iter::repeat_with(|| None).take(files.len()).collect();
-        if self.profile.parse.pdf.image_ocr.is_some() {
-            let source = files.iter().zip(&native).map(|(file, restored)| {
-                (
-                    file,
-                    restored
-                        .as_ref()
-                        .or(file.completed.as_ref())
-                        .expect("restored native result"),
-                )
-            });
-            let ocr_plan = self.plan_ocr(source, pdf_identity);
-            let queries = ocr_plan
-                .iter()
-                .filter_map(|(_, action)| action.as_ref().ok());
-            lookup_count += queries.clone().count() as u64;
-            hits.extend(cache.lookup(queries)?);
-            for (index, action) in &ocr_plan {
-                let complete = match action {
-                    Ok(query) => read_cached(
-                        &files[*index],
-                        query,
-                        true,
-                        &mut hits,
-                        self.root,
-                        self.deadline,
-                    )
-                    .filter(|complete| matches!(complete.outcome, Outcome::Parsed { .. })),
-                    Err(reason) => Some(Completed::new(Outcome::Omitted(reason))),
-                };
-                if complete.is_none() {
-                    return Ok(None);
-                }
-                ocr[*index] = complete;
-            }
-        }
-        for ((file, (_, row, _)), complete) in files.iter().zip(&plan).zip(&ocr) {
-            if *row
-                != complete
-                    .as_ref()
-                    .map(|complete| SnapshotRow::new(file, complete))
-                    .as_ref()
-            {
-                return Ok(None);
-            }
-        }
-        let expected = files
-            .iter()
-            .zip(&native)
-            .zip(&ocr)
-            .flat_map(|((file, native), ocr)| {
-                native
-                    .as_ref()
-                    .or(file.completed.as_ref())
-                    .into_iter()
-                    .chain(ocr)
-            })
-            .filter_map(snapshot_reference);
-        if Instant::now() >= self.deadline
-            || !cache.accept_snapshot(key, &snapshot, &hits, expected)?
-        {
-            return Ok(None);
-        }
-        for ((file, native), ocr) in files.iter_mut().zip(native).zip(ocr) {
-            file.completed = native.or(file.completed.take());
-            file.ocr = ocr;
-        }
-        self.hits = hits;
-        self.lookup_count = lookup_count;
-        self.pdf_lookup_count = pdf_lookup_count;
-        self.pages_refunded = refunded;
-        self.rounds = rounds.into_owned();
-        Ok(Some(snapshot.origin))
-    }
-
-    // Verify the saved admissions with the same reservation and refund rules.
-    // No worker lanes, ready queues, pool threads or new parser requests are needed.
-    fn verify_reservations(
-        &self,
-        files: &[Candidate],
-        native: &[Option<Completed>],
-        rounds: &[RefillRoundAudit],
-        pdf_identity: Option<&str>,
-    ) -> Result<Option<u64>, ReportError> {
-        let mut pending: Vec<_> = files
-            .iter()
-            .zip(native)
-            .filter_map(|(file, complete)| Some((file, complete.as_ref()?)))
+            .enumerate()
+            .filter_map(|(i, file)| file.completed.is_none().then_some(i))
             .collect();
-        let mut pages = self.profile.max_total_pdf_classification_pages;
-        let mut extractions = self.profile.max_pdf_text_extractions;
-        let mut refunded = 0;
-        let mut expected_rounds = rounds.iter();
-        for wave in 0..=REFILL_ROUNDS {
-            let start_pages = pages;
-            let start_extractions = extractions;
-            let mut refund = 0;
-            let mut refill_keys = Vec::new();
-            let mut later = Vec::new();
-            for (file, complete) in pending {
-                let backend = file.backend.expect("admitted source has a parser");
-                if backend == PDF {
-                    let Some(held) =
-                        reserve_pages(&mut pages, self.profile.parse.pdf.max_pages, wave)
-                    else {
-                        later.push((file, complete));
-                        continue;
-                    };
-                    let extract =
-                        extractions > 0 && matches!(complete.outcome, Outcome::Parsed { .. });
-                    if complete.pdf.as_ref().is_none_or(|pdf| {
-                        pdf.charged_pages != held || pdf.extraction_slot != extract
-                    }) {
-                        return Ok(None);
-                    }
-                    extractions -= u64::from(extract);
-                    refund += refunded_pages(held, complete);
-                    if wave > 0 {
-                        refill_keys.push(
-                            parse::query(file, backend, self.profile, held, pdf_identity).key,
-                        );
-                    }
-                } else if complete.query.is_none() || complete.pdf.is_some() {
-                    return Ok(None);
+        let verified = self
+            .run_waves(files, cache, pdf_identity, Some(&keys))
+            .and_then(|complete| {
+                let actual = files.iter().flat_map(|file| {
+                    file.results()
+                        .map(move |result| SnapshotRow::new(file, result))
+                });
+                if !complete
+                    || Instant::now() >= self.deadline
+                    || self.rounds != rounds.as_ref()
+                    || rows.into_iter().ne(actual)
+                    || files
+                        .iter()
+                        .flat_map(Candidate::results)
+                        .any(|result| matches!(result.outcome, Outcome::Failed { .. }))
+                {
+                    return Ok(false);
                 }
-            }
-            if !refill_keys.is_empty()
-                && expected_rounds.next()
-                    != Some(&refill_round(
-                        wave,
-                        &refill_keys,
-                        start_pages - pages,
-                        start_extractions - extractions,
-                        refund,
-                    )?)
-            {
-                return Ok(None);
-            }
-            refunded += refund;
-            pages += refund;
-            pending = later;
-            if pending.is_empty() {
-                break;
-            }
+                let expected = files
+                    .iter()
+                    .flat_map(Candidate::results)
+                    .filter_map(snapshot_reference);
+                cache.accept_snapshot(key, &snapshot, &self.hits, expected)
+            });
+        if matches!(verified, Ok(true)) {
+            return Ok(Some(snapshot.origin));
         }
-        Ok((expected_rounds.next().is_none()
-            && pending
-                .iter()
-                .all(|(_, complete)| matches!(complete.outcome, Outcome::Omitted(PDF_PAGE_QUOTA))))
-        .then_some(refunded))
-    }
 
-    fn snapshot_query(
-        &self,
-        file: &Candidate,
-        row: &SnapshotRow<'_>,
-        pdf_identity: Option<&str>,
-    ) -> Option<(CacheQuery, bool)> {
-        let backend = file.backend?;
-        let key = row.3.as_deref()?;
-        let (pages, extract) = match row.4 {
-            Some((pages, extract))
-                if backend == PDF && (1..=self.profile.parse.pdf.max_pages).contains(&pages) =>
-            {
-                (pages, extract)
-            }
-            None if backend != PDF => (0, false),
-            _ => return None,
-        };
-        let mut query = parse::query(file, backend, self.profile, pages, pdf_identity);
-        if &query.key != key && row.2.as_deref() == Some("pdf_text_extraction_quota_exhausted") {
-            query = parse::inspection_query(&query);
+        let untouched = pending.iter().all(|&i| files[i].completed.is_none());
+        for index in pending {
+            files[index].completed = None;
+            files[index].ocr = None;
         }
-        (&query.key == key).then_some((query, extract))
+        self.discard_replay(untouched);
+        verified.map(|_| None)
     }
 }

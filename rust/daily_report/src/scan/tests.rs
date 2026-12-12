@@ -618,6 +618,310 @@ fn file_timeout_cache_caps_only_ocr_within_pdf_queries() {
 }
 
 #[test]
+fn office_route_planning_matches_the_per_file_filter_and_v4_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut patterns: Vec<_> = (0..252).map(|i| format!("*.ignored{i}")).collect();
+    patterns.extend(["*.PPTX", "blocked.docx", "财务[12].xlsx", "a?.docx"].map(str::to_owned));
+    let mut extensions: Vec<_> = (0..250).map(|i| format!(".ext{i}")).collect();
+    extensions.extend([".docx", ".xls", ".xlsx", ".pptx", ".doc", ".ppt"].map(str::to_owned));
+    let scanner = fixture(
+        tmp.path(),
+        json!({
+            "allowed_extensions": extensions, "ignored_patterns": patterns,
+            "file_timeout_by_extension": {".docx": 5, ".xls": 10, ".xlsx": 20},
+            "legacy_office_enabled": true
+        }),
+        None,
+    );
+    let profile = &scanner.daily_profile;
+    let request = discovery_request(&request(), profile, &scanner.work_dir).unwrap();
+    for name in ["blocked.xls", "财务1.xls", "a2.xls", "permitted.xls"] {
+        fs::write(request.work_dir.join(name), WORD_SAMPLE).unwrap();
+    }
+    let found = discovery::discover_files_with_diagnostics(&request).unwrap();
+    let files = ordered_files(
+        found.files,
+        &request.work_dir,
+        profile,
+        Instant::now() + Duration::from_secs(10),
+    );
+    assert_eq!(files.len(), 4);
+    for mut file in files {
+        let backend = file.backend.unwrap();
+        let key = parse::query(&file, backend, profile, 0, None).key;
+        let reference: Vec<_> = profile
+            .discovery
+            .allowed_extensions
+            .iter()
+            .filter_map(|ext| {
+                office_route(
+                    profile,
+                    Path::new(&file.file.path),
+                    &file.file.extension,
+                    ext,
+                )
+            })
+            .collect();
+        assert_eq!(
+            serde_json::to_vec(&file.office_routes).unwrap(),
+            serde_json::to_vec(&reference).unwrap()
+        );
+        file.office_routes = reference;
+        assert_eq!(key, parse::query(&file, backend, profile, 0, None).key);
+    }
+    let scanned = run(&scanner);
+    for file in &scanned.files {
+        let denied = matches!(file.relative_path.as_str(), "blocked.xls" | "a2.xls");
+        assert_eq!(file.excerpt.text.is_empty(), denied);
+        assert_eq!(file.raw_sha256.is_none(), denied);
+    }
+    assert_same_admission(&scanned, &run(&scanner));
+}
+
+#[test]
+fn allocation_deduplicates_exact_ranges_in_first_seen_order_across_omissions() {
+    use daily_parsers::contract::{
+        ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,
+    };
+    let row = SourceRange::new(SourceRangeUnit::SheetRow, 3, 4, Some("first".into()));
+    let mut column = row.clone();
+    column.column_start = Some(2);
+    column.column_end = Some(3);
+    let mut other = row.clone();
+    other.label = Some("second".into());
+    let mut table = row.clone();
+    table.unit = SourceRangeUnit::TableRow;
+    let mut earlier = row.clone();
+    earlier.start = 1;
+    let units = vec![
+        ContentUnit {
+            unit_id: "u1".into(),
+            kind: ContentUnitKind::Total,
+            text_start: 0,
+            text_end: 2,
+            ranges: vec![row.clone(), column.clone(), row.clone()],
+        },
+        ContentUnit {
+            unit_id: "u2".into(),
+            kind: ContentUnitKind::TableRow,
+            text_start: 3,
+            text_end: 5,
+            ranges: vec![
+                column.clone(),
+                other.clone(),
+                earlier.clone(),
+                table.clone(),
+                other.clone(),
+            ],
+        },
+    ];
+    let audit = ParsedContentAudit {
+        content_units: Some(units),
+        usable_chars: Some(4),
+        ..Default::default()
+    };
+    let text = "总额\n42";
+    audit.validate(text).unwrap();
+    let item = allocation::ExcerptInput {
+        relative_path: "sheet.xlsx",
+        file_identity: "identity",
+        extension: ".xlsx",
+        content: text,
+        content_chars: 5,
+        evidence_audit: Some(&audit),
+        size_bytes: text.len() as u64,
+        truncated: false,
+    };
+    let allocate = |limit| {
+        allocation::allocate_excerpts(std::slice::from_ref(&item), limit, &[])
+            .pop()
+            .unwrap()
+    };
+    let full = allocate(5);
+    let partial = allocate(2);
+    assert_eq!(partial.text, "总额");
+    assert!(partial.truncated);
+    assert_eq!(partial.ranges, Some(vec![row.clone(), column.clone()]));
+    assert_eq!(
+        partial.omitted_ranges,
+        [other.clone(), earlier.clone(), table.clone()]
+    );
+    assert_eq!(full.ranges, Some(vec![row, column, other, earlier, table]));
+    assert!(full.omitted_ranges.is_empty());
+}
+
+#[cfg(windows)]
+fn exclusive_read(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    File::options().read(true).share_mode(0).open(path).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn byte_range_locks_reject_both_cache_paths_without_disturbing_the_owner() {
+    use std::os::windows::{fs::FileExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let cache_only = fixture(tmp.path(), json!({"total_deadline_ms": 80_000}), None);
+    let path = tmp.path().join("input/ledger.md");
+    fs::write(&path, "Synthetic ledger 120 CNY").unwrap();
+    let first = run(&scanner);
+    let owner = File::options().read(true).write(true).open(&path).unwrap();
+    let reader = File::open(&path).unwrap();
+    let mut at = OVERLAPPED::default();
+    at.Anonymous.Anonymous.Offset = 12;
+    assert_ne!(
+        unsafe {
+            LockFileEx(
+                owner.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut at,
+            )
+        },
+        0
+    );
+    for scan in [&scanner, &cache_only] {
+        assert!(reader.seek_read(&mut [0], 0).is_ok());
+        assert!(reader.seek_read(&mut [0], 12).is_err());
+        let denied = run(scan);
+        assert_eq!(denied.files[0].reason, Some("source_guard_unavailable"));
+        assert!(denied.files[0].excerpt.text.is_empty() && denied.files[0].raw_sha256.is_none());
+        assert!(!denied.stats.snapshot_hit);
+        assert!(reader.seek_read(&mut [0], 12).is_err());
+    }
+    drop(owner);
+    reader.try_lock_shared().unwrap();
+    let restored = run(&scanner);
+    assert!(restored.stats.snapshot_hit);
+    assert_same_admission(&first, &restored);
+    drop(reader);
+    File::open(&path).unwrap().try_lock().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn refused_cache_read_does_not_refresh_the_entry_or_its_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let path = tmp.path().join("input/held.md");
+    fs::write(&path, "locked").unwrap();
+    fs::write(tmp.path().join("input/ok.md"), "readable").unwrap();
+    run(&scanner);
+    let db = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
+    db.execute_batch(
+        "UPDATE parse_cache SET last_access_day=1; UPDATE scan_snapshots SET last_access_day=1",
+    )
+    .unwrap();
+    let _owner = exclusive_read(&path);
+    let denied = run(&scanner);
+    assert_eq!(denied.files[0].reason, Some("source_guard_unavailable"));
+    assert!(!denied.files[1].excerpt.text.is_empty());
+    let day = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(day("SELECT last_access_day FROM scan_snapshots"), 1);
+    assert_eq!(
+        day("SELECT count(*) FROM parse_cache WHERE last_access_day=1"),
+        1
+    );
+    assert_eq!(
+        day("SELECT count(*) FROM parse_cache WHERE last_access_day>1"),
+        1
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn cached_results_require_read_access_even_when_attributes_are_visible() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let path = tmp.path().join("input/ledger.md");
+    fs::write(&path, "Synthetic ledger 120 CNY").unwrap();
+    let first = run(&scanner);
+    assert!(run(&scanner).stats.snapshot_hit);
+    let hold = exclusive_read(&path);
+    assert!(File::open(&path).is_err());
+    for scanner in [
+        &scanner,
+        &fixture(tmp.path(), json!({"total_deadline_ms":80_000}), None),
+    ] {
+        let denied = run(scanner);
+        assert!(!denied.stats.snapshot_hit);
+        assert_eq!(denied.files.len(), 1);
+        let file = &denied.files[0];
+        assert_eq!(file.reason, Some("source_guard_unavailable"));
+        assert!(file.raw_sha256.is_none() && file.excerpt.text.is_empty());
+        assert_eq!(
+            denied.warnings[0].error_code,
+            ErrorCode::SourceGuardUnavailable
+        );
+    }
+    drop(hold);
+    let restored = run(&scanner);
+    assert!(restored.stats.snapshot_hit);
+    assert_same_admission(&first, &restored);
+}
+
+#[test]
+fn incomplete_snapshot_keeps_only_verified_rows_and_rechecks_replaced_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({"max_candidate_files":2}), None);
+    let profile = &scanner.daily_profile;
+    let discovery = discovery_request(&request(), profile, &scanner.work_dir).unwrap();
+    let root = &discovery.work_dir;
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(root.join(name), "Original amount 450").unwrap();
+    }
+    let cold = run(&scanner);
+    let hot = run(&scanner);
+    assert!(hot.stats.snapshot_hit);
+    assert_same_admission(&cold, &hot);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let found = discovery::discover_files_with_diagnostics(&discovery).unwrap();
+    let mut files = ordered_files(found.files, root, profile, deadline);
+    let key = snapshot_key(&discovery, profile, &files, None).unwrap();
+    let sql = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
+    assert_eq!(
+        sql.execute(
+            "UPDATE parse_cache SET record_sha256='bad' WHERE file_id=?1",
+            [&files[1].file.file_identity]
+        )
+        .unwrap(),
+        1
+    );
+    drop(sql);
+    let mut scheduler = Scheduler::new(root, profile, deadline, &scanner.pdf_worker_path);
+    let mut cache = ScanCache::open(&scanner.cache_dir, deadline).unwrap();
+    assert!(scheduler
+        .restore_snapshot(&mut files, &mut cache, &key, None)
+        .unwrap()
+        .is_none());
+    assert_eq!(scheduler.hits.len(), 1);
+    assert!(files[..2].iter().all(|file| file.completed.is_none()));
+    assert_eq!(scheduler.lookup_count, 0);
+    assert!(scheduler.rounds.is_empty());
+    fs::write(root.join("a.md"), "Replacement amount 25").unwrap();
+    scheduler.scan(&mut files, &mut cache, None).unwrap();
+    assert_eq!(
+        files[0].result().outcome.reason(),
+        Some("source_version_changed")
+    );
+    assert!(!files[0].result().reused);
+    assert!(files[1].result().attempted);
+    assert_eq!(scheduler.hits.len(), 0);
+    assert_eq!(
+        files[2].result().outcome.reason(),
+        Some("semantic_file_quota_exhausted")
+    );
+    assert_eq!(scheduler.lookup_count, 2);
+}
+
+#[test]
 fn verified_snapshot_bypasses_scheduler_until_a_reference_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(tmp.path(), json!({"max_workers": 2}), None);
@@ -743,6 +1047,206 @@ fn same_size_and_mtime_replacement_invalidates_cached_content() {
     );
     assert!(changed.files[0].excerpt.text.contains("450"));
     assert_eq!(changed.stats.parse_attempt_count, 1);
+}
+
+#[test]
+fn undispatched_pdfs_return_their_window_with_and_without_cached_results() {
+    use daily_parsers::contract::{PdfPageAudit, PdfPageObservation};
+    for (warm, change, workers) in [
+        (true, true, 1),
+        (false, true, 1),
+        (false, true, 2),
+        (false, false, 1),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let scanner = fixture(
+            tmp.path(),
+            json!({"max_workers":workers,"pdf_max_pages":2,
+            "max_total_pdf_classification_pages":2}),
+            None,
+        );
+        let profile = &scanner.daily_profile;
+        let request = discovery_request(&request(), profile, &scanner.work_dir).unwrap();
+        let root = &request.work_dir;
+        for path in ["01.pdf", "02.pdf", "03.md"] {
+            fs::write(root.join(path), "synthetic").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let found = discovery::discover_files_with_diagnostics(&request).unwrap();
+        let mut files = ordered_files(found.files, root, profile, deadline);
+        let mut batch = CacheBatch::default();
+        for file in files[..2].iter().skip(usize::from(!warm)) {
+            let query = parse::query(file, PDF, profile, 2, Some("synthetic"));
+            let pages = PdfPageAudit {
+                policy_version: profile.parse.pdf.selection_policy_version.clone(),
+                checked_pages: vec![1],
+                observations: Some(vec![PdfPageObservation {
+                    page: 1,
+                    has_text: false,
+                    has_image: None,
+                }]),
+            };
+            batch.negatives.push(CachedNegative {
+                query,
+                evidence: cache::PdfNegative::NoText(cache::PdfObservation {
+                    page_count: 1,
+                    pages,
+                }),
+            });
+        }
+        ScanCache::open(&scanner.cache_dir, deadline)
+            .unwrap()
+            .commit(batch)
+            .unwrap();
+        if change {
+            fs::write(root.join("01.pdf"), "changed before dispatch").unwrap();
+        }
+        let mut cache = ScanCache::open(&scanner.cache_dir, deadline).unwrap();
+        let mut scheduler = Scheduler::new(root, profile, deadline, &scanner.pdf_worker_path);
+        scheduler
+            .scan(&mut files, &mut cache, Some("synthetic"))
+            .unwrap();
+        assert_eq!(
+            files[0].result().outcome.reason(),
+            Some(if change {
+                "source_version_changed"
+            } else {
+                "parser_start_failed"
+            })
+        );
+        assert!(files[0].result().pdf.is_none() && !files[0].result().attempted);
+        assert_eq!(scheduler.hits.len(), 1);
+        assert_eq!(
+            files[1].result().outcome.reason(),
+            Some("pdf_window_no_text"),
+            "warm={warm}, change={change}, workers={workers}"
+        );
+        assert!(files[1].result().reused);
+        assert_eq!(scheduler.pages_refunded, 3);
+        assert_eq!(scheduler.rounds[0].classification_pages_held, 2);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires AI_DAILY_TEST_PDF_WORKER and its pinned PDFium DLL"]
+fn real_pdf_reservations_refund_only_before_dispatch_on_access_denial() {
+    let worker = PathBuf::from(std::env::var_os("AI_DAILY_TEST_PDF_WORKER").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({"max_workers":1, "pdf_max_pages":2, "max_total_pdf_classification_pages":2}),
+        Some(&worker),
+    );
+    let first = tmp.path().join("input/01.pdf");
+    fs::write(&first, pdf(&[None])).unwrap();
+    fs::write(tmp.path().join("input/02.pdf"), pdf(&[Some("Amount 450")])).unwrap();
+    let held = exclusive_read(&first);
+    let (cold, observed) = run_benchmark(&scanner);
+    let sent = observed[0].pdf_runtime.as_ref().unwrap();
+    assert_eq!((sent.requests, sent.status), (1, ClassifyStatus::Unknown));
+    assert_eq!(cold.stats.refunded_classification_pages, 0);
+    assert_eq!(
+        cold.files[1].reason,
+        Some("pdf_classification_page_quota_exhausted")
+    );
+    drop(held);
+
+    let baseline = run(&scanner);
+    assert!(baseline.files[1].excerpt.text.contains("Amount 450"));
+    assert!(run(&scanner).stats.snapshot_hit);
+    let held = exclusive_read(&first);
+    for requests in [1, 0] {
+        let (scan, observed) = run_benchmark(&scanner);
+        assert!(!scan.stats.snapshot_hit);
+        assert_eq!(scan.files[0].reason, Some("source_guard_unavailable"));
+        assert!(observed[0].pdf_runtime.is_none());
+        assert_eq!(scan.files[1].reason, None);
+        assert!(scan.files[1].excerpt.text.contains("Amount 450"));
+        assert_eq!(scan.stats.refill_rounds[0].classification_pages_held, 2);
+        assert_eq!(scan.stats.refunded_classification_pages, 3);
+        assert_eq!(observed[1].pdf_runtime.as_ref().unwrap().requests, requests);
+    }
+    drop(held);
+    let restored = run(&scanner);
+    assert!(restored.stats.snapshot_hit);
+    assert_same_admission(&baseline, &restored);
+}
+
+#[test]
+#[ignore = "requires AI_DAILY_TEST_PDF_WORKER and its pinned PDFium DLL"]
+fn invalid_v4_snapshot_rolls_back_pdf_pages_extractions_and_ordered_references() {
+    let worker = PathBuf::from(std::env::var_os("AI_DAILY_TEST_PDF_WORKER").expect("worker path"));
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({
+            "max_workers":1, "max_candidate_files":3, "pdf_max_pages":2,
+            "max_total_pdf_classification_pages":5, "max_pdf_text_extractions":1
+        }),
+        Some(&worker),
+    );
+    let work = tmp.path().join("input");
+    fs::write(work.join("01.pdf"), pdf(&[None])).unwrap();
+    fs::write(work.join("02.pdf"), pdf(&[None, Some("Amount 450")])).unwrap();
+    fs::write(work.join("03.pdf"), pdf(&[Some("Amount 900")])).unwrap();
+    fs::write(work.join("04.md"), "Omitted by quota").unwrap();
+    let cold = run(&scanner);
+    assert_eq!(cold.stats.refill_rounds.len(), 1);
+    assert_eq!(cold.files[3].reason, Some("semantic_file_quota_exhausted"));
+    assert!(run(&scanner).stats.snapshot_hit);
+    let db = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
+    let (key, bytes, refs): (String, Vec<u8>, String) = db
+        .query_row(
+            "SELECT snapshot_key,manifest,refs FROM scan_snapshots",
+            [],
+            |row| row.try_into(),
+        )
+        .unwrap();
+    for case in ["refund", "extraction", "references", "extra_ocr", "valid"] {
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
+        let mut bound: serde_json::Value = serde_json::from_str(&refs).unwrap();
+        match case {
+            "refund" => manifest[5][0]["refunded_classification_pages"] = json!(99),
+            "extraction" => manifest[6][2][4][1] = json!(true),
+            "references" => bound.as_array_mut().unwrap().swap(0, 1),
+            "extra_ocr" => {
+                let rows = manifest[6].as_array_mut().unwrap();
+                rows.push(rows.last().unwrap().clone());
+            }
+            _ => {}
+        }
+        let mut encoded = bytes[..8].to_vec();
+        serde_json::to_writer(&mut encoded, &manifest).unwrap();
+        let refs = serde_json::to_string(&bound).unwrap();
+        let mut signed = b"scan-cache-v4\0snapshot".to_vec();
+        for part in [key.as_bytes(), encoded.as_slice(), refs.as_bytes()] {
+            signed.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            signed.extend_from_slice(part);
+        }
+        assert_eq!(
+            db.execute(
+                "UPDATE scan_snapshots SET manifest=?1,refs=?2,record_sha256=?3",
+                rusqlite::params![encoded, refs, sha256_hex(&signed)]
+            )
+            .unwrap(),
+            1
+        );
+        let (result, observed) = run_benchmark(&scanner);
+        assert_eq!(result.stats.snapshot_hit, case == "valid", "{case}");
+        assert_eq!(result.stats.parse_cache_all_hit, Some(true));
+        assert_eq!(
+            result.stats.parse_cache_lookup_count,
+            cold.stats.parse_cache_lookup_count
+        );
+        assert_eq!(result.stats.refill_rounds, cold.stats.refill_rounds);
+        assert_eq!(
+            result.stats.refunded_classification_pages,
+            cold.stats.refunded_classification_pages
+        );
+        assert!(pdf_runtime(&observed).all(|pdf| pdf.requests == 0 && pdf.reused));
+        assert_same_admission(&cold, &result);
+    }
 }
 
 #[test]

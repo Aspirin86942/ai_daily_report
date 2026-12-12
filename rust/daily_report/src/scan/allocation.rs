@@ -431,8 +431,10 @@ impl Selection {
                 self.omitted = true;
             }
         }
-        skipped.append(pending);
-        *pending = skipped;
+        if !skipped.is_empty() {
+            skipped.append(pending);
+            *pending = skipped;
+        }
         used
     }
 }
@@ -515,6 +517,7 @@ pub(super) fn allocate_excerpts(
         while remaining != 0 {
             let mut active: Vec<_> = group
                 .iter()
+                .filter(|&&(i, _)| allocations[i].1.unit_count < MAX_CONTENT_UNITS)
                 .filter_map(|&(i, _)| Some((allocations[i].0.front()?.rank, i)))
                 .collect();
             if active.is_empty() {
@@ -522,6 +525,9 @@ pub(super) fn allocate_excerpts(
             }
             active.sort_by_key(|&(rank, _)| rank);
             for (_, i) in active {
+                if remaining == 0 {
+                    break;
+                }
                 let (pending, selection) = &mut allocations[i];
                 remaining -= selection.take(pending, remaining, false).unwrap_or(0);
             }

@@ -22,7 +22,7 @@ use self::{
 use crate::ReportError;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use daily_parsers::{
-    contract::ParserBackend,
+    contract::{ParserBackend, WorkerLane},
     discovery::{self, file_identity_sha256, DiscoveryIssueKind, DiscoveryRequest},
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
@@ -229,17 +229,16 @@ impl Scanner {
             } else {
                 None
             };
-        let snapshot_key =
-            snapshot_key(&discovery_request, profile, &files, pdf_identity.as_deref())?;
+        let snapshot_key = (warnings.is_empty() && Instant::now() < dispatch_deadline)
+            .then(|| snapshot_key(&discovery_request, profile, &files, pdf_identity.as_deref()))
+            .transpose()?;
         let mut scheduler = Scheduler::new(root, profile, dispatch_deadline, pdf_path);
         let snapshot_started = Instant::now();
-        let snapshot_source = if warnings.is_empty() && Instant::now() < dispatch_deadline {
-            scheduler.restore_snapshot(
-                &mut files,
-                &mut cache,
-                &snapshot_key,
-                pdf_identity.as_deref(),
-            )?
+        let snapshot_source = if let Some(key) = snapshot_key
+            .as_deref()
+            .filter(|_| Instant::now() < dispatch_deadline)
+        {
+            scheduler.restore_snapshot(&mut files, &mut cache, key, pdf_identity.as_deref())?
         } else {
             None
         };
@@ -250,9 +249,15 @@ impl Scanner {
             let parse_started = Instant::now();
             scheduler.scan(&mut files, &mut cache, pdf_identity.as_deref())?;
             parse_ms = parse::elapsed_ms(parse_started);
-            if warnings.is_empty() && Instant::now() < dispatch_deadline {
+            if let Some(key) = snapshot_key.filter(|_| {
+                Instant::now() < dispatch_deadline
+                    && files
+                        .iter()
+                        .flat_map(Candidate::results)
+                        .any(|result| !result.reused && result.query.is_some())
+            }) {
                 let manifest_started = Instant::now();
-                batch.snapshot = snapshot_manifest(&files, profile, &scheduler, snapshot_key)?;
+                batch.snapshot = snapshot_manifest(&files, profile, &scheduler, key)?;
                 snapshot_ms += parse::elapsed_ms(manifest_started);
             }
         }
@@ -274,7 +279,7 @@ impl Scanner {
         };
         for completed in files
             .into_iter()
-            .flat_map(|file| [file.completed, file.ocr])
+            .flat_map(|file| [file.completed, file.ocr.map(|ocr| *ocr)])
             .flatten()
         {
             if completed.reused {
@@ -292,7 +297,7 @@ impl Scanner {
                     query,
                     result: *result,
                     source_sha256,
-                    pdf_observation: completed.pdf.and_then(parse::PdfScan::into_observation),
+                    pdf_observation: completed.pdf.and_then(|pdf| pdf.into_observation()),
                 }),
                 Outcome::Negative(kind) => {
                     if let Some(evidence) = completed.pdf.and_then(|pdf| pdf.into_negative(kind)) {
@@ -302,7 +307,7 @@ impl Scanner {
                 _ => {}
             }
         }
-        batch.hits = std::mem::take(&mut scheduler.hits);
+        batch.hits = std::mem::take(&mut scheduler.hits).into_used();
         result.stats.refill_rounds = std::mem::take(&mut scheduler.rounds);
         drop(scheduler);
         let commit_started = Instant::now();
@@ -422,7 +427,7 @@ fn ordered_files(
     profile: &NormalizedScannerSettings,
     deadline: Instant,
 ) -> Vec<Candidate> {
-    let mut files: Vec<_> = found
+    let mut ordered: Vec<_> = found
         .into_iter()
         .map(|file| {
             let path = Path::new(&file.path);
@@ -433,10 +438,23 @@ fn ordered_files(
                     Path::to_string_lossy,
                 )
                 .replace('\\', "/");
-            let backend = parse::backend(&file.extension, profile);
-            let priority = priority(&relative_path, &file.extension);
-            Candidate {
-                file,
+            let folded = relative_path.to_lowercase();
+            let rank = priority(&folded, &file.extension);
+            ((rank, folded, relative_path), file)
+        })
+        .collect();
+    ordered.sort_by(|(a, left), (b, right)| {
+        a.cmp(b)
+            .then_with(|| left.file_identity.cmp(&right.file_identity))
+    });
+    let mut slots = profile.max_candidate_files;
+    let office = std::cell::LazyCell::new(|| parse::OfficeRoutes::new(profile));
+    ordered
+        .into_iter()
+        .map(|((priority, _, relative_path), source)| {
+            let backend = parse::backend(&source.extension, profile);
+            let mut file = Candidate {
+                file: source,
                 relative_path,
                 priority,
                 backend,
@@ -444,52 +462,49 @@ fn ordered_files(
                 guard: None,
                 completed: None,
                 ocr: None,
-            }
-        })
-        .collect();
-    files.sort_by_cached_key(|file| {
-        (
-            file.priority,
-            file.relative_path.to_lowercase(),
-            file.relative_path.clone(),
-            file.file.file_identity.clone(),
-        )
-    });
-    let mut slots = profile.max_candidate_files;
-    for file in &mut files {
-        let outcome = if file.file.size_bytes > parse::file_size_limit(profile, file.backend) {
-            Outcome::Omitted("file_size_policy")
-        } else if file.backend.is_none() {
-            if ParserBackend::is_legacy_extension(&file.file.extension) {
-                Outcome::Omitted("legacy_extension_disabled")
-            } else {
-                parse::failed(
-                    file,
-                    ErrorCode::ProfileRouteInvariant,
-                    "file type has no in-process parser".into(),
-                    false,
-                )
-            }
-        } else if slots == 0 {
-            Outcome::Omitted("semantic_file_quota_exhausted")
-        } else {
-            match source_guard::observe(&file.file, root, deadline) {
-                Ok(guard) => {
-                    slots -= 1;
-                    file.guard = Some(guard);
-                    file.plan_office_routes(profile);
-                    continue;
+            };
+            let outcome = if file.file.size_bytes > parse::file_size_limit(profile, backend) {
+                Outcome::Omitted("file_size_policy")
+            } else if backend.is_none() {
+                if ParserBackend::is_legacy_extension(&file.file.extension) {
+                    Outcome::Omitted("legacy_extension_disabled")
+                } else {
+                    parse::failed(
+                        &file,
+                        ErrorCode::ProfileRouteInvariant,
+                        "file type has no in-process parser".into(),
+                        false,
+                    )
                 }
-                Err(error) => parse::source_error(file, &error),
-            }
-        };
-        file.completed = Some(Completed::new(outcome));
-    }
-    files
+            } else if slots == 0 {
+                Outcome::Omitted("semantic_file_quota_exhausted")
+            } else {
+                match source_guard::observe(
+                    &file.file,
+                    root,
+                    deadline,
+                    source_guard::Access::Metadata,
+                ) {
+                    Ok(guard) => {
+                        slots -= 1;
+                        file.guard = Some(guard);
+                        if backend.map(ParserBackend::lane) == Some(WorkerLane::RustOfficeInProcess)
+                        {
+                            office.plan(&mut file);
+                        }
+                        return file;
+                    }
+                    Err(error) => parse::source_error(&file, &error),
+                }
+            };
+            file.completed = Some(Completed::new(outcome));
+            file
+        })
+        .collect()
 }
 
-fn priority(relative_path: &str, extension: &str) -> u64 {
-    let path = format!("/{}/", relative_path.to_lowercase());
+fn priority(folded: &str, extension: &str) -> u64 {
+    let path = format!("/{folded}/");
     if path.contains("/.pytest_cache/") || path.contains("/data/benchmarks/") {
         70
     } else if path.contains("/logs/") {

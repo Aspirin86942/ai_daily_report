@@ -21,10 +21,16 @@ pub(super) struct SourceGuard {
     pub sha256: String,
 }
 
+pub(super) enum Access {
+    Metadata,
+    CachedRead,
+}
+
 pub(super) fn observe(
     file: &DiscoveredFileOut,
     root: &Path,
     deadline: Instant,
+    access: Access,
 ) -> io::Result<SourceGuard> {
     let path = Path::new(&file.path);
     check_deadline(deadline)?;
@@ -34,12 +40,16 @@ pub(super) fn observe(
             "source is unavailable locally or outside the scan root",
         ));
     }
-    let metadata_file = open_metadata(path)?;
-    verify_version(&metadata_file.metadata()?, file)?;
-    if let Some((kind, sha256)) = file_identity_sha256(&metadata_file) {
+    let handle = open_guard(path, &access)?;
+    verify_version(&handle.metadata()?, file)?;
+    if let Some((kind, sha256)) = file_identity_sha256(&handle) {
+        check_deadline(deadline)?;
         return Ok(SourceGuard { kind, sha256 });
     }
-    let stream = File::open(path)?;
+    let stream = match access {
+        Access::Metadata => File::open(path)?,
+        Access::CachedRead => handle,
+    };
     let sha256 = hash_file(stream, file, None, deadline)?;
     Ok(SourceGuard {
         kind: SourceGuardKind::ContentSha256V1,
@@ -126,14 +136,24 @@ pub(super) fn file_source_id(relative_path: &str) -> String {
 }
 
 #[cfg(windows)]
-fn open_metadata(path: &Path) -> io::Result<File> {
+fn open_guard(path: &Path, access: &Access) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
 
-    File::options().access_mode(FILE_READ_ATTRIBUTES).open(path)
+    match access {
+        Access::Metadata => File::options().access_mode(FILE_READ_ATTRIBUTES).open(path),
+        Access::CachedRead => {
+            let file = File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_NO_RECALL)
+                .open(path)?;
+            file.try_lock_shared()?;
+            Ok(file)
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn open_metadata(path: &Path) -> io::Result<File> {
+fn open_guard(path: &Path, _: &Access) -> io::Result<File> {
     File::open(path)
 }
