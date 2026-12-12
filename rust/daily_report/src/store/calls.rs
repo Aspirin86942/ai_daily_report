@@ -4,6 +4,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
 
+pub(super) const INTERRUPT_RESERVED_CALLS: &str = "UPDATE report_model_calls AS r
+    SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=? WHERE status='reserved'";
+
 pub struct CallReservation<'a> {
     pub run_id: &'a str,
     pub fingerprint: &'a str,

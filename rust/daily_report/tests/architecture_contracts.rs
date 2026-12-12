@@ -473,6 +473,16 @@ fn assert_owners(
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    assert_owners(
+        "interrupted call transition",
+        report,
+        &["store/calls.rs"],
+        |tokens| {
+            tokens.strings.iter().any(|literal| {
+                literal == "CALL_RESULT_UNKNOWN" || literal.contains("'CALL_RESULT_UNKNOWN'")
+            })
+        },
+    );
     assert_owners("FixedOffset::east_opt", report, &["types.rs"], |tokens| {
         tokens.uses_member("FixedOffset::east_opt", &["chrono"])
     });

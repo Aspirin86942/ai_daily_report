@@ -525,6 +525,60 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_explicit_resume_interrupt_only_their_own_reserved_calls() {
+        use crate::infra::locking::ReportLock;
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let lock = ReportLock::acquire(&store.path, DEFAULT_SCOPE_ID, Duration::ZERO).unwrap();
+        let [personal, legacy, other] =
+            [(); 3].map(|_| historical_run(&store, now, &timestamp(now)));
+        let conn = store.connection().unwrap();
+        conn.execute("UPDATE report_runs SET phase='generating'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE report_metadata SET value='4' WHERE key=?",
+            [personal_run_key(&legacy)],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM report_metadata WHERE key=?",
+            [personal_run_key(&other)],
+        )
+        .unwrap();
+        for status in ["reserved", "succeeded", "failed", "unknown"] {
+            conn.execute(
+                "INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at)
+                 SELECT run_id,generation_id,'request','summary',1,target_date,?,created_at FROM report_runs",
+                [status],
+            )
+            .unwrap();
+        }
+        let read_calls = |id: &str| store.calls(id).unwrap();
+        let original = read_calls(&personal);
+        let preserved = read_calls(&other);
+        let historical = read_calls(&legacy);
+        store.recover_interrupted(now, &lock).unwrap();
+        let calls = read_calls(&personal);
+        assert_eq!(calls[0]["status"], "unknown");
+        assert_eq!(calls[0]["error_code"], "CALL_RESULT_UNKNOWN");
+        assert_eq!(calls[0]["finished_at"], timestamp(now));
+        assert_eq!(calls[1..], original[1..]);
+        assert_eq!(read_calls(&legacy), historical);
+        assert_eq!(read_calls(&other), preserved);
+        let later = now + chrono::Duration::seconds(1);
+        store.resume(&legacy, later).unwrap();
+        store.recover_interrupted(later, &lock).unwrap();
+        let resumed = read_calls(&legacy);
+        assert_eq!(resumed[0]["status"], "unknown");
+        assert_eq!(resumed[0]["error_code"], "CALL_RESULT_UNKNOWN");
+        assert_eq!(resumed[0]["finished_at"], timestamp(later));
+        assert_eq!(resumed[1..], historical[1..]);
+        assert_eq!(read_calls(&personal), calls);
+        assert_eq!(read_calls(&other), preserved);
+    }
+
+    #[test]
     fn recovery_candidates_require_the_supported_personal_marker() {
         use crate::store::queries::personal_recovery_candidates;
         let dir = tempfile::tempdir().unwrap();

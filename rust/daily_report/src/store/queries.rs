@@ -53,6 +53,10 @@ pub(crate) fn personal_run_key(run_id: &str) -> String {
     format!("{PERSONAL_RUN_PREFIX}{run_id}")
 }
 
+pub(super) fn personal_run_predicate() -> String {
+    format!("EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')")
+}
+
 pub(crate) fn parse_personal_calls_used(
     record: Option<&str>,
     invalid_message: &str,
@@ -90,8 +94,7 @@ pub(crate) fn published_daily_report(
     conn: &Connection,
     target: NaiveDate,
 ) -> Result<Option<PublishedDailyRow>, ReportError> {
-    let row = conn
-        .query_row(
+    Ok(conn.query_row(
             "SELECT r.run_id,r.quality,r.output_path,r.expected_sha256,r.report_json
              FROM report_runs r LEFT JOIN daily_reports d ON d.date=r.target_date
              WHERE r.target_date=?1 AND r.run_kind='report' AND r.status='succeeded' AND r.phase='published'
@@ -99,25 +102,16 @@ pub(crate) fn published_daily_report(
              ORDER BY r.created_at DESC LIMIT 1",
             [target.to_string()],
             |row| {
-                <(
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                )>::try_from(row)
+                Ok(PublishedDailyRow {
+                    run_id: row.get(0)?,
+                    quality: row.get(1)?,
+                    output_path: row.get(2)?,
+                    expected_sha256: row.get(3)?,
+                    report_json: row.get(4)?,
+                })
             },
         )
-        .optional()?;
-    Ok(row.map(
-        |(run_id, quality, output_path, expected_sha256, report_json)| PublishedDailyRow {
-            run_id,
-            quality,
-            output_path,
-            expected_sha256,
-            report_json,
-        },
-    ))
+        .optional()?)
 }
 
 pub(crate) fn partial_daily_report_json(conn: &Connection, target: NaiveDate) -> Option<String> {
@@ -247,11 +241,12 @@ pub(crate) fn personal_recovery_candidates(
     conn: &Connection,
     scope: &str,
 ) -> Result<Vec<PersonalRecoveryCandidateRow>, ReportError> {
+    let personal = personal_run_predicate();
     let sql = format!(
         "SELECT r.target_date,r.run_id,r.report_json,r.error_code,
          (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date)
          FROM report_runs r WHERE r.scope_id=?1 AND r.run_kind='report'
-         AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')
+         AND {personal}
          AND (EXISTS(SELECT 1 FROM daily_reports d WHERE d.current_run_id=r.run_id)
            OR (NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date)
              AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED'
@@ -392,12 +387,13 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
     conn: &Connection,
     scope_id: &str,
 ) -> Result<Vec<UnresolvedPersonalRunRow>, rusqlite::Error> {
+    let personal = personal_run_predicate();
     let sql = format!(
         "SELECT r.run_id, r.snapshot_path, r.snapshot_sha256
          FROM report_runs r
          WHERE r.scope_id=?1 AND r.run_kind='report'
            AND r.phase IN ('prepared','generating') AND {PENDING_RUN_STATUS}
-           AND EXISTS (SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||r.run_id AND m.value='{PERSONAL_RUN_MARKER}')
+           AND {personal}
            AND NOT EXISTS (
                SELECT 1 FROM daily_reports d JOIN report_runs published ON published.run_id=d.current_run_id
                WHERE d.date=r.target_date AND published.target_date=r.target_date

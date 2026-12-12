@@ -1,8 +1,9 @@
+use super::calls::INTERRUPT_RESERVED_CALLS;
 use super::core::{
     changed_one, metadata, query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY,
-    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
+    PERSONAL_RUN_MARKER,
 };
-use super::queries::{daily_pointer, personal_run_key, read_run};
+use super::queries::{daily_pointer, personal_run_key, personal_run_predicate, read_run};
 use crate::{
     infra::{
         json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
@@ -397,7 +398,10 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute("UPDATE report_runs SET status='running',error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE NULL END,finished_at=NULL,updated_at=? WHERE run_id=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'", params![timestamp(now),id])?;
         changed_one(changed, "RUN_NOT_RECOVERABLE")?;
-        tx.execute("UPDATE report_model_calls SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=? WHERE run_id=? AND status='reserved'", params![timestamp(now),id])?;
+        tx.execute(
+            &format!("{INTERRUPT_RESERVED_CALLS} AND r.run_id=?"),
+            params![timestamp(now), id],
+        )?;
         tx.commit()?;
         self.get(id)
     }
@@ -420,19 +424,17 @@ impl Store {
     ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let personal = personal_run_predicate();
         tx.execute(
-            &format!(
-                "UPDATE report_model_calls SET status='unknown',error_code='CALL_RESULT_UNKNOWN',finished_at=?
-                 WHERE status='reserved' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_model_calls.run_id AND m.value='{PERSONAL_RUN_MARKER}')"
-            ),
+            &format!("{INTERRUPT_RESERVED_CALLS} AND {personal}"),
             [timestamp(now)],
         )?;
         tx.execute(
             &format!(
-                "UPDATE report_runs SET status='failed',error_code='RUN_INTERRUPTED',updated_at=?,finished_at=?
-                 WHERE status='running' AND EXISTS(SELECT 1 FROM report_metadata m WHERE m.key='{PERSONAL_RUN_PREFIX}'||report_runs.run_id AND m.value='{PERSONAL_RUN_MARKER}') AND (phase IN ('created','scanning') OR run_kind!='report')"
+                "UPDATE report_runs AS r SET status='failed',error_code='RUN_INTERRUPTED',updated_at=?1,finished_at=?1
+                 WHERE status='running' AND {personal} AND (phase IN ('created','scanning') OR run_kind!='report')"
             ),
-            params![timestamp(now), timestamp(now)],
+            [timestamp(now)],
         )?;
         tx.commit()?;
         Ok(())
