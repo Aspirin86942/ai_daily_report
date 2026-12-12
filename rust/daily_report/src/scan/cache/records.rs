@@ -1,8 +1,8 @@
 use super::types::{
     check_time, invalid, BoundReference, CacheBatch, CacheHits, CacheKey, CacheQuery,
-    CacheReference, CacheSnapshot, CachedNegative, CachedParse, EncodedEntry, EncodedSnapshot,
-    ParseColumns, ParseValue, PdfNegative, PdfObservation, PdfWindow, PreparedBatch,
-    MAX_CONTENT_BYTES, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
+    CacheSnapshot, CachedNegative, CachedParse, EncodedEntry, EncodedSnapshot, ParseColumns,
+    ParseValue, PdfNegative, PdfObservation, PdfWindow, PreparedBatch, MAX_CONTENT_BYTES,
+    MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
 };
 use crate::scan::config::MAX_PARSED_FILE_CHARS;
 use crate::{infra::json::valid_hash, ReportError};
@@ -197,16 +197,15 @@ impl EncodedEntry {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(invalid("解析记录超出大小上限"));
         }
-        let reference = CacheReference::Parse(item.query.key);
         let record_sha256 = parse_hash(
-            reference.key(),
+            &item.query.key,
             &bytes,
             parse.backend,
             &parse.content_sha256,
             &parse.source_sha256,
         );
         Ok(Self {
-            reference,
+            key: item.query.key,
             payload: bytes,
             record_sha256,
             parse: Some(parse),
@@ -231,10 +230,9 @@ impl EncodedEntry {
         if payload.len() > MAX_RECORD_BYTES {
             return Err(invalid("PDF 负项超出大小上限"));
         }
-        let reference = CacheReference::Negative(item.query.key);
-        let record_sha256 = entry_hash(b"negative", reference.key(), &[&payload]);
+        let record_sha256 = entry_hash(b"negative", &item.query.key, &[&payload]);
         Ok(Self {
-            reference,
+            key: item.query.key,
             payload,
             record_sha256,
             parse: None,
@@ -312,7 +310,7 @@ impl PreparedBatch {
         {
             check_time(deadline)?;
             let entry = entry?;
-            if !written_keys.insert(entry.reference.key().clone()) {
+            if !written_keys.insert(entry.key.clone()) {
                 return Err(invalid("同一缓存键在批次内有多个结果"));
             }
             entries.push(entry);
@@ -341,15 +339,7 @@ impl EncodedSnapshot {
         if !valid_hash(&snapshot.key) || snapshot.manifest.is_empty() {
             return Err(invalid("快照键或清单无效"));
         }
-        let written: HashMap<_, _> = written
-            .iter()
-            .map(|entry| {
-                (
-                    entry.reference.key(),
-                    (&entry.reference, &entry.record_sha256),
-                )
-            })
-            .collect();
+        let written: HashMap<_, _> = written.iter().map(|entry| (&entry.key, entry)).collect();
         let mut seen = HashSet::with_capacity(snapshot.references.len());
         let mut bound = Vec::with_capacity(snapshot.references.len());
         for reference in snapshot.references {
@@ -359,7 +349,9 @@ impl EncodedSnapshot {
                 return Err(invalid("快照引用重复"));
             }
             let record_sha256 = match written.get(key) {
-                Some((kind, hash)) if *kind == &reference => Some(*hash),
+                Some(entry) if entry.parse.is_some() == reference.is_parse() => {
+                    Some(&entry.record_sha256)
+                }
                 Some(_) => None,
                 None => hits.proof(&reference).map(|hit| &hit.record_sha256),
             }

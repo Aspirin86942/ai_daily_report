@@ -83,6 +83,10 @@ pub enum CacheReference {
 }
 
 impl CacheReference {
+    pub(super) fn is_parse(&self) -> bool {
+        matches!(self, Self::Parse(_))
+    }
+
     pub(super) fn key(&self) -> &CacheKey {
         match self {
             Self::Parse(key) | Self::Negative(key) => key,
@@ -140,7 +144,7 @@ impl CacheHits {
     pub(super) fn proof(&self, reference: &CacheReference) -> Option<&Hit> {
         self.entries
             .get(reference.key())
-            .filter(|hit| hit.parsed == matches!(reference, CacheReference::Parse(_)))
+            .filter(|hit| hit.parsed == reference.is_parse())
     }
 
     pub fn extend(&mut self, other: Self) {
@@ -171,7 +175,7 @@ pub(super) struct ParseColumns {
 }
 
 pub(super) struct EncodedEntry {
-    pub(super) reference: CacheReference,
+    pub(super) key: CacheKey,
     pub(super) payload: Vec<u8>,
     pub(super) record_sha256: String,
     pub(super) parse: Option<ParseColumns>,

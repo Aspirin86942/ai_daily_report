@@ -181,11 +181,7 @@ impl ScanCache {
         self.verify_hits(hits)?;
         for bound in &snapshot.references {
             check_time(self.deadline)?;
-            if expected.next()
-                != Some((
-                    bound.reference.key(),
-                    matches!(bound.reference, CacheReference::Parse(_)),
-                ))
+            if expected.next() != Some((bound.reference.key(), bound.reference.is_parse()))
                 || hits
                     .proof(&bound.reference)
                     .is_none_or(|hit| hit.record_sha256 != bound.record_sha256)

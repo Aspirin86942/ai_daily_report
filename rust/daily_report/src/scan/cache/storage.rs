@@ -301,16 +301,19 @@ pub(super) fn write_entries(
 ) -> Result<(), ReportError> {
     for entry in entries {
         check_time(deadline)?;
-        let key = entry.reference.key();
+        let key = &entry.key;
         refresh_timeout(tx, deadline)?;
+        let remove_opposite = if entry.parse.is_some() {
+            "DELETE FROM pdf_negative_cache WHERE file_id=?1 AND source_guard=?2 AND profile_hash=?3"
+        } else {
+            "DELETE FROM parse_cache WHERE file_id=?1 AND source_guard=?2 AND profile_hash=?3"
+        };
+        let mut opposite = sql(deadline, tx.prepare_cached(remove_opposite))?;
+        sql(
+            deadline,
+            opposite.execute(params![key.file_id, key.source_guard, key.profile_hash]),
+        )?;
         if let Some(parse) = entry.parse {
-            let mut opposite = sql(deadline, tx.prepare_cached(
-                "DELETE FROM pdf_negative_cache WHERE file_id=?1 AND source_guard=?2 AND profile_hash=?3",
-            ))?;
-            sql(
-                deadline,
-                opposite.execute(params![key.file_id, key.source_guard, key.profile_hash]),
-            )?;
             let mut insert = sql(deadline, tx.prepare_cached(
                 "INSERT INTO parse_cache
                    (file_id,source_guard,profile_hash,parser_backend,content_text,content_sha256,source_sha256,payload,record_sha256,last_access_day,written_at_ms)
@@ -338,13 +341,6 @@ pub(super) fn write_entries(
                 ]),
             )?;
         } else {
-            let mut opposite = sql(deadline, tx.prepare_cached(
-                "DELETE FROM parse_cache WHERE file_id=?1 AND source_guard=?2 AND profile_hash=?3",
-            ))?;
-            sql(
-                deadline,
-                opposite.execute(params![key.file_id, key.source_guard, key.profile_hash]),
-            )?;
             let mut insert = sql(deadline, tx.prepare_cached(
                 "INSERT INTO pdf_negative_cache
                    (file_id,source_guard,profile_hash,payload,record_sha256,last_access_day,written_at_ms)

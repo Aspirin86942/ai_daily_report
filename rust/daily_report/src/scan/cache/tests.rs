@@ -684,6 +684,74 @@ fn rejects_incomplete_observations_bad_ranges_and_unverified_references_atomical
 }
 
 #[test]
+fn replacement_must_match_the_new_snapshot_even_with_a_previous_hit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let item = parsed(dir, key("switched"), "Page 2", true);
+    let query = item.query.clone();
+    let positive = snapshot(vec![CacheReference::Parse(query.key.clone())]);
+    let mut negative_snapshot = snapshot(vec![CacheReference::Negative(query.key.clone())]);
+    negative_snapshot.key = "d".repeat(64);
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                parsed: vec![item],
+                snapshot: Some(positive.clone()),
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    for (previous, new) in [
+        (&positive, &negative_snapshot),
+        (&negative_snapshot, &positive),
+    ] {
+        let replace_with_parse = new.key == positive.key;
+        for manifest in [previous, new] {
+            let mut cache = open(dir);
+            let hits = cache.lookup([&query]).unwrap();
+            assert_eq!(
+                lookup_snapshot(&mut cache, previous, &hits).unwrap(),
+                Some(1)
+            );
+            let mut batch = CacheBatch {
+                hits,
+                snapshot: Some(manifest.clone()),
+                ..CacheBatch::default()
+            };
+            if replace_with_parse {
+                batch
+                    .parsed
+                    .push(parsed(dir, query.key.clone(), "Page 2", true));
+            } else {
+                batch.negatives.push(negative(query.key.clone(), no_text()));
+            }
+            let result = cache.commit_at(batch, TODAY);
+            if manifest.key == previous.key {
+                assert_eq!(result.unwrap_err().code, "SCAN_CACHE_INVALID");
+                continue;
+            }
+            result.unwrap();
+            let mut cache = open(dir);
+            let hits = cache.lookup([&query]).unwrap();
+            assert_eq!(lookup_snapshot(&mut cache, previous, &hits).unwrap(), None);
+            cache.cleanup().unwrap();
+            assert!(cache.read_snapshot(&previous.key).unwrap().is_none());
+            let hits = cache.lookup([&query]).unwrap();
+            assert_eq!(lookup_snapshot(&mut cache, new, &hits).unwrap(), Some(1));
+            let counts: (i64, i64) = direct(dir)
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM parse_cache), (SELECT COUNT(*) FROM pdf_negative_cache)",
+                    [],
+                    |row| row.try_into(),
+                )
+                .unwrap();
+            assert_eq!(counts, if replace_with_parse { (1, 0) } else { (0, 1) });
+        }
+    }
+}
+
+#[test]
 fn replaces_stale_reference_even_when_key_is_reused_and_cleanup_prunes_it() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
