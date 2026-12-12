@@ -9,7 +9,7 @@ pub const MAX_READ_RANGES: usize = 512;
 pub const MAX_RANGES_PER_UNIT: usize = 128;
 pub const MAX_RANGE_LABEL_CHARS: usize = 512;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceRangeUnit {
     PdfPage,
@@ -22,7 +22,7 @@ pub enum SourceRangeUnit {
     Byte,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRange {
     pub unit: SourceRangeUnit,
@@ -135,6 +135,54 @@ impl Default for ParsedContentAudit {
 }
 
 impl ParsedContentAudit {
+    pub fn try_append_units(
+        &mut self,
+        audit_bytes: &mut usize,
+        prefix: char,
+        parts: impl IntoIterator<Item = (ContentUnitKind, u64, Vec<SourceRange>)>,
+    ) -> bool {
+        let (Some(units), Some(mut usable)) = (&mut self.content_units, self.usable_chars) else {
+            return false;
+        };
+        let original = units.len();
+        let mut bytes = *audit_bytes;
+        for (kind, chars, ranges) in parts {
+            let start = units
+                .last()
+                .map_or(0, |unit| unit.text_end.saturating_add(1));
+            if chars == 0
+                || chars > u64::MAX - start.max(usable)
+                || bytes > MAX_AUDIT_BYTES
+                || units.len() >= MAX_CONTENT_UNITS
+                || ranges.len() > MAX_RANGES_PER_UNIT
+            {
+                units.truncate(original);
+                return false;
+            }
+            let unit = ContentUnit {
+                unit_id: format!("{prefix}{}", units.len() + 1),
+                kind,
+                text_start: start,
+                text_end: start + chars,
+                ranges,
+            };
+            if kind.is_usable() {
+                let next = usable + chars;
+                bytes += (next.max(1).ilog10() - usable.max(1).ilog10()) as usize;
+                usable = next;
+            }
+            bytes += serde_json::to_vec(&unit).unwrap().len() + usize::from(!units.is_empty());
+            if bytes > MAX_AUDIT_BYTES {
+                units.truncate(original);
+                return false;
+            }
+            units.push(unit);
+        }
+        *audit_bytes = bytes;
+        self.usable_chars = Some(usable);
+        true
+    }
+
     pub fn validate(&self, content: &str) -> Result<(), String> {
         if self.archive.is_some() {
             return Err("archive artifacts require the archive operation".into());
@@ -272,36 +320,18 @@ impl AuditTextBuilder {
         }
         let sep = if self.content.is_empty() { "" } else { "\n" };
         let size = text.chars().count() as u64;
-        let units = self.audit.content_units.as_mut().unwrap();
-        if self.chars + sep.len() as u64 + size > self.max_chars
-            || units.len() >= MAX_CONTENT_UNITS
-            || ranges.len() > MAX_RANGES_PER_UNIT
+        let end = self.chars + sep.len() as u64 + size;
+        if end > self.max_chars
+            || !self
+                .audit
+                .try_append_units(&mut self.audit_bytes, 'u', [(kind, size, ranges)])
         {
             self.truncated = true;
             return false;
         }
-        let start = self.chars + sep.len() as u64;
-        let unit = ContentUnit {
-            unit_id: format!("u{}", units.len() + 1),
-            kind,
-            text_start: start,
-            text_end: start + size,
-            ranges,
-        };
-        let added = serde_json::to_vec(&unit).unwrap().len() + usize::from(!units.is_empty());
-        let previous = self.audit.usable_chars.unwrap();
-        let usable = previous + if kind.is_usable() { size } else { 0 };
-        let added = added + (usable.max(1).ilog10() - previous.max(1).ilog10()) as usize;
-        if self.audit_bytes + added > MAX_AUDIT_BYTES {
-            self.truncated = true;
-            return false;
-        }
-        self.audit_bytes += added;
-        units.push(unit);
         self.content.push_str(sep);
         self.content.push_str(text);
-        self.chars = start + size;
-        self.audit.usable_chars = Some(usable);
+        self.chars = end;
         true
     }
 
@@ -317,6 +347,99 @@ impl AuditTextBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_at_the_byte_limit_commits_all_units_or_none() {
+        let mut builder = AuditTextBuilder::new(100, "xlsx");
+        assert!(builder.push("123456789", ContentUnitKind::Text, vec![]));
+        let original = &builder.audit;
+        let mut ranges = vec![
+            SourceRange::new(SourceRangeUnit::SheetRow, 1, 2, Some(String::new()));
+            MAX_RANGES_PER_UNIT
+        ];
+        let group = |ranges| {
+            [
+                (ContentUnitKind::TableHeader, 2, vec![]),
+                (ContentUnitKind::Total, 1, ranges),
+            ]
+        };
+        let mut trial = original.clone();
+        let mut trial_bytes = builder.audit_bytes;
+        assert!(trial.try_append_units(&mut trial_bytes, 'e', group(ranges.clone())));
+        let mut spare = MAX_AUDIT_BYTES - trial_bytes;
+        for range in &mut ranges {
+            let escaped = (spare / 6).min(MAX_RANGE_LABEL_CHARS - 6);
+            spare -= 6 * escaped;
+            let plain = spare.min(5);
+            spare -= plain;
+            range.label = Some("\u{1}".repeat(escaped) + &"x".repeat(plain));
+        }
+        assert_eq!(spare, 0);
+        let mut over = ranges.clone();
+        over[0].label.as_mut().unwrap().push('x');
+        let mut audit = original.clone();
+        let mut bytes = builder.audit_bytes;
+        assert!(!audit.try_append_units(&mut bytes, 'e', group(over)));
+        assert_eq!((&audit, bytes), (original, builder.audit_bytes));
+        assert!(audit.try_append_units(&mut bytes, 'e', group(ranges)));
+        assert_eq!(bytes, MAX_AUDIT_BYTES);
+        assert_eq!(serde_json::to_vec(&audit).unwrap().len(), bytes);
+        assert_eq!(audit.usable_chars, Some(10));
+        audit.validate("123456789\n表头\n𠮷").unwrap();
+        let last = &audit.content_units.unwrap()[2];
+        assert_eq!(
+            (last.unit_id.as_str(), last.text_start, last.text_end),
+            ("e3", 13, 14)
+        );
+    }
+
+    #[test]
+    fn invalid_group_lengths_cannot_overflow_or_leave_partial_units() {
+        let mut builder = AuditTextBuilder::new(100, "text");
+        assert!(builder.push("原始", ContentUnitKind::Text, vec![]));
+        let before = builder.audit.clone();
+        for (chars, initial) in [
+            (0, builder.audit_bytes),
+            (u64::MAX, builder.audit_bytes),
+            (1, usize::MAX),
+        ] {
+            let mut bytes = initial;
+            let parts = [
+                (ContentUnitKind::Heading, 1, vec![]),
+                (ContentUnitKind::Text, chars, vec![]),
+            ];
+            assert!(!builder.audit.try_append_units(&mut bytes, 'e', parts));
+            assert_eq!(before, builder.audit);
+            assert_eq!(initial, bytes);
+        }
+    }
+
+    #[test]
+    fn a_rejected_group_leaves_the_final_unit_slot_free() {
+        let mut builder = AuditTextBuilder::new(2000, "text");
+        for _ in 1..MAX_CONTENT_UNITS {
+            assert!(builder.push("甲", ContentUnitKind::Text, vec![]));
+        }
+        let prior = builder.audit.clone();
+        let parts = [
+            (ContentUnitKind::Heading, 1, vec![]),
+            (ContentUnitKind::Text, 1, vec![]),
+        ];
+        assert!(!builder
+            .audit
+            .try_append_units(&mut builder.audit_bytes, 'e', parts));
+        assert_eq!(builder.audit, prior);
+        assert!(builder.push("乙", ContentUnitKind::Text, vec![]));
+        assert!(!builder.push("丙", ContentUnitKind::Text, vec![]));
+        assert_eq!(
+            builder.audit_bytes,
+            serde_json::to_vec(&builder.audit).unwrap().len()
+        );
+        let (text, audit, truncated) = builder.finish();
+        audit.validate(&text).unwrap();
+        assert!(truncated && text.ends_with("甲\n乙"));
+        assert_eq!(audit.content_units.unwrap().last().unwrap().unit_id, "u512");
+    }
 
     #[test]
     fn incremental_audit_size_matches_serialized_ranges_and_units() {

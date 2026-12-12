@@ -44,21 +44,11 @@ pub(crate) fn ranges_for(units: &[ContentUnit]) -> Vec<SourceRange> {
 }
 
 pub(super) fn uncovered_ranges(units: &[ContentUnit], emitted: &[SourceRange]) -> Vec<SourceRange> {
-    fn key(range: &SourceRange) -> impl Eq + std::hash::Hash + '_ {
-        (
-            std::mem::discriminant(&range.unit),
-            range.start,
-            range.end,
-            &range.label,
-            range.column_start,
-            range.column_end,
-        )
-    }
-    let mut seen: HashSet<_> = emitted.iter().map(key).collect();
+    let mut seen: HashSet<_> = emitted.iter().collect();
     units
         .iter()
         .flat_map(|unit| &unit.ranges)
-        .filter(|range| seen.insert(key(range)))
+        .filter(|&range| seen.insert(range))
         .cloned()
         .collect()
 }
@@ -70,18 +60,6 @@ pub(super) struct Piece<'a> {
     pub(super) kind: ContentUnitKind,
     pub(super) ranges: Cow<'a, [SourceRange]>,
 }
-impl Piece<'_> {
-    pub(super) fn mapped(&self, number: usize, start: u64) -> ContentUnit {
-        ContentUnit {
-            unit_id: format!("e{number}"),
-            kind: self.kind,
-            text_start: start,
-            text_end: start + self.chars as u64,
-            ranges: self.ranges.to_vec(),
-        }
-    }
-}
-
 pub(super) fn splittable_prose(unit: &ContentUnit) -> bool {
     unit.text_end.saturating_sub(unit.text_start) > ROUND_TARGET as u64
         && matches!(

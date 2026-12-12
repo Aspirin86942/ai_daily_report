@@ -2,7 +2,7 @@
 mod ranges;
 mod types;
 use daily_parsers::contract::{
-    ContentUnitKind, ParsedContentAudit, SourceRangeUnit, MAX_AUDIT_BYTES, MAX_CONTENT_UNITS,
+    ContentUnitKind, ParsedContentAudit, SourceRangeUnit, MAX_CONTENT_UNITS,
 };
 use ranges::full_unit_starts;
 pub(super) use ranges::range_gaps;
@@ -332,28 +332,15 @@ impl Selection {
         let new_context = &context[reuse..];
         let pieces = || new_context.iter().chain(facts);
         if let Some(audit) = &mut self.excerpt.audit {
-            let previous = audit.usable_chars.unwrap_or(0);
-            let usable = previous + facts.iter().map(|p| p.chars as u64).sum::<u64>();
-            if let Some(mut bytes) = self.audit_bytes {
-                bytes += usable.to_string().len() - previous.to_string().len();
-                let mut through = self.excerpt.chars as u64;
-                let mut mapped = Vec::with_capacity(new_context.len() + facts.len());
-                for (offset, piece) in pieces().enumerate() {
-                    let index = self.unit_count + offset;
-                    let separator = usize::from(index != 0);
-                    let unit = piece.mapped(index + 1, through + separator as u64);
-                    bytes +=
-                        separator + serde_json::to_vec(&unit).expect("serializable unit").len();
-                    if bytes > MAX_AUDIT_BYTES {
-                        return false;
-                    }
-                    through = unit.text_end;
-                    mapped.push(unit);
+            if let Some(bytes) = &mut self.audit_bytes {
+                let parts = pieces().map(|p| (p.kind, p.chars as u64, p.ranges.to_vec()));
+                if !audit.try_append_units(bytes, 'e', parts) {
+                    return false;
                 }
-                audit.content_units.as_mut().unwrap().extend(mapped);
-                self.audit_bytes = Some(bytes);
+            } else {
+                *audit.usable_chars.get_or_insert(0) +=
+                    facts.iter().map(|p| p.chars as u64).sum::<u64>();
             }
-            audit.usable_chars = Some(usable);
         }
 
         for piece in pieces() {
