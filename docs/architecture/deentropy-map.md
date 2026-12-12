@@ -2,7 +2,7 @@
 
 ## 当前产品与代码入口
 
-2026-12-12 源码基准为 `eb737e7d`。本页描述隔离分支的实现，正式运行包及切换记录见[当前运行与验收状态](../current-state.md)。[本轮任务池](deentropy-progress.md)记录已处理的重复、验收证据和需要产品决定的边界。
+2026-12-13 源码基准为 `05979fe4`。本页描述隔离分支的实现，正式运行包及切换记录见[当前运行与验收状态](../current-state.md)。[本轮任务池](deentropy-progress.md)记录三项补充决议的实施范围、兼容边界与离线验收结果。
 
 用户通过 Windows 命令行或计划任务生成个人日报，在 Markdown 正文中查看事项、在独立附件中查看原文与范围。交互契约是 CLI 参数、退出码、JSON 与模板。本仓库的运行入口见 [main.rs](../../rust/daily_report/src/main.rs)，历史部署以[运行状态记录](../current-state.md)为准。
 
@@ -91,17 +91,17 @@ flowchart LR
 
 ### 如何复核当前依赖图
 
-2026-12-12 按编译目标统计的结果如下。目标内依赖按调用方与被引用节点去重，导出的每条边带有源码位置。跨目标引用含同包程序引用自身库的 11 条及跨包的 40 条。
+2026-12-13 按编译目标统计的结果如下。目标内依赖按调用方与被引用节点去重，导出的每条边带有源码位置。跨目标引用含同包程序引用自身库的 11 条及跨包的 41 条。
 
 | 编译入口 | 子模块和根定义节点 | 目标内直接依赖 | 跨目标显式引用 | 循环 |
 | --- | ---: | ---: | ---: | ---: |
-| `daily_parsers/src/lib.rs` | 40 | 111 | 0 | 0 |
-| `daily_report/src/lib.rs` | 94 | 479 | 24 | 0 |
+| `daily_parsers/src/lib.rs` | 40 | 113 | 0 | 0 |
+| `daily_report/src/lib.rs` | 94 | 480 | 25 | 0 |
 | `daily_report/src/main.rs` | 9 | 13 | 13 | 0 |
 | `pdf_worker/src/main.rs` | 13 | 23 | 14 | 0 |
-| **合计** | **156** | **626** | **51** | **0** |
+| **合计** | **156** | **629** | **52** | **0** |
 
-与 `d81cdaf8` 逐边比对，`run::personal::transport` 已移除对 `model::plan` 的依赖，`store::reports` 新增对 `store::calls` 的依赖以共用中断状态更新。其余目标内依赖保持一致。生产 Rust 源码共 134 个文件、31,797 行。[验收记录](deentropy-progress.md)
+与 `c767aad4` 逐边比对，`run::personal::transport` 已移除对 `processing_cache` 的依赖。`contract` 复用 `discovery` 的后缀识别，`office::xlsx` 复用 `office::ooxml` 的主文档类型校验。`evidence` 经 `scan` 的公开入口复用 `scan::parse` 的准入规则，跨包引用 `daily_parsers::contract` 的格式与通道定义。生产 Rust 源码共 134 个文件、32,322 行。[验收记录](deentropy-progress.md)
 
 架构检查通过离线 `cargo metadata` 取得工作区产品目标及其库或可执行程序类型，并与批准入口逐项比较。新建 `src/bin/*.rs` 或通过清单指定其他入口，会在测试中显示具体路径。自定义文件名的可执行入口同样按入口层检查。新增模块直接在已有产品入口的语法树中发现。
 
