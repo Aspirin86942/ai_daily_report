@@ -23,8 +23,7 @@ function Confirm-PreviousPackage([string]$Path) {
     $hashes = Get-VerifiedReleaseHashes $Path $manifest
     if (-not $hashes.ContainsKey('ai-daily-report.exe')) { throw 'Previous manifest omits the main program' }
 }
-function Get-TaskDefinition([string]$Xml) {
-    $doc = [xml]$Xml
+function Get-TaskDefinition([xml]$doc) {
     $ns = [Xml.XmlNamespaceManager]::new($doc.NameTable)
     $ns.AddNamespace('t', $doc.DocumentElement.NamespaceURI)
     $actions = @($doc.SelectNodes('/t:Task/t:Actions/*', $ns))
@@ -43,6 +42,12 @@ function Get-TaskSecurity($Plan) {
 }
 function Read-TaskXml($Plan) {
     return Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path -ErrorAction Stop
+}
+function Assert-RestoredTaskDefinition($Item, [string]$Failure) {
+    $actual = Get-TaskDefinition (Read-TaskXml $Item.Plan)
+    if ($actual.StaticXml -cne $Item.Previous.StaticXml -or
+        ($actual.Action | ConvertTo-Json -Compress) -cne ($Item.Previous.Action | ConvertTo-Json -Compress) -or
+        (Get-TaskSecurity $Item.Plan) -cne $Item.Row.security) { throw $Failure }
 }
 
 function Get-GuardPathArgument([string]$Path) {
@@ -164,8 +169,7 @@ if (-not $Restore) {
         $task = Get-ExistingReportTask $plan
         if (-not $task -or $task.State -eq 'Running') { throw 'Capture requires idle existing tasks' }
         $xml = Read-TaskXml $plan
-        Assert-ReportTaskOwned $plan $xml
-        if (@(Get-ReportTaskDifferences $plan $xml).Count) { throw 'Current task differs from its previous package' }
+        if (@(Get-ReportTaskDifferences $plan $xml -RequireOwned).Count) { throw 'Current task differs from its previous package' }
         $path = Join-Path $folder "$kind.xml"
         [IO.File]::WriteAllText($path,$xml,[Text.UTF8Encoding]::new($false))
         [ordered]@{ kind=$kind; name=$plan.task_name; xml_sha256=(Get-Hash $path);
@@ -230,8 +234,8 @@ try {
         $path = Join-Path $folder ($row.kind + '.xml')
         if ((Get-Hash $path) -cne $row.xml_sha256) { throw 'Saved task XML fingerprint changed' }
         $before = Get-TaskDefinition (Get-Content -Raw -Encoding UTF8 -LiteralPath $path)
-        $xml = Read-TaskXml $plan
-        Assert-ReportTaskOwned $plan $xml
+        [xml]$xml = Read-TaskXml $plan
+        Assert-ReportTaskOwned -Plan $plan -Actual (ConvertFrom-ReportTaskXml -Xml $xml)
         $actual = Get-TaskDefinition $xml
         if ($actual.StaticXml -cne $before.StaticXml -or (Get-TaskSecurity $plan) -cne $row.security) { throw 'Task settings or permissions changed since capture' }
         $current = $actual.Action | ConvertTo-Json -Compress
@@ -254,10 +258,7 @@ try {
             $argsForAction = $item.Previous.Action
             $action = New-ScheduledTaskAction @argsForAction
             Set-ScheduledTask -TaskName $item.Row.name -TaskPath $item.Plan.task_path -Action $action | Out-Null
-            $check = Get-TaskDefinition (Read-TaskXml $item.Plan)
-            if ($check.StaticXml -cne $item.Previous.StaticXml -or
-                ($check.Action | ConvertTo-Json -Compress) -cne ($item.Previous.Action | ConvertTo-Json -Compress) -or
-                (Get-TaskSecurity $item.Plan) -cne $item.Row.security) { throw 'Restored task failed readback' }
+            Assert-RestoredTaskDefinition $item 'Restored task failed readback'
         }
         foreach ($kind in @('health','daily')) {
             $item = $actions | Where-Object { $_.Row.kind -ceq $kind }
@@ -265,10 +266,7 @@ try {
             if ($item.Row.enabled) { Enable-ScheduledTask -TaskName $item.Row.name -TaskPath $item.Plan.task_path | Out-Null }
         }
         foreach ($item in $actions) {
-            $last = Get-TaskDefinition (Read-TaskXml $item.Plan)
-            if ($last.StaticXml -cne $item.Previous.StaticXml -or
-                ($last.Action | ConvertTo-Json -Compress) -cne ($item.Previous.Action | ConvertTo-Json -Compress) -or
-                (Get-TaskSecurity $item.Plan) -cne $item.Row.security) { throw 'Task changed during final rollback readback' }
+            Assert-RestoredTaskDefinition $item 'Task changed during final rollback readback'
             $enabled = (Get-ExistingReportTask $item.Plan).State -ne 'Disabled'
             Assert-GuardRunning $guard
             if ($enabled -ne $item.Row.enabled) { throw 'Restored task enablement differs' }

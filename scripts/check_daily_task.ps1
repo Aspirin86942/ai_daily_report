@@ -9,8 +9,7 @@ if ($null -eq $task) {
     exit 1
 }
 $xml = Export-ScheduledTask -TaskName $plan.task_name -TaskPath $plan.task_path
-Assert-ReportTaskOwned -Plan $plan -Xml $xml
-$differences = @(Get-ReportTaskDifferences -Plan $plan -Xml $xml)
+$differences = @(Get-ReportTaskDifferences -Plan $plan -Xml $xml -RequireOwned)
 $info = Get-ScheduledTaskInfo -TaskName $plan.task_name -TaskPath $plan.task_path
 $zone = [TimeZoneInfo]::FindSystemTimeZoneById('China Standard Time')
 [pscustomobject]@{

@@ -31,7 +31,7 @@ function Assert-ReportTaskContext {
         $task = @($tasks | Where-Object { $_.TaskName -eq $name })
         if ($task.Count -eq 0) { continue }
         $xml = Export-ScheduledTask -TaskName $name -TaskPath $Plan.task_path
-        $fields = Get-ReportTaskXmlFields -Xml $xml
+        $fields = (ConvertFrom-ReportTaskXml -Xml $xml).Fields
         $arguments = $fields['/t:Task/t:Actions/t:Exec/t:Arguments']
         $root = $fields['/t:Task/t:Actions/t:Exec/t:WorkingDirectory']
         if ($arguments -notmatch '(?:--config-dir|-ConfigDirectory)\s+"([^"]+)"') { throw 'TASK_CONTEXT_UNVERIFIABLE' }
@@ -46,9 +46,8 @@ function Assert-ReportTaskContext {
 }
 
 function ConvertFrom-ReportTaskXml {
-    param([string]$Xml)
-    [xml]$document = $Xml
-    $ns = [Xml.XmlNamespaceManager]::new($document.NameTable)
+    param([xml]$Xml)
+    $ns = [Xml.XmlNamespaceManager]::new($Xml.NameTable)
     $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
     $paths = @(
         '/t:Task/t:RegistrationInfo/t:Description', '/t:Task/t:Principals/t:Principal/t:UserId',
@@ -77,11 +76,11 @@ function ConvertFrom-ReportTaskXml {
         '/t:Task/t:Triggers/t:LogonTrigger/t:Enabled' = 'true'
     }
     foreach ($path in $paths) {
-        $nodes = @($document.SelectNodes($path, $ns))
+        $nodes = @($Xml.SelectNodes($path, $ns))
         $value = if ($nodes.Count -eq 1) { $nodes[0].InnerText } else { '' }
         $parentPath = $path.Substring(0, $path.LastIndexOf('/'))
         if ($nodes.Count -eq 0 -and $defaults.ContainsKey($path) -and
-            $null -ne $document.SelectSingleNode($parentPath, $ns)) {
+            $null -ne $Xml.SelectSingleNode($parentPath, $ns)) {
             $value = $defaults[$path]
         }
         if ($path.EndsWith('/t:UserId') -and $value -and $value -notmatch '^S-\d-') {
@@ -93,9 +92,9 @@ function ConvertFrom-ReportTaskXml {
         }
         $fields[$path] = $value
     }
-    $fields['action_count'] = @($document.SelectNodes('/t:Task/t:Actions/*', $ns)).Count
-    $fields['trigger_count'] = @($document.SelectNodes('/t:Task/t:Triggers/*', $ns)).Count
-    $calendar = @($document.SelectNodes('/t:Task/t:Triggers/t:CalendarTrigger', $ns) | ForEach-Object {
+    $fields['action_count'] = @($Xml.SelectNodes('/t:Task/t:Actions/*', $ns)).Count
+    $fields['trigger_count'] = @($Xml.SelectNodes('/t:Task/t:Triggers/*', $ns)).Count
+    $calendar = @($Xml.SelectNodes('/t:Task/t:Triggers/t:CalendarTrigger', $ns) | ForEach-Object {
         $trigger = $_
         $boundary = $trigger.SelectSingleNode('t:StartBoundary', $ns)
         $start = if ($null -ne $boundary) {
@@ -136,15 +135,9 @@ function ConvertFrom-ReportTaskXml {
     return [pscustomobject]@{ Fields = $fields; Calendar = $calendar }
 }
 
-function Get-ReportTaskXmlFields {
-    param([string]$Xml)
-    return (ConvertFrom-ReportTaskXml -Xml $Xml).Fields
-}
-
 function Assert-ReportTaskOwned {
-    param($Plan, [string]$Xml)
-    $fields = Get-ReportTaskXmlFields -Xml $Xml
-    if ($fields['/t:Task/t:RegistrationInfo/t:Description'] -cne $Plan.owner_marker) {
+    param($Plan, $Actual)
+    if ($Actual.Fields['/t:Task/t:RegistrationInfo/t:Description'] -cne $Plan.owner_marker) {
         throw 'TASK_NAME_BELONGS_TO_ANOTHER_PROJECT'
     }
 }
@@ -167,8 +160,9 @@ function Test-ReportTaskCalendarDates {
 }
 
 function Get-ReportTaskDifferences {
-    param($Plan, [string]$Xml)
+    param($Plan, [string]$Xml, [switch]$RequireOwned)
     $actual = ConvertFrom-ReportTaskXml -Xml $Xml
+    if ($RequireOwned) { Assert-ReportTaskOwned -Plan $Plan -Actual $actual }
     $expected = ConvertFrom-ReportTaskXml -Xml $Plan.xml
     $differences = @()
     foreach ($key in $expected.Fields.Keys) {
@@ -227,8 +221,7 @@ function Install-ReportDailyTask {
         $differences = @()
         if ($null -ne $existing) {
             $oldXml = Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path
-            Assert-ReportTaskOwned -Plan $Plan -Xml $oldXml
-            $differences = @(Get-ReportTaskDifferences -Plan $Plan -Xml $oldXml)
+            $differences = @(Get-ReportTaskDifferences -Plan $Plan -Xml $oldXml -RequireOwned)
         }
         if (-not $Apply) {
             return [pscustomobject]@{ Action = $(if ($null -eq $existing) { 'create' } else { 'update-or-reuse' });
@@ -276,7 +269,7 @@ function Remove-ReportDailyTask {
     $existing = Get-ExistingReportTask -Plan $Plan
     if ($null -eq $existing) { return [pscustomobject]@{ Action = 'absent'; Applied = $false } }
     $xml = Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path
-    Assert-ReportTaskOwned -Plan $Plan -Xml $xml
+    Assert-ReportTaskOwned -Plan $Plan -Actual (ConvertFrom-ReportTaskXml -Xml $xml)
     if ($Apply) {
         Unregister-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path -Confirm:$false
     }

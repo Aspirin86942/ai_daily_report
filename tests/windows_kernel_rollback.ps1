@@ -28,21 +28,37 @@ $global:kernelV2RollbackTestDefinitions = @{}
 $global:kernelV2RollbackTestStates = @{}
 $global:kernelV2RollbackTestFailOn = ''
 $global:kernelV2RollbackTestEdits = 0
+$global:kernelV2RollbackTestStage = 'preflight'
+$global:kernelV2RollbackTestFaults = @{}
 function New-Object([string]$ComObject) {
     if ($ComObject -cne 'Schedule.Service') { throw 'Unexpected COM object' }
     $service = [pscustomobject]@{}
     $service | Add-Member ScriptMethod Connect {}
     $service | Add-Member ScriptMethod GetFolder { param($path) return $this }
     $service | Add-Member ScriptMethod GetTask { param($name) return $this }
-    $service | Add-Member ScriptMethod GetSecurityDescriptor { param($scope) return 'synthetic-descriptor' }
+    $service | Add-Member ScriptMethod GetSecurityDescriptor {
+        param($scope)
+        if ($global:kernelV2RollbackTestFaults[$global:kernelV2RollbackTestStage] -eq 'security') { return 'changed-descriptor' }
+        return 'synthetic-descriptor'
+    }
     return $service
 }
 function Get-ScheduledTask([string]$TaskPath) {
     foreach ($name in $global:kernelV2RollbackTestStates.Keys) { [pscustomobject]@{TaskName=$name;State=$global:kernelV2RollbackTestStates[$name]} }
 }
-function Export-ScheduledTask([string]$TaskPath,[string]$TaskName) { return $global:kernelV2RollbackTestDefinitions[$TaskName] }
+function Export-ScheduledTask([string]$TaskPath,[string]$TaskName) {
+    $xml = $global:kernelV2RollbackTestDefinitions[$TaskName]
+    switch ($global:kernelV2RollbackTestFaults[$global:kernelV2RollbackTestStage]) {
+        'settings' { return $xml.Replace('IgnoreNew','Parallel') }
+        'action' { return $xml.Replace('<Arguments>','<Arguments>changed ') }
+    }
+    return $xml
+}
 function Disable-ScheduledTask([string]$TaskPath,[string]$TaskName) { $global:kernelV2RollbackTestStates[$TaskName]='Disabled' }
-function Enable-ScheduledTask([string]$TaskPath,[string]$TaskName) { $global:kernelV2RollbackTestStates[$TaskName]='Ready' }
+function Enable-ScheduledTask([string]$TaskPath,[string]$TaskName) {
+    $global:kernelV2RollbackTestStates[$TaskName]='Ready'
+    $global:kernelV2RollbackTestStage = 'enabled'
+}
 function New-ScheduledTaskAction([string]$Execute,[string]$Argument,[string]$WorkingDirectory) {
     return [pscustomobject]@{Execute=$Execute;Argument=$Argument;WorkingDirectory=$WorkingDirectory}
 }
@@ -55,6 +71,7 @@ function Set-ScheduledTask([string]$TaskPath,[string]$TaskName,$Action) {
     $node.WorkingDirectory=$Action.WorkingDirectory
     $global:kernelV2RollbackTestDefinitions[$TaskName]=$doc.OuterXml
     $global:kernelV2RollbackTestEdits++
+    $global:kernelV2RollbackTestStage = 'replaced'
 }
 # Initialize a real, isolated report database for the cross-version rollback lock.
 & (Join-Path $newRoot 'ai-daily-report.exe') --config-dir $config list | Out-Null
@@ -119,6 +136,26 @@ try { & $tool -Restore -Apply -BackupDirectory $backup | Out-Null; throw 'Expect
 if (@($global:kernelV2RollbackTestStates.Values | Where-Object { $_ -ne 'Disabled' }).Count) { throw 'Partial restore left an enabled task' }
 $checks++
 $global:kernelV2RollbackTestFailOn=''
+$readbackErrors = [ordered]@{
+    replaced = 'Restored task failed readback'
+    enabled = 'Task changed during final rollback readback'
+}
+foreach ($stage in $readbackErrors.Keys) {
+    foreach ($fault in @('settings','action','security')) {
+        $global:kernelV2RollbackTestStage = 'preflight'
+        $global:kernelV2RollbackTestFaults = @{ $stage = $fault }
+        $message = ''
+        try { & $tool -Restore -Apply -BackupDirectory $backup | Out-Null } catch { $message = $_.Exception.Message }
+        if ($message -cne $readbackErrors[$stage]) { throw "Expected $fault mismatch after $stage, got '$message'" }
+        if (@($global:kernelV2RollbackTestStates.Values | Where-Object { $_ -ne 'Disabled' }).Count) {
+            throw "Readback failure after $stage left an enabled task"
+        }
+        $checks++
+    }
+}
+$global:kernelV2RollbackTestFaults = @{}
+if (@(Get-ChildItem -LiteralPath $backup -Filter 'restore-*-completed.json').Count) { throw 'Failed restore recorded success' }
+$checks++
 & $tool -Restore -Apply -BackupDirectory $backup | Out-Null
 foreach ($plan in $previousPlans) {
     if ($global:kernelV2RollbackTestStates[$plan.task_name] -ne 'Ready' -or @(Get-ReportTaskDifferences $plan $global:kernelV2RollbackTestDefinitions[$plan.task_name]).Count) { throw 'Original task did not recover' }

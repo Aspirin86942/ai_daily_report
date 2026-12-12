@@ -25,7 +25,7 @@ $script:checks = 0
 function Assert-Test([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message }; $script:checks++ }
 Assert-Test ($plan.work_dir.Replace('\','/') -ceq $work) 'Task plan corrupted a Unicode work path under CP936'
 Assert-Test $encodingRestored 'Task plan did not restore the caller console encoding'
-$dailyFields = Get-ReportTaskXmlFields -Xml $plan.xml
+$dailyFields = (ConvertFrom-ReportTaskXml -Xml $plan.xml).Fields
 Assert-Test ($dailyFields['calendar_count'] -eq 1) 'Personal daily plan must have one calendar trigger'
 Assert-Test ($dailyFields['calendar_times'] -eq '09:00') ('Daily trigger times: ' + $dailyFields['calendar_times'])
 # Windows omits default-valued elements on export; the comparison must accept that for every trigger.
@@ -144,6 +144,41 @@ $result = Install-ReportDailyTask -Plan $plan -Apply
 Assert-Test ($result.Action -eq 'registered' -and $script:registered -eq 1) 'Registration contract failed'
 $result = Install-ReportDailyTask -Plan $plan -Apply
 Assert-Test ($result.Action -eq 'unchanged' -and $script:registered -eq 1) 'Repeated registration was not idempotent'
+$script:taskXml = $normalizedDailyXml
+& {
+    $parseTask = ${function:ConvertFrom-ReportTaskXml}
+    $parsed = [Collections.Generic.List[string]]::new()
+    function ConvertFrom-ReportTaskXml {
+        param($Xml)
+        $parsed.Add($Xml)
+        & $parseTask -Xml $Xml
+    }
+    $preview = Install-ReportDailyTask -Plan $plan
+    Assert-Test ($parsed.Count -eq 2 -and $parsed[0] -ceq $normalizedDailyXml -and $parsed[1] -ceq $plan.xml -and
+        $preview.Differences.Count -eq 0) 'The existing and planned definitions must each be parsed once'
+}
+& {
+    $inspector = Join-Path $repo 'scripts/check_daily_task.ps1'
+    $inspection = @{ ProjectRoot = Split-Path -Parent $Program; ConfigDirectory = Join-Path $root 'config' }
+    $inspected = [pscustomobject]@{ TaskName = $plan.task_name; State = 'Ready'; Xml = $normalizedDailyXml }
+    function Get-ScheduledTask { param($TaskPath) $inspected }
+    function Export-ScheduledTask { param($TaskName,$TaskPath) $inspected.Xml }
+    function Get-ScheduledTaskInfo {
+        param($TaskName,$TaskPath)
+        [pscustomobject]@{ NextRunTime = [datetime]'2026-12-13'; LastRunTime = [datetime]'2026-12-12';
+            LastTaskResult = 0; NumberOfMissedRuns = 0 }
+    }
+    $inspectionResult = (& $inspector @inspection | Out-String) | ConvertFrom-Json
+    Assert-Test ($LASTEXITCODE -eq 0 -and $inspectionResult.MatchesPlan -and $inspectionResult.Differences.Count -eq 0) 'Inspector rejected equivalent XML'
+    $inspected.Xml = $plan.xml.Replace('IgnoreNew','Parallel')
+    $inspectionResult = (& $inspector @inspection | Out-String) | ConvertFrom-Json
+    Assert-Test ($LASTEXITCODE -eq 1 -and -not $inspectionResult.MatchesPlan -and $inspectionResult.Differences.Count -eq 1 -and
+        $inspectionResult.Differences[0].Field -ceq '/t:Task/t:Settings/t:MultipleInstancesPolicy') 'Inspector lost the task difference'
+    $inspected.Xml = $plan.xml.Replace($plan.owner_marker, 'other-owner')
+    $blocked = $false
+    try { & $inspector @inspection | Out-Null } catch { $blocked = $_.Exception.Message -ceq 'TASK_NAME_BELONGS_TO_ANOTHER_PROJECT' }
+    Assert-Test $blocked 'Inspector compared a foreign task'
+}
 $script:taskXml = $plan.xml.Replace($plan.owner_marker, 'other-owner')
 $blocked = $false
 try { Remove-ReportDailyTask -Plan $plan -Apply | Out-Null } catch { $blocked = $_.Exception.Message -eq 'TASK_NAME_BELONGS_TO_ANOTHER_PROJECT' }
@@ -198,7 +233,7 @@ foreach ($version in @('.', '..', 'a/b', "a`n", ('x' * 129))) {
 $healthPlan = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory (Join-Path $root 'config') -Kind health
 Assert-Test ($healthPlan.kind -eq 'health') 'Health plan kind missing'
 Assert-Test ($healthPlan.task_name -like '* Health') 'Health task name missing'
-$healthFields = Get-ReportTaskXmlFields -Xml $healthPlan.xml
+$healthFields = (ConvertFrom-ReportTaskXml -Xml $healthPlan.xml).Fields
 Assert-Test ($healthFields['calendar_times'] -eq '11:00;23:00') ('Health trigger times: ' + $healthFields['calendar_times'])
 Assert-Test ($healthFields['/t:Task/t:Settings/t:StartWhenAvailable'] -eq 'true') 'Health task must catch up after a missed schedule'
 function New-TestCalendarTrigger([string]$Start, [int]$Days = 1) {
