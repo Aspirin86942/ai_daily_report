@@ -59,14 +59,15 @@ pub(crate) enum ImmutableInstall {
     VerifiedExisting,
 }
 
-pub(crate) const STAGE_PREFIX: &str = ".tmp";
-pub(crate) const STAGE_RANDOM_CHARS: usize = 6;
+pub(crate) fn temporary_file(parent: &Path) -> Result<tempfile::NamedTempFile, ReportError> {
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
 
 pub(crate) fn write_immutable_file(
     path: &Path,
     bytes: &[u8],
     redirect_code: &'static str,
-    on_stage: impl FnOnce(&Path) -> Result<(), ReportError>,
+    create_stage: impl FnOnce(&Path) -> Result<tempfile::NamedTempFile, ReportError>,
     verify_existing: impl FnOnce(std::io::Error) -> Result<(), ReportError>,
 ) -> Result<ImmutableInstall, ReportError> {
     let parent = path
@@ -75,11 +76,7 @@ pub(crate) fn write_immutable_file(
     reject_redirects(path, redirect_code)?;
     fs::create_dir_all(parent)?;
     reject_redirects(path, redirect_code)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(STAGE_PREFIX)
-        .rand_bytes(STAGE_RANDOM_CHARS)
-        .tempfile_in(parent)?;
-    on_stage(temporary.path())?;
+    let mut temporary = create_stage(parent)?;
     write_synced(temporary.as_file_mut(), bytes)?;
     reject_redirects(path, redirect_code)?;
     match fs::hard_link(temporary.path(), path) {
@@ -127,7 +124,7 @@ pub fn write_atomic(
     reject_redirects(path, redirect_code)?;
     fs::create_dir_all(parent)?;
     reject_redirects(path, redirect_code)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = temporary_file(parent)?;
     write_synced(file.as_file_mut(), bytes)?;
     file.persist(path)
         .map_err(|error| ReportError::from(error.error))?;

@@ -1,8 +1,8 @@
 use crate::{
     infra::{
         fs::{
-            normalized_path, optional_file_sha256, reject_redirects, write_immutable_file,
-            write_synced,
+            normalized_path, optional_file_sha256, reject_redirects, temporary_file,
+            write_immutable_file, write_synced,
         },
         json::{digest, read_frozen_report_json},
     },
@@ -156,13 +156,9 @@ impl<'a> Publisher<'a> {
         if path.exists() {
             return verify();
         }
-        write_immutable_file(
-            &path,
-            body,
-            OUTPUT_PATH_REDIRECTED,
-            |_| Ok(()),
-            |_| verify(),
-        )
+        write_immutable_file(&path, body, OUTPUT_PATH_REDIRECTED, temporary_file, |_| {
+            verify()
+        })
         .map(|_| ())
     }
 
@@ -189,7 +185,7 @@ impl<'a> Publisher<'a> {
             &path,
             evidence.markdown.as_bytes(),
             OUTPUT_PATH_REDIRECTED,
-            |_| Ok(()),
+            temporary_file,
             |_| Ok(()),
         )?;
         verify_attachment_file(&path, &evidence.sha256)
@@ -326,7 +322,7 @@ impl<'a> Publisher<'a> {
         let directory = target.parent().unwrap();
         fs::create_dir_all(directory)?;
         self.check(target)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let mut temporary = temporary_file(directory)?;
         write_synced(temporary.as_file_mut(), body)?;
         let temporary = temporary.into_temp_path();
         if output_hash(target)? != existing {

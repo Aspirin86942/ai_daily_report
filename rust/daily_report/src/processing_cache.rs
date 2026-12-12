@@ -2,8 +2,8 @@
 use crate::{
     infra::{
         fs::{
-            normalized_path, reject_redirects, write_immutable_file, write_synced,
-            ImmutableInstall, STAGE_PREFIX, STAGE_RANDOM_CHARS,
+            normalized_path, reject_redirects, temporary_file, write_immutable_file, write_synced,
+            ImmutableInstall,
         },
         locking::{is_lock_filename, ReportLock},
     },
@@ -26,6 +26,8 @@ pub const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const RETENTION_DAYS: i64 = 7;
 pub const SNAPSHOTS_SUBDIR: &str = "snapshots";
+const STAGE_PREFIX: &str = ".tmp";
+const STAGE_RANDOM_CHARS: usize = 6;
 
 pub fn snapshots_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(DAILY_CACHE_DIR).join(SNAPSHOTS_SUBDIR)
@@ -420,7 +422,6 @@ pub struct CacheReservation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackedPath {
     Owned,
-    Temporary,
     Uninstalled,
     VerifiedExisting,
 }
@@ -468,8 +469,33 @@ impl CacheReservation {
     fn track_immutable(&mut self, path: &Path, temporary: &Path) -> Result<(), ReportError> {
         self.track_paths(&[
             (path, TrackedPath::Uninstalled),
-            (temporary, TrackedPath::Temporary),
+            (temporary, TrackedPath::Uninstalled),
         ])
+    }
+
+    fn stage_immutable(
+        &mut self,
+        path: &Path,
+        parent: &Path,
+    ) -> Result<tempfile::NamedTempFile, ReportError> {
+        let mut registration_error = None;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let temporary = tempfile::Builder::new()
+            .prefix(STAGE_PREFIX)
+            .rand_bytes(STAGE_RANDOM_CHARS)
+            .make_in(parent, |candidate| {
+                self.track_immutable(path, candidate).map_err(|error| {
+                    registration_error = Some(error);
+                    std::io::Error::other("stage registration failed")
+                })?;
+                options.open(candidate).map_err(std::io::Error::other)
+            })
+            .map_err(|error| registration_error.unwrap_or_else(|| error.into()))?;
+        self.paths.get_mut(temporary.path()).unwrap().1 = TrackedPath::Owned;
+        Ok(temporary)
     }
 
     fn track_paths(&mut self, paths: &[(&Path, TrackedPath)]) -> Result<(), ReportError> {
@@ -477,16 +503,9 @@ impl CacheReservation {
         let mut tracked: BTreeMap<_, (String, TrackedPath)> = BTreeMap::new();
         for &(path, kind) in paths {
             let key = self.quota.relative(path)?;
-            let temporary = kind == TrackedPath::Temporary;
-            if temporary && fs::metadata(path)?.len() != 0 {
-                return Err(ReportError::new(
-                    "PROCESSING_WRITE_CONFLICT",
-                    "暂存文件必须为空",
-                ));
-            }
             if state.entries.contains_key(&key)
                 || tracked.values().any(|(tracked_key, _)| tracked_key == &key)
-                || !temporary && path.exists()
+                || path.try_exists()?
             {
                 return Err(ReportError::new(
                     "PROCESSING_WRITE_CONFLICT",
@@ -583,9 +602,7 @@ impl Drop for CacheReservation {
                 let forget = match kind {
                     TrackedPath::Uninstalled => true,
                     TrackedPath::VerifiedExisting => false,
-                    TrackedPath::Owned | TrackedPath::Temporary => {
-                        self.quota.remove_path(path).is_ok()
-                    }
+                    TrackedPath::Owned => self.quota.remove_path(path).is_ok(),
                 };
                 if forget {
                     state.entries.remove(key);
@@ -626,9 +643,9 @@ pub(crate) fn write_immutable(
         path,
         bytes,
         redirect_code,
-        |temporary| match &mut reservation {
-            Some(reservation) => reservation.track_immutable(path, temporary),
-            None => Ok(()),
+        |parent| match &mut reservation {
+            Some(reservation) => reservation.stage_immutable(path, parent),
+            None => temporary_file(parent),
         },
         verify_existing,
     )?;
@@ -731,13 +748,43 @@ mod tests {
             path,
             CONTENT,
             "SNAPSHOT_PATH_REDIRECTED",
-            |temporary| {
-                reservation.track_immutable(path, temporary)?;
-                after_tracking(temporary)
+            |parent| {
+                let temporary = reservation.stage_immutable(path, parent)?;
+                after_tracking(temporary.path())?;
+                Ok(temporary)
             },
             verify_existing,
         )?;
         reservation.commit_immutable(path, installed)
+    }
+
+    #[test]
+    fn stage_registration_precedes_creation_and_never_claims_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.json");
+        let temporary = dir.path().join(".tmp123456");
+        let quota = open(dir.path());
+        let mut reservation = quota.reserve(128).unwrap();
+        reservation.track_immutable(&path, &temporary).unwrap();
+        assert!(!temporary.exists() && !path.exists());
+        let ledger: BTreeMap<String, Entry> =
+            serde_json::from_slice(&fs::read(dir.path().join(".cache-ledger.json")).unwrap())
+                .unwrap();
+        assert!(ledger[".tmp123456"].pending && ledger["snapshot.json"].pending);
+        fs::write(&temporary, b"external").unwrap();
+        drop(reservation);
+        assert_eq!(fs::read(&temporary).unwrap(), b"external");
+        let mut next = quota.reserve(128).unwrap();
+        assert_eq!(
+            next.track_immutable(&path, &temporary).unwrap_err().code,
+            "PROCESSING_WRITE_CONFLICT"
+        );
+        drop(next);
+        assert_eq!(fs::read(&temporary).unwrap(), b"external");
+        assert_eq!(
+            quota.remove(&temporary).unwrap_err().code,
+            "PROCESSING_UNKNOWN_FILE"
+        );
     }
 
     #[test]
@@ -759,7 +806,6 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join(format!("model-request-{}.json", "b".repeat(64)));
         let temporary = folder.join(".tmp123456");
-        fs::write(&temporary, []).unwrap();
         let mut reservation = session.quota.reserve(128).unwrap();
         reservation.track_immutable(&path, &temporary).unwrap();
         fs::write(&temporary, CONTENT).unwrap();
