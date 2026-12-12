@@ -2,7 +2,7 @@
 
 ## 2026-12-13　三项补充决议验收
 
-三项决议均已在 `codex/arch-20261212` 完成，基准为 `c767aad4`，离线候选包 `offline-05979fe4` 对应代码提交 `05979fe4`。生产任务、运行配置和主分支保持原状。具体规则见[决策记录](deentropy-adr.md)，模块和状态归属见[架构地图](deentropy-map.md)。
+三项决议均已在 `codex/arch-20261212` 完成，基准为 `c767aad4`，离线候选包 `offline-05979fe4` 对应代码提交 `05979fe4`。`89f7490c` 已合并至 `main` 并发布，正式包和任务切换证据见[当前运行状态](../current-state.md)。具体规则见[决策记录](deentropy-adr.md)，模块和状态归属见[架构地图](deentropy-map.md)。
 
 | 事项 | 实施范围 | 验收结果 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 
 4 个编译入口合计 156 个节点、629 条目标内依赖、52 条跨目标引用，循环 0 个。9 组模块指标发生变化，各组最大嵌套均未增加。新增权限、格式校验与写入恢复使生产代码由 31,797 行增加到 32,322 行，文件数保持 134 个。
 
-本工作树的 `.artifacts/arch-deentropy-decisions-20261212/` 保存独立证据。`acceptance.json` 汇总 31 份证据的哈希及逐模块增量，`verify_evidence.py` 可重新核验。`module-dependencies.jsonl` 列出全部依赖与源码位置，`compat/` 保存同库验证，`verified-bundle/` 为候选包。远程模型请求和生产任务变更均为 0。
+主工作树的 `.artifacts/arch-deentropy-decisions-20261212/` 保存独立证据。`acceptance.json` 汇总 31 份证据的哈希及逐模块增量，`verify_evidence.py` 按验收提交核验。`module-dependencies.jsonl` 列出全部依赖与源码位置，`compat/` 保存同库验证，`verified-bundle/` 为候选包。离线验收期间远程模型请求和生产任务变更均为 0。
 
 ## 2026-12-12　隔离治理与任务池
 

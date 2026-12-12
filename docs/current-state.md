@@ -1,5 +1,16 @@
 # 当前运行与验收状态
 
+## 2026-12-13　Windows 正式版与三项架构决议
+
+正式版为 [`rust-20261213-governance-02`](https://github.com/Aspirin86942/ai_daily_report/releases/tag/rust-20261213-governance-02)。`main` 从 `d81cdaf8` 快进至 `89f7490c`，包含隔离分支的 25 个提交。[该提交的远端检查](https://github.com/Aspirin86942/ai_daily_report/actions/runs/48998031532)通过。按真实格式核对 Office 文件准入、按模型步骤预留磁盘与台账空间、按模块跟踪复杂度的规则见[决策记录](architecture/deentropy-adr.md)。
+
+- **部署与回滚**　上海时间 00:40 完成日报与健康任务切换。两项任务均已启用，动作与正式包一致。触发时间、权限、配置目录与静态任务定义保持不变。回退目标为 `rust-20261206-governance-decisions-02`，切换前后两次回滚预演返回相同的原始动作。备份、哈希及回读证据存于本机 `.artifacts/arch-deentropy-deployment-20261213/`。
+- **运行状态**　正式配置严格自检通过，切换未发起模型请求。发布指针、调用台账、冻结材料和报告库与切换前一致。业务健康检查仍有切换前已存在的缺报及历史调用告警，未触发补报。使用数据库副本和合成输入做本地演练，新旧程序都能完成写入。实际调度结果由日常日志记录。
+- **发行校验**　Windows x64 压缩包包含 341 个清单内文件及 `manifest.json`。发布前重新映射编译机路径，用通用说明替代本机运维记录，并将部署路径改为示例。配套程序通过三项独立验收、12 项发布包检查和 9 项合成事实验证。下载回读的压缩包 SHA-256 为 `ae8703e6ca117b9269c9558b94653487e8999c22c7a867906401f40c7f32d64a`。PDF 协议 v1，图片识字保持关闭。
+- **证据与工作树**　`arch-deentropy-20261212` 与 `arch-deentropy-decisions-20261212` 两个验收目录已完整转存至主工作树的 `.artifacts/`，4,765 个文件逐一核对大小及哈希。已移除隔离工作树，保留旧程序、回滚包和历史证据。
+
+上次切换的观察窗口已结案。`.artifacts/arch-deentropy-decisions-deployment-20261206-1223/` 内的 `window-health-20261206T231534221758.json` 记录 12 月 6 日 23:00 的既有内容告警。`window-daily-20261207T091008753954.json` 记录 12 月 7 日 09:00 的日报发布通过。`follow-up-completed-20261207T091205530477.json` 确认观察任务已删除，未执行回滚。
+
 ## 四轮架构降熵与四项决议合并、正式包部署与工程验收（2026-12-06，上海时间）
 
 - **主干合并与分支清理**：隔离分支 `codex/arch-20261206`（`99114f89..0bb8aefc`，21 个提交，涵盖四轮架构降熵与 `ADR-026` 至 `ADR-039` 四项决议）已无冲突快进合并回本地 `main`（`0bb8aefcd787ccc432e5d05c938be9eb4f6dfd15`）。工作树中的离线验收目录 `.artifacts/arch-deentropy-20261206/`（含 `module-dependencies.jsonl` `30,661` 字节）与 `.artifacts/arch-deentropy-decisions-20261206/` 已迁入主工作树 `.artifacts/` 并核对 `acceptance.json` SHA-256（`54d1a20da9f61459d82c51399367cb64bcd4cc1511b69053a95df418d0883459`）及全部 `39` 份证据文件哈希一致；外置工作树 `C:\Users\lcf\.codex\worktrees\arch-20261206\ai_daily_report`（含空父目录 `C:\Users\lcf\.codex\worktrees\arch-20261206`）与已合并本地分支 `codex/arch-20261206` 已清理。
