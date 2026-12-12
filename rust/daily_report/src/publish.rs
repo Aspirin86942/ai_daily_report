@@ -6,7 +6,7 @@ use crate::{
         },
         json::{digest, read_frozen_report_json},
     },
-    reports::personal::{EvidenceAttachment, PersonalReport},
+    reports::personal::PersonalReport,
     store::{RunRecord, Store},
     types::{parse_date, RunPhase},
     ReportError,
@@ -28,10 +28,10 @@ fn output_hash(path: &Path) -> Result<Option<String>, ReportError> {
     optional_file_sha256(path, OUTPUT_PATH_REDIRECTED)
 }
 
-fn attachment(
+fn attached_report(
     report_json: &str,
     validate_detailed: impl FnOnce(&PersonalReport) -> Result<(), ReportError>,
-) -> Result<Option<(String, EvidenceAttachment)>, ReportError> {
+) -> Result<Option<PersonalReport>, ReportError> {
     let value = read_frozen_report_json(report_json)?;
     if value["evidence_attachment"].is_null() && value["schema_version"] != 6 {
         return Ok(None);
@@ -42,19 +42,22 @@ fn attachment(
     } else {
         report.validate_saved()?;
     }
-    Ok(report.evidence_attachment.map(|a| (report.date, a)))
+    Ok(Some(report))
 }
 
 pub(crate) fn verify_attachment(target: &Path, report_json: &str) -> Result<(), ReportError> {
-    if let Some((date, evidence)) = attachment(report_json, |report| {
+    if let Some(report) = attached_report(report_json, |report| {
         reject_redirects(target, OUTPUT_PATH_REDIRECTED)?;
         report.validate_output_size(fs::metadata(target)?.len())?;
         report.validate_output(&fs::read_to_string(target)?)
     })? {
+        let Some(evidence) = report.evidence_attachment else {
+            return Ok(());
+        };
         let path = target
             .parent()
             .ok_or_else(|| ReportError::new("OUTPUT_PATH_INVALID", "日报路径缺少目录"))?
-            .join(evidence.link(&date));
+            .join(evidence.link(&report.date));
         verify_attachment_file(&path, &evidence.sha256)?;
     }
     Ok(())
@@ -64,8 +67,8 @@ fn validate_staged_attachment(
     run: &RunRecord,
     markdown: &str,
     config: Option<&crate::config::AppConfig>,
-) -> Result<Option<(String, EvidenceAttachment)>, ReportError> {
-    attachment(run.report_json.as_deref().unwrap_or("{}"), |report| {
+) -> Result<Option<PersonalReport>, ReportError> {
+    attached_report(run.report_json.as_deref().unwrap_or("{}"), |report| {
         report.validate_output(markdown)?;
         if run.phase == RunPhase::DbCommitted {
             crate::evidence::require_permission(config, report.sources.iter())?;
@@ -164,13 +167,13 @@ impl<'a> Publisher<'a> {
 
     fn publish_attachment(
         &self,
-        attachment: &Option<(String, EvidenceAttachment)>,
+        report: &PersonalReport,
         target: &Path,
     ) -> Result<(), ReportError> {
-        let Some((date, evidence)) = attachment else {
+        let Some(evidence) = &report.evidence_attachment else {
             return Ok(());
         };
-        let path = target.parent().unwrap().join(evidence.link(date));
+        let path = target.parent().unwrap().join(evidence.link(&report.date));
         self.check(&path)?;
         if let Some(hash) = output_hash(&path)? {
             if hash == evidence.sha256 {
@@ -220,7 +223,7 @@ impl<'a> Publisher<'a> {
         let body = markdown.as_bytes();
         let expected = digest(body);
         let (target, period_label) = self.resolve_target_and_verify_staged(run, &expected)?;
-        let evidence = match period_label {
+        let report = match period_label {
             Some(_) => None,
             None => validate_staged_attachment(run, markdown, config)?,
         };
@@ -244,7 +247,9 @@ impl<'a> Publisher<'a> {
             ));
         }
         // Publish the attachment first; a visible summary must have usable evidence.
-        self.publish_attachment(&evidence, &target)?;
+        if let Some(personal) = &report {
+            self.publish_attachment(personal, &target)?;
+        }
         if !already_written {
             self.write_summary(run, &target, body, existing, now)?;
         }
@@ -252,7 +257,12 @@ impl<'a> Publisher<'a> {
             if already_written && output_hash(&target)? != run.expected_sha256 {
                 return Err(changed());
             }
-            self.store.mark_published(&run.run_id, &expected, now)?;
+            self.store.confirm_publication(
+                &run.run_id,
+                &expected,
+                now,
+                report.as_ref().map(|report| (run, report)),
+            )?;
         }
         Ok(target)
     }

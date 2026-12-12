@@ -9,12 +9,14 @@ use crate::{
         json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
         locking::ReportLock,
     },
+    reports::personal::PersonalReport,
     snapshots::SnapshotRef,
     types::{parse_date, snapshot_relative_path, RunContext, RunPhase},
     ReportError,
 };
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -26,14 +28,13 @@ pub struct StagedReport<'a> {
 }
 
 fn insert_sources(conn: &Connection, id: &str, sources: &[Value]) -> Result<(), ReportError> {
+    let mut insert = conn
+        .prepare("INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES (?,?,?)")?;
     for source in sources {
         let source_id = source["source_id"]
             .as_str()
             .ok_or_else(|| ReportError::new("SOURCE_INVALID", "来源缺少身份"))?;
-        conn.execute(
-            "INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES (?,?,?)",
-            params![id, source_id, source.to_string()],
-        )?;
+        insert.execute(params![id, source_id, source.to_string()])?;
     }
     Ok(())
 }
@@ -65,8 +66,7 @@ fn validate_report(context_json: &str, report: &Value, markdown: &str) -> Result
         ));
     }
     if matches!(report["schema_version"].as_u64(), Some(5 | 6)) {
-        let personal: crate::reports::personal::PersonalReport =
-            serde_json::from_value(report.clone())?;
+        let personal = PersonalReport::deserialize(report)?;
         personal.validate_output(markdown)?;
     }
     Ok(())
@@ -109,11 +109,22 @@ impl Store {
         verified_sha256: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
+        self.confirm_publication(id, verified_sha256, now, None)
+    }
+
+    pub(crate) fn confirm_publication(
+        &self,
+        id: &str,
+        verified_sha256: &str,
+        now: DateTime<Utc>,
+        checked: Option<(&RunRecord, &PersonalReport)>,
+    ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = read_run(&tx, id)?;
         if run.phase != RunPhase::DbCommitted
             || run.expected_sha256.as_deref() != Some(verified_sha256)
+            || checked.is_some_and(|(observed, _)| observed != &run)
         {
             return Err(ReportError::new(
                 "PUBLICATION_NOT_VERIFIED",
@@ -123,7 +134,7 @@ impl Store {
         if matches!(run.run_kind.as_str(), "weekly" | "monthly") {
             super::periods::mark_published(&tx, &run, now)?;
         } else {
-            mark_daily_published(&tx, &run, now)?;
+            mark_daily_published(&tx, &run, now, checked.map(|(_, report)| report))?;
         }
         tx.execute("UPDATE report_runs SET phase='published',status='succeeded',error_code=NULL,updated_at=?,finished_at=? WHERE run_id=?", params![timestamp(now),timestamp(now),id])?;
         tx.commit()?;
@@ -273,6 +284,7 @@ fn mark_daily_published(
     tx: &Connection,
     run: &RunRecord,
     now: DateTime<Utc>,
+    checked: Option<&PersonalReport>,
 ) -> Result<(), ReportError> {
     let id = &run.run_id;
     if daily_pointer(tx, &run.target_date)? != run.previous_run_id {
@@ -281,16 +293,28 @@ fn mark_daily_published(
             "正式版本在发布期间改变",
         ));
     }
-    let report = read_frozen_report_json(
-        run.report_json
-            .as_deref()
-            .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "缺少已提交正文"))?,
-    )?;
-    let version = report["schema_version"]
-        .as_i64()
-        .ok_or_else(|| ReportError::new("REPORT_SCHEMA_UNSUPPORTED", "报告格式无效"))?;
+    let raw = run
+        .report_json
+        .as_deref()
+        .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "缺少已提交正文"))?;
+    let saved;
+    let (version, kind) = if let Some(report) = checked {
+        (
+            i64::from(report.schema_version),
+            report.report_kind.as_str(),
+        )
+    } else {
+        saved = read_frozen_report_json(raw)?;
+        let version = saved["schema_version"]
+            .as_i64()
+            .ok_or_else(|| ReportError::new("REPORT_SCHEMA_UNSUPPORTED", "报告格式无效"))?;
+        (
+            version,
+            saved["report_kind"].as_str().unwrap_or("file_evidence"),
+        )
+    };
     tx.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,schema_version,report_kind,current_run_id) VALUES (?,'','','',?,?,?,?) ON CONFLICT(date) DO UPDATE SET completed_work='',work_summary='',next_plan='',raw_json=excluded.raw_json,schema_version=excluded.schema_version,report_kind=excluded.report_kind,current_run_id=excluded.current_run_id,updated_at=?",
-        params![run.target_date,run.report_json,version,report["report_kind"].as_str().unwrap_or("file_evidence"),id,timestamp(now)])?;
+        params![run.target_date,raw,version,kind,id,timestamp(now)])?;
     if run.regeneration_reason.is_some() {
         tx.execute("UPDATE report_runs SET status='cancelled',error_code='RUN_SUPERSEDED',updated_at=?,finished_at=? WHERE run_kind='report' AND scope_id=? AND target_date=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND run_id!=? AND created_at<=?", params![timestamp(now),timestamp(now),run.scope_id,run.target_date,id,run.created_at])?;
     }
@@ -479,6 +503,52 @@ impl Store {
 mod tests {
     use super::*;
     use crate::types::new_run_id;
+
+    #[test]
+    fn publication_reuses_only_the_exact_validated_database_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = new_run_id();
+        let context = RunContext::new(id.clone(), now, now.date_naive(), String::new()).unwrap();
+        store.start_scan(&context, true, None).unwrap();
+        let report = PersonalReport::from_selection(&context, "work", &Default::default());
+        let text = "已核对";
+        let sha = digest(text.as_bytes());
+        let db = store.connection().unwrap();
+        let raw = serde_json::to_string(&report).unwrap();
+        db.execute("UPDATE report_runs SET phase='db_committed',markdown=?,report_json=?,expected_sha256=? WHERE run_id=?",
+            params![text,raw,sha,id]).unwrap();
+        let observed = store.get(&id).unwrap();
+        let commit = || store.confirm_publication(&id, &sha, now, Some((&observed, &report)));
+        db.execute(
+            "UPDATE report_runs SET report_json='{}' WHERE run_id=?",
+            [&id],
+        )
+        .unwrap();
+        assert_eq!(commit().unwrap_err().code, "PUBLICATION_NOT_VERIFIED");
+        db.execute(
+            "UPDATE report_runs SET report_json=?,markdown='变更' WHERE run_id=?",
+            params![raw, id],
+        )
+        .unwrap();
+        assert_eq!(commit().unwrap_err().code, "PUBLICATION_NOT_VERIFIED");
+        assert!(store.current(&report.date).unwrap().is_none());
+        db.execute(
+            "UPDATE report_runs SET markdown=? WHERE run_id=?",
+            params![text, id],
+        )
+        .unwrap();
+        commit().unwrap();
+        let saved: (String, u32, String) = db
+            .query_one(
+                "SELECT raw_json,schema_version,report_kind FROM daily_reports WHERE date=?",
+                [&report.date],
+                |row| row.try_into(),
+            )
+            .unwrap();
+        assert_eq!(saved, (raw, report.schema_version, report.report_kind));
+    }
 
     #[test]
     fn scan_registration_is_atomic_and_public_creation_keeps_its_initial_phase() {
