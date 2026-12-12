@@ -112,7 +112,10 @@ impl PlannedStep {
         request_limit(llm, self.frozen_output_tokens()?)
     }
     pub fn check_capacity(&self, llm: &Llm) -> Result<(), ReportError> {
-        if self.bytes()?.len() > self.byte_limit(llm)? {
+        self.check_size(llm, self.bytes()?.len())
+    }
+    pub(super) fn check_size(&self, llm: &Llm, bytes: usize) -> Result<(), ReportError> {
+        if bytes > self.byte_limit(llm)? {
             return Err(request_too_large());
         }
         Ok(())

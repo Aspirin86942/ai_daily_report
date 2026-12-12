@@ -22,13 +22,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 impl PlannedStep {
     pub fn validate(&self, llm: &Llm) -> Result<(), ReportError> {
-        self.validate_identity(llm)?;
-        self.check_capacity(llm)
+        let (_, bytes) = self.checked(llm)?;
+        self.check_size(llm, bytes.len())
     }
     pub fn validate_identity(&self, llm: &Llm) -> Result<(), ReportError> {
         self.checked(llm).map(|_| ())
     }
-    pub(in crate::model) fn checked(&self, llm: &Llm) -> Result<FrozenStep<'_>, ReportError> {
+    pub(in crate::model) fn checked(
+        &self,
+        llm: &Llm,
+    ) -> Result<(FrozenStep<'_>, Vec<u8>), ReportError> {
         if !matches!(
             self.version,
             LEGACY_PLAN_VERSION | DETAILED_PLAN_VERSION | BOUNDED_PLAN_VERSION
@@ -47,16 +50,20 @@ impl PlannedStep {
         let tokens = self.frozen_output_tokens()?;
         let frozen = FrozenStep::read(self)?;
         let (prompt_hash, schema_hash, request) = frozen.request(llm, tokens)?;
-        if prompt_hash != self.prompt_sha256
-            || schema_hash != self.schema_sha256
-            || canonical_json(&request)? != self.bytes()?
-        {
-            return Err(ReportError::new(
+        let mismatch = || {
+            ReportError::new(
                 "MODEL_PLAN_IDENTITY_MISMATCH",
                 "模型计划与提示词、配置或输入不一致",
-            ));
+            )
+        };
+        if prompt_hash != self.prompt_sha256 || schema_hash != self.schema_sha256 {
+            return Err(mismatch());
         }
-        Ok(frozen)
+        let bytes = canonical_json(&request)?;
+        if bytes != self.bytes()? {
+            return Err(mismatch());
+        }
+        Ok((frozen, bytes))
     }
 }
 

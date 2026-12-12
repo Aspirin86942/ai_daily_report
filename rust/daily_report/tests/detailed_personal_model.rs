@@ -410,6 +410,59 @@ fn only_detailed_plans_reject_titles_longer_than_160_unicode_characters() {
 }
 
 #[test]
+fn request_capacity_uses_the_exact_frozen_bytes_only_for_new_sends() {
+    let ctx = context();
+    let full = selection(vec![notes("采购「A」\n报价为 ¥120，待审批。")]);
+    let mut config = llm();
+    let plan = prepare_detailed_scan(&config, &ctx, &full).unwrap();
+    let reply = Reply {
+        request: plan.bytes().unwrap(),
+        response: json!({"schema_version":5,"items":[item(&full.materials[0], "采购待审批")]}),
+        sent: AtomicUsize::new(0),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (store, snapshots) = prepared_stores(&dir, &ctx, &plan);
+    let execute = |llm: &Llm| {
+        let started = Instant::now();
+        ModelRunner {
+            store: &store,
+            snapshots: &snapshots,
+            transport: &reply,
+            llm,
+            allow_new_calls: true,
+            run_id: &ctx.run_id,
+            started_at: ctx.started_at,
+            started,
+            deadline: started + Duration::from_secs(60),
+        }
+        .execute(&plan)
+    };
+    config.max_request_utf8_bytes = reply.request.len() - 1;
+    assert_eq!(
+        plan.validate(&config).unwrap_err().code,
+        "MODEL_REQUEST_TOO_LARGE"
+    );
+    assert_eq!(
+        execute(&config).unwrap_err().code,
+        "MODEL_REQUEST_TOO_LARGE"
+    );
+    assert!(store.calls(&ctx.run_id).unwrap().is_empty());
+    assert_eq!(reply.sent.load(Ordering::Relaxed), 0);
+    config.max_request_utf8_bytes += 1;
+    plan.validate(&config).unwrap();
+    let sent = execute(&config).unwrap();
+    assert!(!sent.reused);
+    config.max_request_utf8_bytes -= 1;
+    let replay = execute(&config).unwrap();
+    assert!(replay.reused);
+    assert_eq!(sent.call_id, replay.call_id);
+    assert_eq!(reply.sent.load(Ordering::Relaxed), 1);
+    let calls = store.calls(&ctx.run_id).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["request_sha256"], digest(&reply.request));
+}
+
+#[test]
 fn lower_output_limit_replays_frozen_v6_and_v7_calls_and_bounds_new_sends() {
     let ctx = context();
     let full = selection(vec![notes("预算仍待审批。")]);

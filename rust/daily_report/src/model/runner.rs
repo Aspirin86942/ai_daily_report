@@ -130,7 +130,8 @@ impl ModelRunner<'_> {
         Ok(unknown)
     }
     pub fn execute(&self, root: &PlannedStep) -> Result<StepResult, ReportError> {
-        self.execute_frozen(&root.checked(self.llm)?)
+        let (frozen, bytes) = root.checked(self.llm)?;
+        self.execute_frozen(&frozen, bytes)
     }
 
     fn try_reuse_call(
@@ -220,7 +221,7 @@ impl ModelRunner<'_> {
                 "配置已改变且仍有未完成的模型步骤",
             ));
         }
-        step.check_capacity(self.llm)?;
+        step.check_size(self.llm, bytes.len())?;
         self.transport.prepare()?;
         let response_reservation = self.snapshots.reserve_response()?;
         let call_id = self.reserve_request(step, root_sha, identity, bytes)?;
@@ -302,12 +303,15 @@ impl ModelRunner<'_> {
         Ok(())
     }
 
-    fn execute_frozen(&self, frozen: &FrozenStep<'_>) -> Result<StepResult, ReportError> {
+    fn execute_frozen(
+        &self,
+        frozen: &FrozenStep<'_>,
+        bytes: Vec<u8>,
+    ) -> Result<StepResult, ReportError> {
         let step = frozen.plan;
         let run = self.store.get(self.run_id)?;
         let root_sha = step.identity()?;
         let unknown = self.check_history(step, &root_sha, &run.generation_id)?;
-        let bytes = step.bytes()?;
         let identity = request_identity(&run, &root_sha, &bytes)?;
         let mut invalid_retries = 0u32;
         let (output, call_id, reused) = loop {
@@ -422,8 +426,8 @@ pub fn generate(
     runner: &ModelRunner<'_>,
     plan: &PlannedStep,
 ) -> Result<PersonalOutput, ReportError> {
-    let frozen = plan.checked(runner.llm)?;
-    let output = runner.execute_frozen(&frozen)?.output;
+    let (frozen, bytes) = plan.checked(runner.llm)?;
+    let output = runner.execute_frozen(&frozen, bytes)?.output;
     let Some(cap) = frozen.needs_compaction(&output.items)? else {
         return Ok(output);
     };
