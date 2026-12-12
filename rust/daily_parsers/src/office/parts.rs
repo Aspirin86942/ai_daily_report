@@ -1,6 +1,8 @@
 use super::common::{check_time, ParseFailure, CONTENT_MISSING, INVALID_OFFICE};
 use quick_xml::events::{BytesStart, Event};
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -290,26 +292,6 @@ impl PartBudget {
         self.deadline -= (remaining / 5).min(Duration::from_millis(500));
     }
 
-    pub fn complete<R: Read + Seek>(
-        &mut self,
-        zip: &mut ZipArchive<R>,
-        name: &str,
-        limit: usize,
-    ) -> Option<Vec<u8>> {
-        let (xml, partial) = self.read(zip, name.trim_start_matches('/'), limit).ok()?;
-        (!partial).then_some(xml)
-    }
-
-    pub fn read<R: Read + Seek>(
-        &mut self,
-        zip: &mut ZipArchive<R>,
-        name: &str,
-        limit: usize,
-    ) -> Result<(Vec<u8>, bool), String> {
-        let index = resolve_zip_member(zip, name)?;
-        self.read_index(zip, index, limit)
-    }
-
     pub(super) fn read_index<R: Read + Seek>(
         &mut self,
         zip: &mut ZipArchive<R>,
@@ -324,7 +306,7 @@ impl PartBudget {
             .saturating_add(1024 * 1024);
         let ratio_limit = usize::try_from(ratio_limit).unwrap_or(usize::MAX);
         let allowance = self.remaining.min(limit).min(size).min(ratio_limit);
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(allowance);
         let mut chunk = [0; 16 * 1024];
         let mut read = |buffer: &mut [u8]| loop {
             match member.read(buffer) {
@@ -354,21 +336,53 @@ impl PartBudget {
     }
 }
 
-fn resolve_zip_member<R: Read + Seek>(
-    archive: &ZipArchive<R>,
-    requested: &str,
-) -> Result<usize, String> {
-    let mut matches = archive
-        .file_names()
-        .enumerate()
-        .filter(|(_, name)| name.eq_ignore_ascii_case(requested));
-    let (index, _) = matches
-        .next()
-        .ok_or_else(|| format!("ZIP entry {requested} missing"))?;
-    if matches.next().is_some() {
-        return Err(format!("ZIP entry {requested} has ambiguous case"));
+pub(super) fn member_indexes<R: Read + Seek>(
+    zip: &ZipArchive<R>,
+    key: fn(&str) -> String,
+) -> HashMap<String, Option<usize>> {
+    let mut indexes = HashMap::with_capacity(zip.len());
+    for (index, name) in zip.file_names().enumerate() {
+        indexes
+            .entry(key(name))
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(index));
     }
-    Ok(index)
+    indexes
+}
+
+pub(super) struct IndexedParts<'a, R> {
+    pub(super) zip: &'a mut ZipArchive<R>,
+    pub(super) indexes: HashMap<String, Option<usize>>,
+    pub budget: PartBudget,
+}
+
+impl<'a, R: Read + Seek> IndexedParts<'a, R> {
+    pub fn new(zip: &'a mut ZipArchive<R>, budget: PartBudget) -> Self {
+        let indexes = member_indexes(zip, str::to_ascii_lowercase);
+        Self {
+            zip,
+            indexes,
+            budget,
+        }
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.indexes.contains_key(&name.to_ascii_lowercase())
+    }
+
+    pub fn complete(&mut self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        let (xml, partial) = self.read(name.trim_start_matches('/'), limit).ok()?;
+        (!partial).then_some(xml)
+    }
+
+    pub fn read(&mut self, name: &str, limit: usize) -> Result<(Vec<u8>, bool), String> {
+        let index = self
+            .indexes
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| format!("ZIP entry {name} missing"))?
+            .ok_or_else(|| format!("ZIP entry {name} has ambiguous case"))?;
+        self.budget.read_index(self.zip, index, limit)
+    }
 }
 
 pub(super) fn validate_xml(
@@ -440,33 +454,55 @@ pub(super) fn validate_xml(
 }
 
 pub(super) fn attr_value(e: &BytesStart<'_>, local_name: &[u8]) -> Result<Option<String>, String> {
-    for attr in e.attributes().with_checks(false) {
-        let attr = attr.map_err(|error| format!("XML attribute error: {error}"))?;
-        if attr.key.local_name().as_ref() == local_name {
-            return attr
-                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, e.decoder())
-                .map(|value| Some(value.into_owned()))
-                .map_err(|error| format!("XML attribute decode error: {error}"));
-        }
-    }
-    Ok(None)
+    let [value] = attributes(e, [local_name], true)?;
+    Ok(value.map(Cow::into_owned))
 }
 
-pub(super) fn unescape_text(event: Event<'_>) -> Result<String, String> {
-    let (kind, decoded) = match &event {
-        Event::Text(text) => ("text", text.decode()),
-        Event::GeneralRef(reference) => ("reference", reference.decode()),
+pub(super) fn attributes<'a, const N: usize>(
+    e: &'a BytesStart<'_>,
+    names: [&[u8]; N],
+    local: bool,
+) -> Result<[Option<Cow<'a, str>>; N], String> {
+    let mut values = [const { None }; N];
+    for attr in e.attributes().with_checks(false) {
+        let attr = attr.map_err(|error| format!("XML attribute error: {error}"))?;
+        let key = if local {
+            attr.key.local_name().into_inner()
+        } else {
+            attr.key.as_ref()
+        };
+        if let Some(i) = names.iter().position(|name| *name == key) {
+            if values[i].is_none() {
+                values[i] = Some(
+                    attr.decoded_and_normalized_value(
+                        quick_xml::XmlVersion::Implicit1_0,
+                        e.decoder(),
+                    )
+                    .map_err(|error| format!("XML attribute decode error: {error}"))?,
+                );
+                if values.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+pub(super) fn unescape_text(event: Event<'_>) -> Result<Cow<'_, str>, String> {
+    let decoded = match &event {
+        Event::Text(text) => text.decode(),
+        Event::CData(text) => text.decode(),
+        Event::GeneralRef(reference) => reference.decode(),
         _ => unreachable!("text event"),
-    };
-    let decoded = decoded.map_err(|error| format!("XML {kind} decode error: {error}"))?;
-    let escaped = if matches!(event, Event::GeneralRef(_)) {
-        format!("&{decoded};").into()
-    } else {
-        decoded
-    };
-    quick_xml::escape::unescape(&escaped)
-        .map(|value| value.into_owned())
-        .map_err(|error| format!("XML {kind} unescape error: {error}"))
+    }
+    .map_err(|error| format!("XML text decode error: {error}"))?;
+    if !matches!(event, Event::GeneralRef(_)) {
+        return Ok(decoded);
+    }
+    quick_xml::escape::unescape(&format!("&{decoded};"))
+        .map(|value| Cow::Owned(value.into_owned()))
+        .map_err(|error| format!("XML reference unescape error: {error}"))
 }
 
 #[cfg(test)]
@@ -492,15 +528,37 @@ mod tests {
         let mut zip = open_package(zip, size).unwrap();
         let mut budget = PartBudget::new(Instant::now() + Duration::from_secs(5));
         budget.remaining = 32;
-        assert_eq!(
-            budget.read(&mut zip, "one.xml", 32).unwrap(),
-            (vec![b'x'; 24], false)
-        );
-        assert_eq!(
-            budget.read(&mut zip, "two.xml", 32).unwrap(),
-            (vec![b'x'; 8], true)
-        );
-        assert_eq!(budget.remaining, 0);
+        let mut parts = IndexedParts::new(&mut zip, budget);
+        assert_eq!(parts.read("one.xml", 32).unwrap(), (vec![b'x'; 24], false));
+        assert_eq!(parts.read("two.xml", 32).unwrap(), (vec![b'x'; 8], true));
+        assert_eq!(parts.budget.remaining, 0);
+    }
+
+    #[test]
+    fn indexed_parts_reject_only_ambiguous_members_without_charging_them() {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["xl/sheet.xml", "XL/Sheet.xml", "xl/other.xml"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"ok").unwrap();
+        }
+        let mut zip = ZipArchive::new(zip.finish().unwrap()).unwrap();
+        let mut budget = PartBudget::new(Instant::now() + Duration::from_secs(5));
+        budget.remaining = 2;
+        let mut parts = IndexedParts::new(&mut zip, budget);
+        assert!(parts.contains("XL/SHEET.XML"));
+        assert!(parts
+            .read("xl/sheet.xml", 2)
+            .unwrap_err()
+            .contains("ambiguous"));
+        assert!(parts
+            .read("xl\\other.xml", 2)
+            .unwrap_err()
+            .contains("missing"));
+        assert_eq!(parts.budget.remaining, 2);
+        assert_eq!(parts.complete("/XL/OTHER.XML", 2).unwrap(), b"ok");
+        assert_eq!(parts.budget.remaining, 0);
     }
 
     #[test]
@@ -552,11 +610,12 @@ mod tests {
         remaining.set(2);
         let mut budget = PartBudget::new(Instant::now() + Duration::from_secs(5));
         budget.remaining = content.len();
+        let mut parts = IndexedParts::new(&mut zip, budget);
         assert_eq!(
-            budget.read(&mut zip, "part.xml", content.len()).unwrap(),
+            parts.read("part.xml", content.len()).unwrap(),
             (content.to_vec(), false)
         );
-        assert_eq!((remaining.get(), budget.remaining), (0, 0));
+        assert_eq!((remaining.get(), parts.budget.remaining), (0, 0));
     }
 
     #[test]

@@ -200,12 +200,12 @@ impl OfficeInput<'_> {
         if signature.starts_with(b"PK") {
             let mut zip = parts::open_package(reader, size).map_err(|_| INVALID_OFFICE)?;
             let format = parts::detect_format(&zip)?;
-            let parts = PartBudget::new(select(format)?);
+            let parts = parts::IndexedParts::new(&mut zip, PartBudget::new(select(format)?));
             if format == ".xlsx" {
-                return xlsx::parse(parts, &mut zip, &self.spreadsheet_budget(false))
+                return xlsx::parse(parts, &self.spreadsheet_budget(false))
                     .map_err(|_| INVALID_OFFICE);
             }
-            return documents::parse(self, parts, format, &mut zip).map_err(|reason| {
+            return documents::parse(self, parts, format).map_err(|reason| {
                 let message = [
                     "Office XML event limit",
                     "Office XML token or nesting limit",

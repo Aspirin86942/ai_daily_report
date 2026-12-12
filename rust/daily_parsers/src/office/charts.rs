@@ -10,7 +10,6 @@ use quick_xml::name::ResolveResult;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 use std::time::Instant;
-use zip::read::ZipArchive;
 
 const CHART: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DRAWING: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -34,8 +33,7 @@ pub(super) fn may_have_chart(shapes: &[Shape]) -> bool {
 }
 
 pub(super) struct SlideCharts<'a, R> {
-    zip: &'a mut ZipArchive<R>,
-    parts: parts::PartBudget,
+    parts: parts::IndexedParts<'a, R>,
     presentation: PartName,
     links: Relationships,
 }
@@ -53,15 +51,10 @@ fn target(links: &Relationships, id: &str, kind: &str, source: &PartName) -> Opt
 }
 
 impl<'a, R: Read + Seek> SlideCharts<'a, R> {
-    pub fn open(
-        zip: &'a mut ZipArchive<R>,
-        presentation: PartName,
-        mut parts: parts::PartBudget,
-    ) -> Option<Self> {
-        let xml = parts.complete(zip, &presentation.rels_path(), 1024 * 1024)?;
+    pub fn open(presentation: PartName, mut parts: parts::IndexedParts<'a, R>) -> Option<Self> {
+        let xml = parts.complete(&presentation.rels_path(), 1024 * 1024)?;
         let links = Relationships::parse(&xml).ok()?;
         Some(Self {
-            zip,
             parts,
             presentation,
             links,
@@ -75,16 +68,12 @@ impl<'a, R: Read + Seek> SlideCharts<'a, R> {
         out: &mut AuditTextBuilder,
     ) -> Option<bool> {
         let slide = target(&self.links, slide_id, rel_types::SLIDE, &self.presentation)?;
-        let xml = self
-            .parts
-            .complete(self.zip, slide.as_str(), 4 * 1024 * 1024)?;
-        let refs = chart_frames(&xml, self.parts.deadline)?;
+        let xml = self.parts.complete(slide.as_str(), 4 * 1024 * 1024)?;
+        let refs = chart_frames(&xml, self.parts.budget.deadline)?;
         if refs.is_empty() {
             return Some(false);
         }
-        let xml = self
-            .parts
-            .complete(self.zip, &slide.rels_path(), 1024 * 1024)?;
+        let xml = self.parts.complete(&slide.rels_path(), 1024 * 1024)?;
         let links = Relationships::parse(&xml).ok()?;
         let mut limited = false;
         for (frame, id) in refs {
@@ -92,10 +81,7 @@ impl<'a, R: Read + Seek> SlideCharts<'a, R> {
                 limited = true;
                 continue;
             };
-            let Some(data) = self
-                .parts
-                .complete(self.zip, part.as_str(), 4 * 1024 * 1024)
-            else {
+            let Some(data) = self.parts.complete(part.as_str(), 4 * 1024 * 1024) else {
                 limited = true;
                 continue;
             };
@@ -106,7 +92,7 @@ impl<'a, R: Read + Seek> SlideCharts<'a, R> {
             }
             let range = SourceRange::new(SourceRangeUnit::Slide, number, number + 1, Some(label));
             out.read(range.clone());
-            limited |= render_chart(&data, self.parts.deadline, out, &range).unwrap_or(true);
+            limited |= render_chart(&data, self.parts.budget.deadline, out, &range).unwrap_or(true);
         }
         Some(limited)
     }
@@ -333,7 +319,7 @@ fn render_chart(
                 }
                 path.push(tag);
             }
-            ev @ (Event::Text(_) | Event::GeneralRef(_))
+            ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
                 if path
                     .last()
                     .is_some_and(|v| matches!(v.as_str(), "v" | "formatCode")) =>

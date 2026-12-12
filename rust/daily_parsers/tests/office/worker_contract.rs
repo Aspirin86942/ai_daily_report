@@ -936,6 +936,26 @@ fn content_types_main_part_fallback_preserves_captions_and_chart_ranges() {
 }
 
 #[test]
+fn cdata_keeps_chart_values_and_table_captions_attached_to_their_sources() {
+    let dir = tempdir().unwrap();
+    for (name, part, value, context) in [
+        ("delivery.pptx", "ppt/charts/chart1.xml", "7319", "第三期"),
+        ("scopes.docx", "word/document.xml", "表1 预算", "本期"),
+    ] {
+        let copy = dir.path().join(name);
+        edit_member(&rich_fixture(name), &copy, part, |xml| {
+            xml.replace(value, &format!("<![CDATA[{value}]]>"))
+        });
+        let parsed = parse(&rich_request(&copy, ParserBackend::RustOfficeOxideV2)).unwrap();
+        parsed.validate().unwrap();
+        assert!(
+            units(&parsed).any(|(s, r)| s.contains(value) && s.contains(context) && !r.is_empty()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn pptx_uses_point_indices_and_only_the_slide_internal_chart_relationship() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("points.pptx");
@@ -1002,6 +1022,311 @@ fn intrinsically_captioned_docx_rows_do_not_inherit_a_nearby_paragraph() {
         .unwrap();
     assert!(!text.contains("预算") && ranges.len() == 1);
     assert!(ranges[0].label.as_deref() == Some("Table 1"));
+}
+
+#[test]
+fn repeated_shared_values_charge_each_reference_and_skipped_items_keep_their_ids() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    let file = dir.path().join("shared.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+        let repeated = "<c t='s'><v>0</v></c>".repeat(32);
+        format!(
+            "<worksheet><sheetData>
+            <row r='1'><c><v>项目</v></c></row>
+            <row r='2'><c><v>over-budget</v></c>{repeated}</row>
+            <row r='3'><c><v>missing-label</v></c><c t='s'><v>1</v></c></row>
+            <row r='4'><c t='s'><v><![CDATA[2]]></v></c></row>
+        </sheetData></worksheet>"
+        )
+    });
+    let handle = File::options().read(true).write(true).open(&file).unwrap();
+    let mut zip = zip::ZipWriter::new_append(handle).unwrap();
+    zip.start_file(
+        "xl/sharedStrings.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    write!(
+        zip,
+        "<sst><si><t>{}</t></si><si><t>{}</t></si><si><t>尾部<![CDATA[证据]]></t></si></sst>",
+        "x".repeat(64 * 1024),
+        "y".repeat(129 * 1024)
+    )
+    .unwrap();
+    drop(zip.finish().unwrap());
+    let parsed = parse(&rich_request(&file, ParserBackend::RustXlsxBoundedV2)).unwrap();
+    parsed.validate().unwrap();
+    assert!(parsed.truncated);
+    assert!(!parsed.content.contains("over-budget") && !parsed.content.contains("missing-label"));
+    assert!(units(&parsed).any(|(text, ranges)| text.contains("尾部证据") && ranges[0].start == 4));
+    let read = parsed.evidence_audit.unwrap().read_ranges.unwrap();
+    assert_eq!(read.iter().map(|r| r.start).collect::<Vec<_>>(), [1, 4]);
+}
+
+#[test]
+fn mixed_shared_indices_skip_only_invalid_rows_and_preserve_positions() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    let file = dir.path().join("mixed.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+        "<worksheet><sheetData>
+        <row><c><v>项目</v></c><c><v>金额</v></c></row>
+        <row><c><v>甲</v></c><c><v>12</v></c></row>
+        <row><c><v>999</v></c><c t='s'><v>bad-id</v></c></row>
+        <row><c t='s'><v>18446744073709551616</v></c><c><v>999</v></c></row>
+        <row><c t='s'><v>7</v></c><c><v>999</v></c></row>
+        <row><c><v>乙</v></c><c><v>34</v></c></row>
+        </sheetData></worksheet>"
+            .into()
+    });
+    let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
+    let parsed = parse(&req).unwrap();
+    parsed.validate().unwrap();
+    assert!(parsed.truncated && !parsed.content.contains("999"));
+    assert!(parsed.content.contains("甲 | 12") && parsed.content.contains("乙 | 34"));
+    let read = parsed.evidence_audit.unwrap().read_ranges.unwrap();
+    assert_eq!(read.iter().map(|r| r.start).collect::<Vec<_>>(), [1, 2, 6]);
+    req.parser_limits.document_excerpt_max_chars = 1;
+    let limited = parse(&req).unwrap();
+    assert!(limited.truncated && limited.content.is_empty());
+    assert_eq!(limited.evidence_audit.unwrap().read_ranges.unwrap(), read);
+}
+
+fn preview_rows(rows: &str, cap: u64, max_rows: u64) -> daily_parsers::contract::ParseResult {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("base.xlsx");
+    let path = dir.path().join("sample.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &path, "xl/worksheets/sheet1.xml", |_| {
+        format!("<worksheet><sheetData>{rows}</sheetData></worksheet>")
+    });
+    let mut req = rich_request(&path, ParserBackend::RustXlsxBoundedV2);
+    req.parser_limits.excel_max_rows = max_rows;
+    req.parser_limits.document_excerpt_max_chars = cap;
+    let result = parse(&req).unwrap();
+    result.validate().unwrap();
+    result
+}
+
+#[test]
+fn worksheet_gap_stops_old_labels_until_the_next_header() {
+    let result = preview_rows(
+        "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>
+        <row><c><v>金额单位：万元</v></c></row>
+        <row><c><v>甲</v></c><c r='V3'><v>10</v></c></row>
+        <row><c><v>项目</v></c><c r='V4'><v>数量</v></c><c t='s'><v>7</v></c></row>
+        <row><c><v>合计</v></c><c r='V5'><v>88</v></c></row>
+        <row><c><v>项目</v></c><c r='V6'><v>数量</v></c></row>
+        <row><c><v>合计</v></c><c r='V7'><v>9</v></c></row>",
+        4096,
+        7,
+    );
+    assert!(result.truncated);
+    let (text, ranges) = units(&result).find(|(s, _)| s.contains("V5")).unwrap();
+    assert!(text.contains("88") && !text.contains("金额") && !text.contains("万元"));
+    assert!(ranges.iter().all(|r| r.start == 5));
+    assert!(units(&result).any(|(s, r)| s.contains("V7 数量 = 9") && r[1].start == 6));
+    assert!(result
+        .evidence_audit
+        .unwrap()
+        .read_ranges
+        .unwrap()
+        .iter()
+        .all(|r| r.start != 4));
+}
+
+#[test]
+fn worksheet_ambiguous_coordinates_isolate_both_copies_only() {
+    for conflict in [
+        "<row r='2'><c r='A2'><v>bad</v></c><c r='A2'><v>wrong</v></c></row>",
+        "<row r='2'><c><v>bad</v></c></row><row r='2'><c><v>wrong</v></c></row>",
+    ] {
+        let parsed = preview_rows(
+            &format!(
+                "<row><c><v>Name</v></c><c><v>Amount</v></c></row>{conflict}
+            <row r='3'><c><v>valid</v></c><c><v>42</v></c></row>"
+            ),
+            4096,
+            2,
+        );
+        assert!(parsed.truncated && parsed.content.contains("valid | 42"));
+        assert!(!parsed.content.contains("bad") && !parsed.content.contains("wrong"));
+        let read = parsed.evidence_audit.unwrap().read_ranges.unwrap();
+        assert_eq!(read.iter().map(|r| r.start).collect::<Vec<_>>(), [1, 3]);
+    }
+}
+
+#[test]
+fn worksheet_conflicting_relationship_only_excludes_its_sheet() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("base.xlsx");
+    let book = dir.path().join("book.xlsx");
+    let file = dir.path().join("conflict.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &book, "xl/workbook.xml", |xml| {
+        xml.replace(
+            "</sheets>",
+            "<sheet name='Good' sheetId='2' r:id='ok'/></sheets>",
+        )
+    });
+    edit_member(&book, &file, "xl/_rels/workbook.xml.rels", |xml| {
+        xml.replace(
+            "</Relationships>",
+            "<Relationship Id='rId1' Target='worksheets/other.xml'/>
+            <Relationship Id='ok' Target='worksheets/sheet1.xml'/></Relationships>",
+        )
+    });
+    let result = parse(&rich_request(&file, ParserBackend::RustXlsxBoundedV2)).unwrap();
+    assert!(result.truncated && result.content.contains("XLSX strict worker"));
+    let ranges = result.evidence_audit.unwrap().read_ranges.unwrap();
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].label.as_deref(), Some("Good"));
+}
+
+#[test]
+fn worksheet_first_label_exception_wins_the_last_available_space() {
+    let rows = "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>
+        <row><c><v>甲</v></c><c r='V2'><v>1</v></c></row>
+        <row><c><v>异常</v></c><c r='V3'><v>999</v></c></row>";
+    let expected = "# XLSX preview\n## Sheet: Data\nA1=项目 | V1=金额\nV3 金额 = 999（A3 异常）";
+    let result = preview_rows(rows, expected.chars().count() as u64, 3);
+    assert!(result.truncated);
+    assert_eq!(result.content, expected);
+    let (_, ranges) = units(&result).last().unwrap();
+    assert_eq!(
+        ranges
+            .iter()
+            .map(|r| (r.start, r.column_start.unwrap()))
+            .collect::<Vec<_>>(),
+        [(3, 22), (1, 22), (3, 1)]
+    );
+}
+
+#[test]
+fn worksheet_zip_normalization_keeps_document_aliases_unambiguous() {
+    let dir = tempdir().unwrap();
+    let original = rich_fixture("scopes.docx");
+    let backend = ParserBackend::RustOfficeOxideV2;
+    let expected = parse(&rich_request(&original, backend)).unwrap();
+    for name in ["other\\unused.xml", "/word/document.xml"] {
+        let path = dir.path().join("alias.docx");
+        fs::copy(&original, &path).unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        let mut package = zip::ZipWriter::new_append(file).unwrap();
+        package
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        package.write_all(b"<unused/>").unwrap();
+        drop(package.finish().unwrap());
+        let parsed = parse(&rich_request(&path, backend));
+        if name.starts_with('/') {
+            assert_eq!(parsed.unwrap_err().error_code, "PARSER_FAILED");
+        } else {
+            let actual = parsed.unwrap();
+            assert_eq!(actual.content, expected.content);
+            assert_eq!(actual.evidence_audit, expected.evidence_audit);
+        }
+    }
+}
+
+#[test]
+fn worksheet_last_exception_and_total_fit_both_output_limits() {
+    for col in ["B", "V"] {
+        let mut body = String::new();
+        for i in 1..=512 {
+            let label = match i {
+                1 => "项目",
+                511 => "异常",
+                512 => "合计",
+                _ => "甲",
+            };
+            let value = if i == 1 {
+                "金额".into()
+            } else {
+                i.to_string()
+            };
+            body.push_str(&format!(
+                "<row><c><v>{label}</v></c><c r='{col}{i}'><v>{value}</v></c></row>"
+            ));
+        }
+        for cap in [160, 60_000] {
+            let parsed = preview_rows(&body, cap, 512);
+            assert!(parsed.truncated && parsed.content.chars().count() <= cap as usize);
+            for (label, row) in [("异常", 511), ("合计", 512)] {
+                assert!(
+                    units(&parsed).any(|(s, r)| s.contains(label) && r[0].start == row),
+                    "{col} {cap} {label}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_exceptions_and_units_survive_summary_unit_pressure() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    let file = dir.path().join("pressure.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+        let mut xml = String::from(
+            "<worksheet><sheetData><row><c><v>金额单位：元</v></c></row>
+            <row><c><v>Name</v></c><c><v>Amount</v></c><c><v>状态</v></c></row>",
+        );
+        for i in 3..=500 {
+            let state = if i > 480 { "差异" } else { "正常" };
+            xml.push_str(&format!(
+                "<row><c><v>人{}</v></c><c><v>{i}</v></c><c><v>{state}</v></c></row>",
+                i % 20
+            ));
+        }
+        xml + "</sheetData></worksheet>"
+    });
+    let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
+    req.parser_limits.excel_max_rows = 500;
+    req.parser_limits.document_excerpt_max_chars = 60_000;
+    let parsed = parse(&req).unwrap();
+    parsed.validate().unwrap();
+    assert!(parsed.content.contains("金额单位：元") && parsed.content.contains("Name | Amount"));
+    assert_eq!(parsed.content.matches(" | 差异 |").count(), 20);
+    assert!(units(&parsed).any(|(s, r)| s.contains("人0 | 500 | 差异") && r[0].start == 500));
+    assert_eq!(parsed.content.matches(" | 正常 |").count(), 478);
+    assert!(parsed.content.contains("读取窗口统计"));
+    assert!(parsed.truncated);
+    let audit = parsed.evidence_audit.unwrap();
+    assert_eq!(audit.read_ranges.unwrap().len(), 500);
+    assert_eq!(
+        audit.content_units.unwrap().len(),
+        daily_parsers::contract::MAX_CONTENT_UNITS
+    );
+}
+
+#[test]
+fn invalid_shared_indices_and_impossible_implicit_rows_are_not_evidence() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    write_minimal_xlsx(&original);
+    for (index, rows) in [
+        "<row><c t='s'><v>bad-id</v></c></row>",
+        "<row><c t='s'><v>7</v></c></row>",
+        "<row><c t='s'><v>18446744073709551616</v></c></row>",
+        "<row r='1048576'><c><v>1</v></c></row><row><c><v>2</v></c></row>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = dir.path().join(format!("invalid{index}.xlsx"));
+        edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+            format!("<worksheet><sheetData>{rows}</sheetData></worksheet>")
+        });
+        let err = parse(&rich_request(&file, ParserBackend::RustXlsxBoundedV2)).unwrap_err();
+        assert_eq!(err.error_code, "PARSER_FAILED");
+        assert_eq!(err.backend.as_deref(), Some("rust_xlsx_bounded_v2"));
+        assert!(!err.retryable);
+    }
 }
 
 #[test]
@@ -1177,6 +1502,93 @@ fn wide_totals_keep_complete_fields_and_one_header_under_a_small_output_budget()
     assert!(parsed.truncated && parsed.content.chars().count() <= 640);
     assert_eq!(parsed.content.matches("W1=W金额").count(), 1);
     assert!(units(&parsed).any(|(s, r)| s.contains("B2 B金额 = 2") && r[0].column_start == Some(2)));
+}
+
+#[test]
+fn positioned_fields_honor_exact_unicode_cost_and_all_four_source_ranges() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    let file = dir.path().join("boundary.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+        "<worksheet><sheetData>
+            <row r='1'><c><v>金额单位：万元</v></c></row>
+            <row r='2'><c><v>项目</v></c><c r='XFD2'><v>实付金额</v></c></row>
+            <row r='1048576'><c><v>合计</v></c><c r='XFD1048576'><v>𠀀|42</v></c></row>
+        </sheetData></worksheet>"
+            .into()
+    });
+    let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
+    let expected = "# XLSX preview\n## Sheet: Data\nA1=金额单位：万元\nA2=项目 | XFD2=实付金额\nXFD1048576 实付金额 = 𠀀\\|42（A1048576 合计）（金额单位：万元）";
+    req.parser_limits.document_excerpt_max_chars = expected.chars().count() as u64;
+    let full = parse(&req).unwrap();
+    full.validate().unwrap();
+    assert_eq!(full.content, expected);
+    assert!(!full.truncated);
+    let (_, ranges) = units(&full).last().unwrap();
+    let positions = ranges
+        .iter()
+        .map(|r| {
+            assert_eq!(r.end, r.start + 1);
+            assert_eq!(r.label.as_deref(), Some("Data"));
+            assert_eq!(r.column_end, Some(r.column_start.unwrap() + 1));
+            (r.start, r.column_start.unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions,
+        [(1048576, 16384), (2, 16384), (1048576, 1), (1, 1)]
+    );
+
+    req.parser_limits.document_excerpt_max_chars -= 1;
+    let limited = parse(&req).unwrap();
+    limited.validate().unwrap();
+    assert!(limited.truncated && limited.content.is_empty());
+    assert_eq!(
+        limited.evidence_audit.unwrap().read_ranges,
+        full.evidence_audit.unwrap().read_ranges
+    );
+}
+
+#[test]
+fn aligned_notes_override_ambiguous_scopes_and_expire_at_the_next_header() {
+    let dir = tempdir().unwrap();
+    let original = dir.path().join("original.xlsx");
+    let file = dir.path().join("aligned.xlsx");
+    write_minimal_xlsx(&original);
+    edit_member(&original, &file, "xl/worksheets/sheet1.xml", |_| {
+        "<worksheet><sheetData>
+            <row r='1'><c><v>项目</v></c><c r='V1'><v>实付金额</v></c>
+                <c r='W1'><v>余额</v></c><c r='X1'><v>数量（台）</v></c><c r='Y1'><v>数量</v></c></row>
+            <row r='2'><c><v>金额单位：美元</v></c><c r='V2'><v>金额单位：万元</v></c>
+                <c r='X2'><v>单位：箱</v></c><c r='Y2'><v>单位：件</v></c></row>
+            <row r='3'><c><v>合计</v></c><c r='V3'><v>80</v></c><c><v>60</v></c>
+                <c><v>2</v></c><c><v>3</v></c></row>
+            <row r='4'><c><v>项目</v></c><c r='V4'><v>金额</v></c></row>
+            <row r='5'><c><v>合计</v></c><c r='V5'><v>99</v></c></row>
+        </sheetData></worksheet>".into()
+    });
+    let parsed = parse(&rich_request(&file, ParserBackend::RustXlsxBoundedV2)).unwrap();
+    parsed.validate().unwrap();
+    for (prefix, expected) in [
+        ("V3 ", Some(("金额单位：万元", 22))),
+        ("W3 ", None),
+        ("X3 ", None),
+        ("Y3 ", Some(("单位：件", 25))),
+        ("V5 ", None),
+    ] {
+        let (line, ranges) = units(&parsed).find(|(s, _)| s.starts_with(prefix)).unwrap();
+        let unit = ranges.iter().find(|range| range.start == 2);
+        assert_eq!(
+            unit.and_then(|r| r.column_start),
+            expected.map(|(_, col)| col)
+        );
+        if let Some((note, _)) = expected {
+            assert!(line.contains(note), "{line}");
+        } else {
+            assert!(!line.contains("单位"), "{line}");
+        }
+    }
 }
 
 #[test]

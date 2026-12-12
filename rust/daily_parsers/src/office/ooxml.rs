@@ -1,4 +1,4 @@
-use super::parts::{attr_value, validate_xml, PartBudget};
+use super::parts::{attr_value, member_indexes, validate_xml, IndexedParts, PartBudget};
 use office_oxide::core::{
     content_types::ContentTypes,
     opc::PartName,
@@ -78,22 +78,19 @@ pub(super) fn validate_main_type(xml: &[u8], main: &str, expected: &str) -> Resu
 // Media bytes are unused by both Markdown projections. The relationships and
 // drawing markup still carry image descriptions and their source positions.
 pub(super) fn bounded_document<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
-    budget: &mut PartBudget,
+    parts: &mut IndexedParts<'_, R>,
     word: bool,
     include_notes: bool,
 ) -> Result<(Cursor<Vec<u8>>, PartName), String> {
-    let mut indexes = HashMap::new();
-    for (index, name) in zip.file_names().enumerate() {
-        indexes
-            .entry(part_key(name))
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(index));
-    }
+    let aliases = parts
+        .indexes
+        .keys()
+        .any(|s| s.starts_with('/') || s.contains('\\'))
+        .then(|| member_indexes(parts.zip, part_key));
     let mut package = TextPackage {
-        zip,
-        budget,
-        indexes,
+        zip: parts.zip,
+        budget: &mut parts.budget,
+        indexes: aliases.as_ref().unwrap_or(&parts.indexes),
         copied: HashSet::new(),
         writer: ZipWriter::new(Cursor::new(Vec::new())),
         events_left: 160_000,
@@ -160,7 +157,7 @@ fn part_key(name: &str) -> String {
 struct TextPackage<'a, R> {
     zip: &'a mut ZipArchive<R>,
     budget: &'a mut PartBudget,
-    indexes: HashMap<String, Option<usize>>,
+    indexes: &'a HashMap<String, Option<usize>>,
     copied: HashSet<usize>,
     writer: ZipWriter<Cursor<Vec<u8>>>,
     events_left: usize,

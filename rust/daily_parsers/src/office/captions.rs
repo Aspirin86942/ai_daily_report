@@ -5,7 +5,6 @@ use quick_xml::events::Event;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::time::Instant;
-use zip::read::ZipArchive;
 
 const MAX_CAPTION_DEPTH: usize = 128;
 
@@ -82,12 +81,11 @@ fn global_table_number(text: &str) -> Option<usize> {
 // Match the same top-level block sequence as office_oxide. Ambiguous adjacency and
 // a different block sequence cannot supply an attributed table caption.
 pub(super) fn read<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
     main: &str,
     doc: &DocxDocument,
-    parts: &mut parts::PartBudget,
+    mut parts: parts::IndexedParts<'_, R>,
 ) -> Option<(BTreeMap<usize, Caption>, bool)> {
-    let xml = parts.complete(zip, main, 8 * 1024 * 1024)?;
+    let xml = parts.complete(main, 8 * 1024 * 1024)?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     reader.config_mut().trim_text(false);
     let mut stack = Vec::new();
@@ -100,7 +98,7 @@ pub(super) fn read<R: Read + Seek>(
     let mut block_depth = None;
     let mut paragraph = false;
     loop {
-        if Instant::now() >= parts.deadline {
+        if Instant::now() >= parts.budget.deadline {
             return None;
         }
         match reader.read_event().ok()? {
@@ -144,8 +142,9 @@ pub(super) fn read<R: Read + Seek>(
                     stack.push(tag.to_vec());
                 }
             }
-            Event::Text(_) | Event::GeneralRef(_) if block_depth.is_none() => {}
-            ev @ (Event::Text(_) | Event::GeneralRef(_)) if paragraph => {
+            ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
+                if paragraph && block_depth.is_some() =>
+            {
                 let tag = stack.last()?.as_slice();
                 if matches!(tag, b"t" | b"instrText")
                     && !stack

@@ -8,24 +8,22 @@ use office_oxide::{core::opc::PartName, docx::BlockElement};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 use std::time::Instant;
-use zip::ZipArchive;
 
 pub(super) fn parse<R: Read + Seek>(
     request: &OfficeInput<'_>,
-    mut parts: parts::PartBudget,
+    mut parts: parts::IndexedParts<'_, R>,
     format: &str,
-    zip: &mut ZipArchive<R>,
 ) -> Result<OfficeContent, String> {
     let word = format == ".docx";
     let (package, main) =
-        ooxml::bounded_document(zip, &mut parts, word, request.limits.pptx_include_notes)?;
+        ooxml::bounded_document(&mut parts, word, request.limits.pptx_include_notes)?;
     // The stored XML makes the native reader charge its decoded bytes on
     // repeated visits to a part.
     let reader = parts::CheckedReader::new(package, request.deadline);
     if word {
-        parse_docx(request, reader, main, parts, zip)
+        parse_docx(request, reader, main, parts)
     } else {
-        parse_pptx(request, reader, main, parts, zip)
+        parse_pptx(request, reader, main, parts)
     }
 }
 
@@ -37,11 +35,10 @@ fn parse_docx<R: Read + Seek>(
     request: &OfficeInput<'_>,
     reader: impl Read + Seek,
     main: PartName,
-    mut parts: parts::PartBudget,
-    zip: &mut ZipArchive<R>,
+    parts: parts::IndexedParts<'_, R>,
 ) -> Result<OfficeContent, String> {
     let limits = request.limits;
-    let deadline = parts.deadline;
+    let deadline = parts.budget.deadline;
     let mut builder = request.builder(".docx");
     let mut docx =
         office_oxide::docx::DocxDocument::from_reader(reader).map_err(|error| error.to_string())?;
@@ -55,8 +52,8 @@ fn parse_docx<R: Read + Seek>(
         .iter()
         .any(|e| matches!(e, BlockElement::Table(_)))
     {
-        let (captions, incomplete) = captions::read(zip, main.as_str(), &docx, &mut parts)
-            .unwrap_or_else(|| (BTreeMap::new(), true));
+        let (captions, incomplete) =
+            captions::read(main.as_str(), &docx, parts).unwrap_or_else(|| (BTreeMap::new(), true));
         bounded |= incomplete;
         captions
     } else {
@@ -139,7 +136,7 @@ fn parse_docx<R: Read + Seek>(
                         .take(limits.docx_table_max_cols as usize)
                         .map(|cell| {
                             docx.body.elements = cell.content;
-                            escape_markdown_cell(&docx.to_markdown())
+                            escape_markdown_cell(docx.to_markdown())
                         })
                         .collect();
                     if !cells.iter().any(|cell| !cell.is_empty()) {
@@ -173,11 +170,10 @@ fn parse_pptx<R: Read + Seek>(
     request: &OfficeInput<'_>,
     reader: impl Read + Seek,
     main: PartName,
-    parts: parts::PartBudget,
-    zip: &mut ZipArchive<R>,
+    parts: parts::IndexedParts<'_, R>,
 ) -> Result<OfficeContent, String> {
     let limits = request.limits;
-    let deadline = parts.deadline;
+    let deadline = parts.budget.deadline;
     let mut builder = request.builder(".pptx");
     let include_notes = limits.pptx_include_notes;
     let slide_scope = if include_notes {
@@ -193,7 +189,7 @@ fn parse_pptx<R: Read + Seek>(
         .iter()
         .take(limits.pptx_max_slides as usize)
         .any(|s| charts::may_have_chart(&s.shapes))
-        .then(|| charts::SlideCharts::open(zip, main, parts))
+        .then(|| charts::SlideCharts::open(main, parts))
         .flatten();
     if !include_notes {
         for slide in pptx.slides.iter_mut().take(limits.pptx_max_slides as usize) {

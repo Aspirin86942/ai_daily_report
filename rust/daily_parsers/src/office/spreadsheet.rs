@@ -35,7 +35,7 @@ pub(super) fn render_selection(
         directory.push_str("工作表目录");
         let cap = (budget.max_chars / 8).min(2048);
         for (index, name) in names.iter().enumerate() {
-            let entry = format!("  [{}] {}", index + 1, escape_markdown_cell(name));
+            let entry = format!("  [{}] {}", index + 1, escape_markdown_cell(name.clone()));
             if directory.chars().count() + entry.chars().count() > cap {
                 directory.push('…');
                 break;
@@ -43,6 +43,6 @@ pub(super) fn render_selection(
             directory.push_str(&entry);
         }
     }
-    let (text, audit, limited) = render_workbook(&sheets, budget, format, &directory);
+    let (text, audit, limited) = render_workbook(sheets, budget, format, &directory);
     (text, audit, limited || truncated)
 }

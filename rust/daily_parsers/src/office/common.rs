@@ -61,10 +61,13 @@ pub(super) fn check_time(deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn escape_markdown_cell(value: &str) -> String {
-    value
-        .replace(['\r', '\n'], " ")
-        .replace('|', "\\|")
-        .trim()
-        .to_string()
+pub(super) fn escape_markdown_cell(value: String) -> String {
+    let trimmed = value.trim();
+    if trimmed.contains(['\r', '\n', '|']) {
+        trimmed.replace(['\r', '\n'], " ").replace('|', "\\|")
+    } else if trimmed.len() != value.len() {
+        trimmed.to_owned()
+    } else {
+        value
+    }
 }
