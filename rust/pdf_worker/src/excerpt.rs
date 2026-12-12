@@ -268,6 +268,7 @@ fn safe_preview(line: &str, max_chars: usize) -> Option<&str> {
         return None;
     }
     let prefix = &line[..cut];
+    let first_letter = prefix.find(char::is_alphabetic).unwrap_or(cut);
     let sentence_end = prefix
         .char_indices()
         .filter_map(|(i, c)| {
@@ -275,18 +276,21 @@ fn safe_preview(line: &str, max_chars: usize) -> Option<&str> {
             let complete = match c {
                 '。' | '！' | '？' | '；' | ';' => true,
                 '!' | '?' => line[end..].starts_with(char::is_whitespace),
-                '.' if line[end..].starts_with(char::is_whitespace) => {
+                '.' if i > first_letter && line[end..].starts_with(char::is_whitespace) => {
                     // Avoid dotted abbreviations, numbered list prefixes and decimal separators.
                     line[..i]
                         .split_whitespace()
                         .next_back()
                         .is_some_and(|word| {
                             if word.chars().any(char::is_numeric) {
-                                let next =
-                                    line[end..].split_whitespace().next().unwrap_or_default();
-                                line[..i - word.len()].chars().any(char::is_alphabetic)
-                                    && next.starts_with(char::is_uppercase)
-                                    && next.chars().any(char::is_lowercase)
+                                prefix
+                                    .get(..i - word.len())
+                                    .is_some_and(|before| first_letter < before.len())
+                                    && line[end..]
+                                        .split_whitespace()
+                                        .next()
+                                        .filter(|next| next.starts_with(char::is_uppercase))
+                                        .is_some_and(|next| next.chars().any(char::is_lowercase))
                             } else {
                                 word.chars().last().is_some_and(char::is_alphabetic)
                                     && word.chars().count() > 3
@@ -372,6 +376,28 @@ mod tests {
         assert_eq!(safe_preview("Quarterly financial review", 5), Some("Quart"));
         assert_eq!(safe_preview("12345 kg", 5), None);
         assert_eq!(safe_preview("Freight\t12345 USD", 13), None);
+    }
+
+    #[test]
+    fn numeric_periods_preserve_utf8_boundaries_and_sentence_fallback() {
+        for (line, expected) in [
+            ("甲1 . Next", None),
+            ("前文。甲1 . Next", Some("前文。")),
+            ("Paid 甲1 . Next", Some("Paid")),
+            ("甲 1. Next", Some("甲 1.")),
+            ("A1 . Next", Some("A1 .")),
+            ("1. Next", None),
+        ] {
+            let cut = line.strip_suffix(" Next").unwrap().chars().count();
+            assert_eq!(safe_preview(line, cut), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn oversized_numbered_line_never_publishes_a_partial_claim() {
+        let parsed = read_pages(1, &[1], 60_000, |_| Ok("1. ".repeat(20_001))).unwrap();
+        assert!(parsed.truncated && parsed.pages[0].truncated);
+        assert!(parsed.pages[0].text.is_empty());
     }
 
     #[test]
