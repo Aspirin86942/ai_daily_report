@@ -237,17 +237,14 @@ pub(crate) fn run_phase(conn: &Connection, run_id: &str) -> String {
     .unwrap_or_else(|_| "unknown".into())
 }
 
-pub(crate) fn personal_recovery_candidates(
-    conn: &Connection,
-    scope: &str,
-) -> Result<Vec<PersonalRecoveryCandidateRow>, ReportError> {
+fn recovery_statement(conn: &Connection) -> rusqlite::Result<Statement<'_>> {
     let personal = personal_run_predicate();
     let sql = format!(
         "SELECT r.target_date,r.run_id,r.report_json,r.error_code,
          (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date)
          FROM report_runs r WHERE r.scope_id=?1 AND r.run_kind='report'
          AND {personal}
-         AND (EXISTS(SELECT 1 FROM daily_reports d WHERE d.current_run_id=r.run_id)
+         AND (r.run_id IN (SELECT current_run_id FROM daily_reports)
            OR (NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date)
              AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED'
              AND NOT EXISTS(SELECT 1 FROM report_runs n WHERE n.scope_id=r.scope_id
@@ -255,17 +252,26 @@ pub(crate) fn personal_recovery_candidates(
                  AND (n.created_at>r.created_at OR (n.created_at=r.created_at AND n.rowid>r.rowid)))))
          ORDER BY r.target_date,r.run_id"
     );
-    let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map([scope], |r| {
-        Ok(PersonalRecoveryCandidateRow {
-            target_date: r.get(0)?,
-            run_id: r.get(1)?,
-            report_json: r.get(2)?,
-            error_code: r.get(3)?,
-            calls_budget_json: r.get(4)?,
-        })
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    conn.prepare(&sql)
+}
+
+pub(crate) fn visit_personal_recovery_candidates(
+    conn: &Connection,
+    scope: &str,
+    mut visit: impl FnMut(PersonalRecoveryCandidateRow) -> Result<(), ReportError>,
+) -> Result<(), ReportError> {
+    let mut statement = recovery_statement(conn)?;
+    let mut rows = statement.query([scope])?;
+    while let Some(row) = rows.next()? {
+        visit(PersonalRecoveryCandidateRow {
+            target_date: row.get(0)?,
+            run_id: row.get(1)?,
+            report_json: row.get(2)?,
+            error_code: row.get(3)?,
+            calls_budget_json: row.get(4)?,
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn personal_failure_summaries(
@@ -520,5 +526,85 @@ impl Store {
         request_fingerprint: &str,
     ) -> Result<Option<Value>, ReportError> {
         Ok(query(&self.connection()?, "SELECT * FROM report_model_calls WHERE generation_id=? AND request_fingerprint=? AND status='succeeded' ORDER BY call_id DESC LIMIT 1", params![generation_id,request_fingerprint])?.into_iter().next())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::{store::SCHEMA, types::DEFAULT_SCOPE_ID};
+    use rusqlite::StatementStatus;
+
+    fn history(days: i32) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "WITH RECURSIVE dates(day) AS (VALUES(1) UNION ALL SELECT day+1 FROM dates WHERE day<?)
+             INSERT INTO report_runs(run_id,scope_id,target_date,timezone,context_json,config_fingerprint,
+                 generation_id,phase,status,created_at,updated_at)
+             SELECT printf('%032x',day),'personal_work',date('2020-01-01','+'||day||' days'),'Asia/Shanghai',
+                 '{}','config',day,'published','succeeded','2025-01-01','2025-01-01' FROM dates",
+            [days],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO report_metadata SELECT ?1||run_id,?2 FROM report_runs",
+            params![PERSONAL_RUN_PREFIX, PERSONAL_RUN_MARKER],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id)
+             SELECT target_date,'','','','{}',run_id FROM report_runs",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn recovery_does_not_rescan_every_publication_per_run() {
+        let days = 256;
+        let conn = history(days);
+        let mut statement = recovery_statement(&conn).unwrap();
+        let count = statement
+            .query_map([DEFAULT_SCOPE_ID], |_| Ok(()))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .len();
+        assert_eq!(count, days as usize);
+        let scanned = statement.get_status(StatementStatus::FullscanStep);
+        println!("{scanned} full scan steps for {days} dates");
+        assert!(
+            scanned <= 4 * days,
+            "{scanned} full scan steps for {days} dates"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_current_pointers_and_the_latest_unpublished_attempt() {
+        let conn = history(5);
+        conn.execute_batch(
+            "UPDATE daily_reports SET current_run_id=NULL WHERE date='2020-01-02';
+             UPDATE daily_reports SET current_run_id=printf('%032x',3) WHERE date='2020-01-03';
+             DELETE FROM daily_reports WHERE date IN ('2020-01-05','2020-01-06');
+             UPDATE report_runs SET target_date='2020-01-05',status='failed',phase='generating'
+                WHERE target_date='2020-01-06';",
+        )
+        .unwrap();
+        let ids = || {
+            let mut statement = recovery_statement(&conn).unwrap();
+            let rows = statement
+                .query_map([DEFAULT_SCOPE_ID], |row| row.get::<_, String>(1))
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(ids(), [format!("{:032x}", 3), format!("{:032x}", 5)]);
+        conn.execute(
+            "UPDATE report_runs SET error_code='RUN_SUPERSEDED' WHERE run_id=printf('%032x',5)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(ids(), [format!("{:032x}", 3)]);
     }
 }

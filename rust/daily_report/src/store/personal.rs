@@ -582,14 +582,22 @@ mod tests {
 
     #[test]
     fn recovery_candidates_require_the_supported_personal_marker() {
-        use crate::store::queries::personal_recovery_candidates;
+        use crate::store::queries::visit_personal_recovery_candidates;
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();
         let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
         let id = historical_run(&store, now, &timestamp(now));
         let conn = store.connection().unwrap();
-        let candidates = || personal_recovery_candidates(&conn, DEFAULT_SCOPE_ID).unwrap();
-        assert_eq!(candidates()[0].run_id, id);
+        let candidates = || {
+            let mut ids = Vec::new();
+            visit_personal_recovery_candidates(&conn, DEFAULT_SCOPE_ID, |row| {
+                ids.push(row.run_id);
+                Ok(())
+            })
+            .unwrap();
+            ids
+        };
+        assert_eq!(candidates(), std::slice::from_ref(&id));
         conn.execute(
             "UPDATE report_metadata SET value='4' WHERE key=?",
             [personal_run_key(&id)],

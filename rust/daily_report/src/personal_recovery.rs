@@ -2,7 +2,7 @@
 use crate::{
     processing_cache::RETENTION_DAYS,
     store::queries::{
-        parse_personal_calls_used, personal_failure_summaries, personal_recovery_candidates,
+        parse_personal_calls_used, personal_failure_summaries, visit_personal_recovery_candidates,
     },
     types, ReportError,
 };
@@ -161,9 +161,8 @@ pub fn issues(
     now: DateTime<Utc>,
 ) -> Result<Vec<Issue>, ReportError> {
     let today = now.with_timezone(&types::shanghai()).date_naive();
-    let rows = personal_recovery_candidates(conn, scope)?;
     let mut result = Vec::new();
-    for row in rows {
+    visit_personal_recovery_candidates(conn, scope, |row| {
         let target_date = types::parse_date(&row.target_date)
             .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报日期无效"))?;
         let report = row
@@ -186,7 +185,7 @@ pub fn issues(
             )
         };
         if reason_codes.is_empty() {
-            continue;
+            return Ok(());
         }
         let calls_used =
             parse_personal_calls_used(row.calls_budget_json.as_deref(), "历史调用计数无效")?;
@@ -199,7 +198,8 @@ pub fn issues(
             material_window_open: target_date < today
                 && target_date >= today - chrono::Duration::days(RETENTION_DAYS),
         });
-    }
+        Ok(())
+    })?;
     // Detailed failed runs expire; their compact daily summary must retain the alert.
     for row in personal_failure_summaries(conn, scope)? {
         let summary: Value = serde_json::from_str(&row)?;
