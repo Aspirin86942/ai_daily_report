@@ -31,7 +31,7 @@ fn scheduled_log_records_kind_run_date_phase_and_duration() {
         .unwrap();
     let started = Instant::now();
     let ok = Ok(
-        json!({"run_id":context.run_id,"target_date":"2026-10-16","action":"generated","quality":"partial"}),
+        json!({"run_id":context.run_id,"target_date":"2026-10-16","action":"generated","quality":"partial","model_calls":1,"new_model_calls":0}),
     );
     append_scheduled_log(
         &config,
@@ -75,6 +75,8 @@ fn scheduled_log_records_kind_run_date_phase_and_duration() {
         .expect("缺少成功调度日志");
     assert_eq!(success["kind"], "daily");
     assert_eq!(success["target_date"], "2026-10-16");
+    assert_eq!(success["model_calls"], 1);
+    assert_eq!(success["new_model_calls"], 0);
     assert!(success["duration_ms"].as_u64().is_some());
     let failed = events
         .iter()

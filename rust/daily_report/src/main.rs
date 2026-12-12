@@ -4,7 +4,7 @@ use ai_daily_report::{
     config::AppConfig,
     health,
     operations::{self, append_scheduled_log, rollback},
-    run::{repair_output, run_report, App},
+    run::{personal::LogContext, repair_output, App},
     types::new_run_id,
     ReportError,
 };
@@ -193,26 +193,34 @@ fn execute_daily(
 ) -> Result<i32, ReportError> {
     let scheduled = args.scheduled;
     let run_id = new_run_id();
+    let mut active = LogContext::default();
     let mut target_date = None;
     let result = (|| {
         let request =
             Command::Daily(args).report_request(config, now, run_id.clone(), String::new())?;
         target_date = Some(request.context.target_date.to_string());
         let app = App::open_started(config.clone(), now, started)?;
-        Ok(serde_json::to_value(run_report(request, &app)?)?)
+        let outcome = active.run_report(request, &app)?;
+        let mut data = serde_json::to_value(&outcome)?;
+        if scheduled {
+            data["new_model_calls"] =
+                (outcome.model_calls.saturating_sub(active.prior_model_calls)).into();
+        }
+        Ok(data)
     })();
     let log = if scheduled {
         append_scheduled_log(
             config,
             "daily",
             started.elapsed().as_millis() as u64,
-            Some(&run_id),
+            Some(active.run_id.as_deref().unwrap_or(&run_id)),
             target_date.as_deref(),
             &result,
         )
     } else {
         Ok(())
     };
+    drop(active);
     let status = match result {
         Ok(mut value) => {
             if let (Some(map), Err(error)) = (value.as_object_mut(), &log) {

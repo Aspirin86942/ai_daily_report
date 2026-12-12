@@ -783,6 +783,96 @@ fn pdf_negative_results_match_fresh_scan_cache_and_snapshot_replay() {
 }
 
 #[test]
+fn interrupted_replacement_only_finishes_the_installed_authorized_report() {
+    let f = Fixture::new();
+    let old = run_daily(f.request(), &f.app).unwrap();
+    f.file("receipt.md", "收款120元。", utc_window(f.day).unwrap().0);
+    let mut request = f.request();
+    request.scheduled = false;
+    request.regeneration_reason = Some("更正收款记录".into());
+    let new = run_daily(request, &f.app).unwrap();
+    assert_ne!(old.markdown, new.markdown);
+    let store = &f.app.store;
+    let path = new.output_path.unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute("UPDATE daily_reports SET current_run_id=?1,raw_json=(SELECT report_json FROM report_runs WHERE run_id=?1) WHERE current_run_id=?2",
+        [&old.run_id, &new.run_id]).unwrap();
+    conn.execute("UPDATE report_runs SET phase='db_committed',status='running',finished_at=NULL WHERE run_id=?", [&new.run_id]).unwrap();
+    let current = || store.current(&old.target_date).unwrap().unwrap().run_id;
+    let run = || run_daily(f.request(), &f.app);
+    fs::write(&path, &old.markdown).unwrap();
+    let staged = store.get(&new.run_id).unwrap();
+    let set_body = |source: &ai_daily_report::store::RunRecord| {
+        conn.execute("UPDATE report_runs SET markdown=?,report_json=?,expected_sha256=?,quality=? WHERE run_id=?",
+            rusqlite::params![source.markdown,source.report_json,source.expected_sha256,source.quality,new.run_id]).unwrap();
+    };
+    set_body(&store.get(&old.run_id).unwrap());
+    assert_eq!(run().unwrap().run_id, old.run_id);
+    assert_eq!(current(), old.run_id);
+    set_body(&staged);
+    assert_eq!(run().unwrap().run_id, old.run_id);
+    assert_eq!(fs::read_to_string(&path).unwrap(), old.markdown);
+    fs::write(&path, "external").unwrap();
+    assert_eq!(run().unwrap_err().code, "OUTPUT_CONFLICT");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    fs::write(&path, &new.markdown).unwrap();
+    let settings = f.app.config.config_dir.join("settings.yaml");
+    let original = fs::read(&settings).unwrap();
+    let mut restricted: Value = serde_json::from_slice(&original).unwrap();
+    restricted["scanner"]["ignored_patterns"] = json!(["receipt.md"]);
+    fs::write(&settings, restricted.to_string()).unwrap();
+    assert_eq!(run().unwrap_err().code, "ARCHIVE_MODEL_PERMISSION_DENIED");
+    assert_eq!(current(), old.run_id);
+    let failed = store.get(&new.run_id).unwrap();
+    assert_eq!(failed.phase, ai_daily_report::types::RunPhase::DbCommitted);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("ARCHIVE_MODEL_PERMISSION_DENIED")
+    );
+    assert_eq!(json!(failed.status), "failed");
+    assert!(failed.finished_at.is_some());
+    fs::write(&settings, original).unwrap();
+    let report: PersonalReport =
+        serde_json::from_str(staged.report_json.as_ref().unwrap()).unwrap();
+    let attachment = report.evidence_attachment.unwrap();
+    let appendix = path.parent().unwrap().join(attachment.link(&report.date));
+    fs::write(&appendix, "external").unwrap();
+    assert_eq!(run().unwrap_err().code, "REPORT_EVIDENCE_CONFLICT");
+    assert_eq!(fs::read_to_string(&appendix).unwrap(), "external");
+    assert_eq!(current(), old.run_id);
+    fs::remove_file(&appendix).unwrap();
+    conn.execute(
+        "UPDATE report_runs SET quality=NULL WHERE run_id=?",
+        [&new.run_id],
+    )
+    .unwrap();
+    assert_eq!(run().unwrap_err().code, "REPORT_NOT_STAGED");
+    assert_eq!(current(), old.run_id);
+    assert!(!appendix.exists());
+    set_body(&staged);
+    store
+        .fail(&new.run_id, "OUTPUT_CONFLICT_CAPTURED", false, Utc::now())
+        .unwrap();
+    store.fail(&new.run_id, "OTHER", false, Utc::now()).unwrap();
+    assert_eq!(run().unwrap_err().code, "OUTPUT_CONFLICT_CAPTURED");
+    assert_eq!(current(), old.run_id);
+    conn.execute(
+        "UPDATE report_runs SET error_code=NULL WHERE run_id=?",
+        [&new.run_id],
+    )
+    .unwrap();
+    let recovered = run().unwrap();
+    assert_eq!(fs::read_to_string(appendix).unwrap(), attachment.markdown);
+    assert_eq!(recovered.run_id, new.run_id);
+    assert_eq!(recovered.action, "repaired");
+    assert_eq!(recovered.model_calls, 0);
+    assert_eq!(current(), new.run_id);
+    assert_eq!(run().unwrap().action, "existing");
+    assert_eq!(fs::read_to_string(&path).unwrap(), new.markdown);
+    assert_eq!(f.sent.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn staged_first_publication_rechecks_permissions_but_published_byte_repair_is_historical() {
     use ai_daily_report::{publish::Publisher, store::StagedReport};
     let f = Fixture::new();
@@ -1530,9 +1620,13 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
             f.app.config.paths.work_dir.with_file_name("offline-work"),
         )
         .unwrap();
-        let result = run_daily(f.request(), &f.app).unwrap();
+        let mut log = ai_daily_report::run::personal::LogContext::default();
+        let result = log.run_report(f.request(), &f.app).unwrap();
         assert_eq!(result.action, "published");
         assert_eq!(result.run_id, run.run_id);
+        assert_eq!(log.run_id.as_deref(), Some(result.run_id.as_str()));
+        assert_eq!(result.model_calls, 1);
+        assert_eq!(log.prior_model_calls, result.model_calls);
         assert_eq!(f.cached_observations(), scans);
         assert_eq!(f.sent.lock().unwrap().len(), 1);
         assert_eq!(f.app.store.calls(&run.run_id).unwrap(), calls);

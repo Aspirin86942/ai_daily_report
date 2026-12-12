@@ -18,6 +18,94 @@ fn context() -> RunContext {
     serde_json::from_str(include_str!("fixtures/context-v2.json")).unwrap()
 }
 
+fn scheduled_failure(resume: bool) {
+    use ai_daily_report::{config::AppConfig, types};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("config");
+    fs::create_dir(&config).unwrap();
+    fs::create_dir(root.join("work")).unwrap();
+    fs::write(config.join("settings.yaml"), json!({
+        "paths":{"work_dir":root.join("work"),"data_dir":root.join("data"),
+            "db_dir":root.join("db"),"reports_dir":root.join("reports"),"log_dir":root.join("logs")},
+        "report":{"notes_dir":root.join("notes")},
+        "llm":{"base_url":"http://127.0.0.1:9/v1"}
+    }).to_string()).unwrap();
+    let cfg = AppConfig::load_with_env(root, None, &Default::default()).unwrap();
+    let at = Utc::now();
+    let date = types::target_date(at, None, true, cfg.schedule.due_time().unwrap()).unwrap();
+    let store = Store::open(&cfg.reports_db_path(), at).unwrap();
+    let id = types::new_run_id();
+    if resume {
+        let context = RunContext::new(id.clone(), at, date, String::new()).unwrap();
+        store
+            .create_personal(&context, "report", &id, None, at)
+            .unwrap();
+        store
+            .prepare(
+                &id,
+                &SnapshotRef {
+                    path: "missing.json".into(),
+                    sha256: "a".repeat(64),
+                },
+                "input",
+                &[],
+                at,
+            )
+            .unwrap();
+        store.fail(&id, "MODEL_TIMEOUT", false, at).unwrap();
+    } else {
+        fs::create_dir(&cfg.index_db_path).unwrap();
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
+        .env_clear()
+        .envs(
+            ["SystemRoot", "WINDIR", "TMP", "TEMP"]
+                .into_iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
+        )
+        .current_dir(root)
+        .arg("--config-dir")
+        .arg(config)
+        .args(["daily", "--scheduled"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let path = fs::read_dir(cfg.paths.log_dir.join("personal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|s| s == "jsonl"))
+        .unwrap();
+    let event: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let runs = store.list_runs(Some(&date.to_string()), 2).unwrap();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    if resume {
+        assert_eq!(run["run_id"], id);
+        assert_eq!(error["error_code"], "PERSONAL_INPUT_EXPIRED");
+    }
+    assert_eq!(run["phase"], if resume { "prepared" } else { "scanning" });
+    assert_eq!(event["run_id"], run["run_id"]);
+    assert_eq!(event["phase"], run["phase"]);
+    assert_eq!(event["error_code"], error["error_code"]);
+    assert_eq!(event["target_date"], date.to_string());
+    assert!(store
+        .calls(run["run_id"].as_str().unwrap())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn scheduled_resume_logs_the_failed_frozen_run() {
+    scheduled_failure(true);
+}
+
+#[test]
+fn scheduled_new_failure_logs_the_original_run() {
+    scheduled_failure(false);
+}
+
 #[test]
 fn canonical_json_matches_frozen_python_bytes_and_hashes() {
     let cases: Vec<Value> =

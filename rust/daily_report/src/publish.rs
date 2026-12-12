@@ -192,7 +192,7 @@ impl<'a> Publisher<'a> {
     }
 
     pub fn publish(&self, run_id: &str, now: DateTime<Utc>) -> Result<PathBuf, ReportError> {
-        self.publish_inner(run_id, now, None)
+        self.publish_record(&self.store.get(run_id)?, now, None, false)
     }
 
     pub fn publish_with_config(
@@ -201,16 +201,16 @@ impl<'a> Publisher<'a> {
         now: DateTime<Utc>,
         config: &crate::config::AppConfig,
     ) -> Result<PathBuf, ReportError> {
-        self.publish_inner(run_id, now, Some(config))
+        self.publish_record(&self.store.get(run_id)?, now, Some(config), false)
     }
 
-    fn publish_inner(
+    pub(crate) fn publish_record(
         &self,
-        run_id: &str,
+        run: &RunRecord,
         now: DateTime<Utc>,
         config: Option<&crate::config::AppConfig>,
+        require_installed: bool,
     ) -> Result<PathBuf, ReportError> {
-        let run = self.store.get(run_id)?;
         let staged = run.phase == RunPhase::DbCommitted;
         let markdown = run
             .markdown
@@ -219,13 +219,17 @@ impl<'a> Publisher<'a> {
             .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "报告正文尚未提交数据库"))?;
         let body = markdown.as_bytes();
         let expected = digest(body);
-        let (target, period_label) = self.resolve_target_and_verify_staged(&run, &expected)?;
+        let (target, period_label) = self.resolve_target_and_verify_staged(run, &expected)?;
         let evidence = match period_label {
             Some(_) => None,
-            None => validate_staged_attachment(&run, markdown, config)?,
+            None => validate_staged_attachment(run, markdown, config)?,
         };
         let existing = output_hash(&target)?;
         let already_written = existing == run.expected_sha256;
+        let changed = || ReportError::new("OUTPUT_CONFLICT", "恢复期间已安装的日报正文发生变化");
+        if require_installed && !already_written {
+            return Err(changed());
+        }
         if already_written && run.error_code.as_deref() == Some("OUTPUT_CONFLICT_CAPTURED") {
             return Err(ReportError::new(
                 "OUTPUT_CONFLICT_CAPTURED",
@@ -233,7 +237,7 @@ impl<'a> Publisher<'a> {
             ));
         }
         if !already_written && existing.is_some() && !(staged && existing == run.previous_sha256) {
-            self.conflict(&run, body)?;
+            self.conflict(run, body)?;
             return Err(ReportError::new(
                 "OUTPUT_CONFLICT",
                 "已有报告被外部修改，候选正文已保存到冲突目录",
@@ -242,10 +246,13 @@ impl<'a> Publisher<'a> {
         // Publish the attachment first; a visible summary must have usable evidence.
         self.publish_attachment(&evidence, &target)?;
         if !already_written {
-            self.write_summary(&run, &target, body, existing, now)?;
+            self.write_summary(run, &target, body, existing, now)?;
         }
         if staged {
-            self.store.mark_published(run_id, &expected, now)?;
+            if already_written && output_hash(&target)? != run.expected_sha256 {
+                return Err(changed());
+            }
+            self.store.mark_published(&run.run_id, &expected, now)?;
         }
         Ok(target)
     }

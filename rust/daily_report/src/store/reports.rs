@@ -413,7 +413,17 @@ impl Store {
         cancelled: bool,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
-        self.connection()?.execute("UPDATE report_runs SET status=?,error_code=?,updated_at=?,finished_at=? WHERE run_id=? AND status!='succeeded'", params![if cancelled {"cancelled"} else {"failed"},code,timestamp(now),timestamp(now),id])?;
+        self.connection()?.execute(
+            "UPDATE report_runs SET status=?1,
+            error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE ?2 END,
+            updated_at=?3,finished_at=?3 WHERE run_id=?4 AND status!='succeeded'",
+            params![
+                if cancelled { "cancelled" } else { "failed" },
+                code,
+                timestamp(now),
+                id
+            ],
+        )?;
         Ok(())
     }
 

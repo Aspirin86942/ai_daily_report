@@ -570,15 +570,32 @@ impl Store {
     }
 
     pub fn pending(&self, date: Option<&str>) -> Result<Vec<RunRecord>, ReportError> {
+        let target = if date.is_some() {
+            " AND target_date=?"
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT * FROM report_runs WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
-             AND (? IS NULL OR target_date=?)
+            "SELECT * FROM report_runs WHERE scope_id=?{target} AND {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
              ORDER BY CASE WHEN phase='db_committed' THEN 0 ELSE 1 END,created_at,run_id"
         );
-        query(&self.connection()?, &sql, params![date, date])?
-            .into_iter()
-            .map(|value| serde_json::from_value(value).map_err(Into::into))
-            .collect()
+        let values = std::iter::once(crate::types::DEFAULT_SCOPE_ID).chain(date);
+        query(
+            &self.connection()?,
+            &sql,
+            rusqlite::params_from_iter(values),
+        )?
+        .into_iter()
+        .map(|value| serde_json::from_value(value).map_err(Into::into))
+        .collect()
+    }
+
+    pub(crate) fn model_call_count(&self, id: &str) -> Result<u64, ReportError> {
+        Ok(self.connection()?.query_row(
+            "SELECT count(*) FROM report_model_calls WHERE run_id=?",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )? as u64)
     }
 
     pub fn calls(&self, id: &str) -> Result<Vec<Value>, ReportError> {

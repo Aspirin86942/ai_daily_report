@@ -99,8 +99,10 @@ pub fn append_scheduled_log(
                 event["reason"] = value["reason"].clone();
                 event["model_calls"] = json!(0);
             }
-            if let Some(calls) = value.get("model_calls") {
-                event["model_calls"] = calls.clone();
+            for key in ["model_calls", "new_model_calls"] {
+                if let Some(calls) = value.get(key) {
+                    event[key] = calls.clone();
+                }
             }
             event
         }

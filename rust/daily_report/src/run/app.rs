@@ -5,7 +5,7 @@ use crate::{
     model::transport::{HttpTransport, ModelTransport},
     publish::Publisher,
     snapshots::SnapshotStore,
-    store::Store,
+    store::{RunRecord, Store},
     types::{ReportOutcome, ReportRequest, RunPhase},
     ReportError,
 };
@@ -142,17 +142,28 @@ pub(super) fn path_text(path: &std::path::Path) -> Result<String, ReportError> {
 }
 
 pub fn repair_run(app: &App, id: &str, now: DateTime<Utc>) -> Result<ReportOutcome, ReportError> {
-    let path = Publisher::new(&app.config.paths.reports_dir, &app.store)?.publish_with_config(
-        id,
+    repair_record(app, app.store.get(id)?, now, false)
+}
+
+pub(super) fn repair_record(
+    app: &App,
+    run: RunRecord,
+    now: DateTime<Utc>,
+    require_installed: bool,
+) -> Result<ReportOutcome, ReportError> {
+    let missing = || ReportError::new("REPORT_NOT_STAGED", "报告正文或质量记录缺失");
+    let quality = run.quality.clone().ok_or_else(missing)?;
+    let path = Publisher::new(&app.config.paths.reports_dir, &app.store)?.publish_record(
+        &run,
         now,
-        &app.config,
+        Some(&app.config),
+        require_installed,
     )?;
-    let run = app.store.get(id)?;
     Ok(ReportOutcome {
-        run_id: id.into(),
+        run_id: run.run_id,
         target_date: run.target_date,
-        quality: run.quality.unwrap(),
-        markdown: run.markdown.unwrap(),
+        quality,
+        markdown: run.markdown.ok_or_else(missing)?,
         output_path: Some(path),
         action: "repaired".into(),
         model_calls: 0,
@@ -172,7 +183,7 @@ pub fn repair_output(
         .find(|r| r.phase == RunPhase::DbCommitted)
         .or(app.store.current(date)?)
         .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "目标日期没有可恢复的正文"))?;
-    repair_run(app, &run.run_id, now)
+    repair_record(app, run, now, false)
 }
 pub fn repair_by_id(app: &App, id: &str, now: DateTime<Utc>) -> Result<ReportOutcome, ReportError> {
     let _lock = app.acquire_report_lock()?;

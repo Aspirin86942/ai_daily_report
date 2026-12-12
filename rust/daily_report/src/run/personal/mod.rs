@@ -4,17 +4,18 @@ mod legacy;
 mod transport;
 
 pub use self::run_report as run_daily;
-use super::app::{path_text, repair_run, App};
+use super::app::{path_text, repair_record, repair_run, App};
 use crate::{
     config::Recovery,
     evidence::{denied_sources, permission_denied},
     infra::{
+        fs::optional_file_sha256,
         json::{fingerprint, read_frozen_report_json},
         locking::ReportLock,
     },
     model::{generate, ModelRunner},
     processing_cache::check_deadline,
-    publish::Publisher,
+    publish::{daily_report_path, Publisher},
     reports::data::CoverageGap,
     snapshots::{SnapshotRef, SnapshotStore},
     store::{RunRecord, StagedReport},
@@ -44,10 +45,57 @@ pub(crate) fn snapshots(app: &App) -> Result<SnapshotStore, ReportError> {
     )
 }
 
+#[derive(Default)]
+pub struct LogContext {
+    pub run_id: Option<String>,
+    pub prior_model_calls: u64,
+    lock: Option<ReportLock>,
+}
+
+fn recover_current(
+    app: &App,
+    current: RunRecord,
+    selected: &mut Option<String>,
+) -> Result<ReportOutcome, ReportError> {
+    *selected = Some(current.run_id.clone());
+    let mut candidates = app.store.pending(Some(&current.target_date))?;
+    candidates.retain(|run| {
+        run.phase == RunPhase::DbCommitted
+            && run.previous_run_id.as_ref() == Some(&current.run_id)
+            && run.previous_sha256.is_some()
+            && run.previous_sha256 == current.expected_sha256
+            && run.expected_sha256.is_some()
+            && run.expected_sha256 != current.expected_sha256
+            && run.output_path == current.output_path
+    });
+    if !candidates.is_empty() {
+        let path = daily_report_path(&app.config.paths.reports_dir, &current.target_date)?;
+        let hash = optional_file_sha256(&path, "OUTPUT_PATH_REDIRECTED")?;
+        candidates.retain(|run| run.expected_sha256 == hash);
+        if candidates.len() == 1 && app.store.is_personal_run(&candidates[0].run_id)? {
+            let replacement = candidates.remove(0);
+            let id = selected.insert(replacement.run_id.clone());
+            return record_failure(app, id, repair_record(app, replacement, Utc::now(), true));
+        }
+    }
+    let mut result = repair_record(app, current, Utc::now(), false)?;
+    result.action = "existing".into();
+    Ok(result)
+}
+
 pub fn run(
+    request: ReportRequest,
+    app: &App,
+    started: Instant,
+) -> Result<ReportOutcome, ReportError> {
+    execute(request, app, started, &mut LogContext::default())
+}
+
+fn execute(
     mut request: ReportRequest,
     app: &App,
     started: Instant,
+    log: &mut LogContext,
 ) -> Result<ReportOutcome, ReportError> {
     if request.period.source != ReportSource::Scan {
         return Err(ReportError::new(
@@ -62,8 +110,9 @@ pub fn run(
         &app.config.report.scope_id,
         app.config.recovery.personal_lock_wait_until(deadline),
     )?;
+    let lock = log.lock.insert(lock);
     app.store
-        .recover_interrupted(request.context.started_at, &lock)?;
+        .recover_interrupted(request.context.started_at, lock)?;
     request.context.config_fingerprint = app.fingerprint(false)?;
     let date = request.context.target_date.to_string();
     if request.regeneration_reason.is_some() && request.input.is_empty() {
@@ -75,15 +124,17 @@ pub fn run(
     let save = request.save && !request.dry_run;
     if save && request.regeneration_reason.is_none() {
         if let Some(current) = app.store.current(&date)? {
-            let mut result = repair_run(app, &current.run_id, Utc::now())?;
-            result.action = "existing".into();
-            return Ok(result);
+            return recover_current(app, current, &mut log.run_id);
         }
         for pending in app.store.pending(Some(&date))? {
             if !app.store.is_personal_run(&pending.run_id)? {
                 continue;
             }
-            return resume_pending(app, &pending, &lock, started);
+            log.run_id = Some(pending.run_id.clone());
+            if request.scheduled && pending.phase != RunPhase::DbCommitted {
+                log.prior_model_calls = app.store.model_call_count(&pending.run_id)?;
+            }
+            return resume_pending(app, &pending, lock, started);
         }
     }
     if request.scheduled {
@@ -156,8 +207,16 @@ pub fn run(
             Some((reference, input)),
         )
     })();
-    if let Err(e) = &result {
-        app.store.fail(id, e.code, false, Utc::now())?;
+    record_failure(app, id, result)
+}
+
+fn record_failure(
+    app: &App,
+    id: &str,
+    result: Result<ReportOutcome, ReportError>,
+) -> Result<ReportOutcome, ReportError> {
+    if let Err(error) = &result {
+        app.store.fail(id, error.code, false, Utc::now())?;
     }
     result
 }
@@ -170,7 +229,11 @@ pub fn resume_pending(
     started: Instant,
 ) -> Result<ReportOutcome, ReportError> {
     if pending.phase == RunPhase::DbCommitted {
-        return repair_run(app, &pending.run_id, Utc::now());
+        return record_failure(
+            app,
+            &pending.run_id,
+            repair_run(app, &pending.run_id, Utc::now()),
+        );
     }
     app.store.resume(&pending.run_id, Utc::now())?;
     let result = snapshots(app).and_then(|store| {
@@ -183,10 +246,7 @@ pub fn resume_pending(
             None,
         )
     });
-    if let Err(e) = &result {
-        app.store.fail(&pending.run_id, e.code, false, Utc::now())?;
-    }
-    result
+    record_failure(app, &pending.run_id, result)
 }
 
 fn finish_frozen(
@@ -306,7 +366,7 @@ fn finish_frozen(
             markdown,
         )
     };
-    let model_calls = app.store.calls(id)?.len() as u64;
+    let model_calls = app.store.model_call_count(id)?;
     app.store.compact_personal_until(
         now,
         &snapshots.root,
@@ -324,11 +384,26 @@ fn finish_frozen(
 }
 
 pub fn run_report(request: ReportRequest, app: &App) -> Result<ReportOutcome, ReportError> {
-    if request.period.mode != ReportMode::Daily || !app.config.personal_scan() {
-        return Err(ReportError::new(
-            "FEATURE_RETIRED",
-            "当前程序只生成个人日报",
-        ));
+    LogContext::default().run_report(request, app)
+}
+
+impl LogContext {
+    pub fn run_report(
+        &mut self,
+        request: ReportRequest,
+        app: &App,
+    ) -> Result<ReportOutcome, ReportError> {
+        *self = Self::default();
+        if request.period.mode != ReportMode::Daily || !app.config.personal_scan() {
+            return Err(ReportError::new(
+                "FEATURE_RETIRED",
+                "当前程序只生成个人日报",
+            ));
+        }
+        let result = execute(request, app, app.started, self);
+        if result.is_ok() {
+            self.lock = None;
+        }
+        result
     }
-    run(request, app, app.started)
 }
