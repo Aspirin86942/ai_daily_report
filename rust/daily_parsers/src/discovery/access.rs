@@ -53,31 +53,14 @@ fn classify(attributes: u32, tag: u32) -> EntryAccess {
 pub(super) fn current_write_time(path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{FARPROC, HMODULE};
+    use windows_sys::{
+        Wdk::Storage::FileSystem::FILE_STAT_INFORMATION,
+        Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    };
 
     // FILE_STAT_INFORMATION as documented for FileStatByNameInfo.
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileStat {
-        file_id: i64,
-        created: i64,
-        accessed: i64,
-        written: i64,
-        changed: i64,
-        allocation_size: i64,
-        end_of_file: i64,
-        attributes: u32,
-        reparse_tag: u32,
-        links: u32,
-        effective_access: u32,
-    }
     type Query = unsafe extern "system" fn(*const u16, i32, *mut c_void, u32) -> i32;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> HMODULE;
-        fn GetProcAddress(module: HMODULE, name: *const u8) -> FARPROC;
-    }
     let query = QUERY
         .get_or_init(|| {
             // Kernel32 remains loaded for the lifetime of this process.
@@ -95,25 +78,25 @@ pub(super) fn current_write_time(path: &Path) -> Option<chrono::DateTime<chrono:
         })
         .as_ref()?;
     let path = wide_path(path);
-    let mut stat = FileStat::default();
+    let mut stat = FILE_STAT_INFORMATION::default();
     // Both arguments point to initialized buffers for the duration of the call.
     let ok = unsafe {
         query(
             path.as_ptr(),
             0,
-            (&mut stat as *mut FileStat).cast(),
-            size_of::<FileStat>() as u32,
+            (&raw mut stat).cast(),
+            size_of::<FILE_STAT_INFORMATION>() as u32,
         )
     };
     if ok == 0
-        || classify(stat.attributes, stat.reparse_tag) != EntryAccess::Local
-        || stat.attributes & 0x10 != 0
-        || stat.links == 0
+        || classify(stat.FileAttributes, stat.ReparseTag) != EntryAccess::Local
+        || stat.FileAttributes & 0x10 != 0
+        || stat.NumberOfLinks == 0
     {
         return None;
     }
     const WINDOWS_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
-    let ticks = stat.written.checked_sub(WINDOWS_EPOCH_OFFSET)?;
+    let ticks = stat.LastWriteTime.checked_sub(WINDOWS_EPOCH_OFFSET)?;
     if ticks < 0 {
         return None;
     }
