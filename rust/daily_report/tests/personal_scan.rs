@@ -3,10 +3,14 @@ mod worker_path;
 use ai_daily_report::{
     config::AppConfig,
     health,
-    model::transport::{HttpResponse, ModelTransport, TransportFailure},
+    model::{
+        plan::PlannedStep,
+        transport::{HttpResponse, ModelTransport, TransportFailure},
+    },
     operations,
     reports::personal::{PersonalReport, MAX_FILE_CHARS, MAX_REPORT_BYTES},
     run::{run_daily, App},
+    snapshots::{SnapshotRef, SnapshotStore},
     types::{new_run_id, utc_window, Period, ReportMode, ReportRequest, ReportSource, RunContext},
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -153,6 +157,57 @@ impl Fixture {
             .unwrap()
             .query_row("SELECT count(*) FROM scan_snapshots", [], |r| r.get(0))
             .unwrap()
+    }
+
+    fn freeze_detailed(
+        &self,
+        mut context: RunContext,
+    ) -> (SnapshotStore, SnapshotRef, PlannedStep) {
+        use ai_daily_report::{
+            infra::json::fingerprint,
+            model::personal::prepare_detailed_scan,
+            reports::personal::{Selection, DETAILED_SCAN_TEMPLATE},
+        };
+        let mut preview = self.request();
+        preview.scheduled = false;
+        preview.dry_run = true;
+        let selection: Selection =
+            serde_json::from_str(&run_daily(preview, &self.app).unwrap().markdown).unwrap();
+        context.config_fingerprint = self.app.fingerprint(false).unwrap();
+        let plan = prepare_detailed_scan(&self.app.config.llm, &context, &selection).unwrap();
+        assert_eq!(plan.version, 7);
+        let mut frozen = json!({
+            "version":6, "context":context, "selection":selection,
+            "plan":plan, "template":DETAILED_SCAN_TEMPLATE
+        });
+        let input_fingerprint = fingerprint(&frozen).unwrap();
+        frozen["input_fingerprint"] = json!(input_fingerprint);
+        frozen["recovery_fingerprint"] = json!(self.app.fingerprint(true).unwrap());
+        let id = &context.run_id;
+        let now = context.started_at;
+        self.app
+            .store
+            .create_personal(&context, "report", id, None, now)
+            .unwrap();
+        self.app.store.set_scanning(id, now).unwrap();
+        let session = self.app.processing.as_ref().unwrap();
+        let snapshots = SnapshotStore::with_quota(
+            session.snapshots_dir(),
+            ai_daily_report::processing_cache::MAX_BYTES,
+            Arc::clone(&session.quota),
+        )
+        .unwrap();
+        let input_ref = snapshots.put(id, "personal-input", &frozen).unwrap();
+        let sources = selection
+            .materials
+            .iter()
+            .map(|material| json!(material.source))
+            .collect::<Vec<_>>();
+        self.app
+            .store
+            .prepare(id, &input_ref, &input_fingerprint, &sources, now)
+            .unwrap();
+        (snapshots, input_ref, plan)
     }
 }
 
@@ -719,7 +774,7 @@ fn pdf_negative_results_match_fresh_scan_cache_and_snapshot_replay() {
 
 #[test]
 fn staged_first_publication_rechecks_permissions_but_published_byte_repair_is_historical() {
-    use ai_daily_report::{publish::Publisher, snapshots::SnapshotRef, store::StagedReport};
+    use ai_daily_report::{publish::Publisher, store::StagedReport};
     let f = Fixture::new();
     f.file("receipt.md", "收款120元。", utc_window(f.day).unwrap().0);
     let mut preview = f.request();
@@ -885,7 +940,12 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
             ]))
         }
     }
-    for exclude in ["cited.md", "supplement.md"] {
+    for (version, exclude) in [
+        (6, "cited.md"),
+        (6, "supplement.md"),
+        (7, "cited.md"),
+        (7, "supplement.md"),
+    ] {
         let mut f = Fixture::new();
         let start = utc_window(f.day).unwrap().0;
         f.file("cited.md", "金额为120元。", start);
@@ -899,10 +959,32 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
         let request = f.request();
         let id = request.context.run_id.clone();
         let date = f.day.to_string();
-        assert_eq!(
-            run_daily(request, &f.app).unwrap_err().code,
-            "ARCHIVE_MODEL_PERMISSION_DENIED"
-        );
+        if version == 6 {
+            f.freeze_detailed(request.context.clone());
+        }
+        let result = run_daily(request, &f.app);
+        if version == 6 && exclude == "supplement.md" {
+            let outcome = result.unwrap();
+            assert_eq!(outcome.run_id, id);
+            assert_eq!(outcome.quality, "partial");
+            assert_eq!(outcome.model_calls, 1);
+            let current = f.app.store.current(&date).unwrap().unwrap();
+            let report: PersonalReport =
+                serde_json::from_str(current.report_json.as_deref().unwrap()).unwrap();
+            assert_eq!(report.sources.len(), 1);
+            assert_eq!(report.sources[0].relative_path.as_deref(), Some("cited.md"));
+            assert!(report
+                .gaps
+                .iter()
+                .any(|gap| gap.code == "PUBLISH_PERMISSION_CHANGED"));
+            assert!(!report
+                .evidence_attachment
+                .unwrap()
+                .markdown
+                .contains("内部补充材料"));
+            continue;
+        }
+        assert_eq!(result.unwrap_err().code, "ARCHIVE_MODEL_PERMISSION_DENIED");
         assert!(f.app.store.current(&date).unwrap().is_none());
         let failed = f.app.store.get(&id).unwrap();
         assert!(failed.report_json.is_none());
@@ -1087,13 +1169,7 @@ fn interrupted_scan_resumes_frozen_content_after_source_changes() {
 
 #[test]
 fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_changes() {
-    use ai_daily_report::{
-        infra::json::fingerprint,
-        model::{personal::prepare_detailed_scan, ModelRunner},
-        reports::personal::{Selection, DETAILED_SCAN_TEMPLATE},
-        run::personal::PersonalInput,
-        snapshots::SnapshotStore,
-    };
+    use ai_daily_report::{model::ModelRunner, run::personal::PersonalInput};
     use std::time::Instant;
 
     struct LegacyModel {
@@ -1130,47 +1206,10 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
         f.app.config.scanner.max_workers = Some(1);
         let original = "金额 120 元。满足条件后生效；责任人与截止日期待确认。";
         f.file("work.md", original, utc_window(f.day).unwrap().0);
-        let mut preview = f.request();
-        preview.scheduled = false;
-        preview.dry_run = true;
-        let selection: Selection =
-            serde_json::from_str(&run_daily(preview, &f.app).unwrap().markdown).unwrap();
-        let mut context = f.request().context;
-        context.config_fingerprint = f.app.fingerprint(false).unwrap();
-        let plan = prepare_detailed_scan(&f.app.config.llm, &context, &selection).unwrap();
-        assert_eq!(plan.version, 7);
-        let mut frozen = json!({
-            "version":6, "context":context, "selection":selection,
-            "plan":plan, "template":DETAILED_SCAN_TEMPLATE
-        });
-        let input_fingerprint = fingerprint(&frozen).unwrap();
-        frozen["input_fingerprint"] = json!(input_fingerprint);
-        frozen["recovery_fingerprint"] = json!(f.app.fingerprint(true).unwrap());
-        let id = &context.run_id;
-        let now = context.started_at;
-        f.app
-            .store
-            .create_personal(&context, "report", id, None, now)
-            .unwrap();
-        f.app.store.set_scanning(id, now).unwrap();
-        let session = f.app.processing.as_ref().unwrap();
-        let snapshots = SnapshotStore::with_quota(
-            session.snapshots_dir(),
-            ai_daily_report::processing_cache::MAX_BYTES,
-            Arc::clone(&session.quota),
-        )
-        .unwrap();
-        let input_ref = snapshots.put(id, "personal-input", &frozen).unwrap();
-        let sources = selection
-            .materials
-            .iter()
-            .map(|material| json!(material.source))
-            .collect::<Vec<_>>();
-        f.app
-            .store
-            .prepare(id, &input_ref, &input_fingerprint, &sources, now)
-            .unwrap();
-        let run = f.app.store.get(id).unwrap();
+        let context = f.request().context;
+        let id = context.run_id.clone();
+        let (snapshots, input_ref, plan) = f.freeze_detailed(context);
+        let run = f.app.store.get(&id).unwrap();
         let frozen_bytes = snapshots.read_bytes(&input_ref).unwrap();
         let input: PersonalInput =
             serde_json::from_value(snapshots.read(&input_ref).unwrap()).unwrap();

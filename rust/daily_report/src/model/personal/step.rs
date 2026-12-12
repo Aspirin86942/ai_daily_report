@@ -2,7 +2,9 @@ use super::bounded::PublicationRules;
 use crate::{
     config::Llm,
     infra::json::{canonical_json, digest, valid_hash},
-    model::plan::{payload, PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION},
+    model::plan::{
+        payload, PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION, LEGACY_PLAN_VERSION,
+    },
     reports::personal::{
         body_chars, source_map, validate_item_sources, Material, PersonalItem, Selection,
         MAX_REPORT_BYTES, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED, MAX_SUMMARY_ITEMS,
@@ -133,7 +135,7 @@ impl<'a> FrozenStep<'a> {
         }
         let bounded_compaction =
             plan.version == BOUNDED_PLAN_VERSION && plan.logical_step == COMPACTION_STEP;
-        let (legacy, publication) = if plan.version == 6 {
+        let (legacy, publication) = if plan.version == LEGACY_PLAN_VERSION {
             (legacy_prompt(plan), None)
         } else {
             (None, validate_shape(plan, &selection, bounded_compaction)?)
@@ -221,11 +223,12 @@ impl<'a> FrozenStep<'a> {
                 input["target_chars"] = json!(560);
             }
         } else {
+            let detailed = self.plan.version != LEGACY_PLAN_VERSION;
             input["sources"] = Value::Array(
                 self.selection
                     .materials
                     .iter()
-                    .map(|material| request_source(material, self.plan.version != 6))
+                    .map(|material| request_source(material, detailed))
                     .collect(),
             );
             if let Some(rules) = &self.publication {

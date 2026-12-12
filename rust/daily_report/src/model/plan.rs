@@ -7,8 +7,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub(super) const DETAILED_PLAN_VERSION: u32 = 7;
-pub(super) const BOUNDED_PLAN_VERSION: u32 = 8;
+pub(crate) const LEGACY_PLAN_VERSION: u32 = 6;
+pub(crate) const DETAILED_PLAN_VERSION: u32 = 7;
+pub(crate) const BOUNDED_PLAN_VERSION: u32 = 8;
 
 pub(super) fn request_too_large() -> ReportError {
     ReportError::new("MODEL_REQUEST_TOO_LARGE", "冻结模型请求超过容量")

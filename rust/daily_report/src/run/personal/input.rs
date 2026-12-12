@@ -4,7 +4,7 @@ use crate::{
     infra::{fs::reject_redirects, json::fingerprint},
     model::{
         personal::{self as model, PersonalPrompts, PublicationRules},
-        plan::PlannedStep,
+        plan::{PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION, LEGACY_PLAN_VERSION},
     },
     processing_cache::check_deadline,
     reports::{
@@ -22,13 +22,13 @@ use crate::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map};
 use std::{fs, io::ErrorKind, path::Path, time::Instant};
 
 const BOUNDED_INPUT_VERSION: u32 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InputFormat {
+pub(super) enum InputFormat {
     LegacyV5,
     DetailedV6,
     BoundedV7,
@@ -49,17 +49,13 @@ pub struct PersonalInput {
 }
 
 impl PersonalInput {
-    fn format(&self) -> Result<InputFormat, ReportError> {
+    pub(super) fn format(&self) -> Result<InputFormat, ReportError> {
         match self.version {
             5 => Ok(InputFormat::LegacyV5),
             6 => Ok(InputFormat::DetailedV6),
             BOUNDED_INPUT_VERSION => Ok(InputFormat::BoundedV7),
             _ => Err(snapshot_mismatch("个人日报冻结输入或配置已改变")),
         }
-    }
-
-    pub(super) fn bounded(&self) -> bool {
-        self.version == BOUNDED_INPUT_VERSION
     }
 
     fn fingerprint_fields(&self) -> serde_json::Value {
@@ -97,8 +93,13 @@ impl PersonalInput {
         generated: Option<Result<crate::model::personal::PersonalOutput, ReportError>>,
     ) -> PersonalReport {
         let mut report = PersonalReport::from_selection(&self.context, root_alias, &self.selection);
-        report.schema_version = self.version.min(6);
-        if let Some(plan) = self.plan.as_ref().filter(|_| self.version >= 6) {
+        let format = self.format().ok();
+        report.schema_version = match format {
+            Some(InputFormat::LegacyV5) => 5,
+            Some(InputFormat::DetailedV6 | InputFormat::BoundedV7) => 6,
+            None => self.version.min(6),
+        };
+        if let Some(plan) = self.plan.as_ref().filter(|_| report.schema_version == 6) {
             for source in &mut report.sources {
                 let sent = plan.source_map.get(&source.source_id).is_some();
                 source.model_chars = if sent { source.excerpt_chars } else { 0 };
@@ -133,7 +134,7 @@ impl PersonalInput {
                 "尚无可用事项总结，不能据此确认工作成果。",
             );
         }
-        if self.bounded() && self.plan.is_some() {
+        if format == Some(InputFormat::BoundedV7) && self.plan.is_some() {
             let attaching = report
                 .sources
                 .iter()
@@ -153,7 +154,7 @@ impl PersonalInput {
         } else if summarized && !report.selection.partial() {
             report.quality = "complete".into();
         }
-        if self.version == 5 {
+        if format == Some(InputFormat::LegacyV5) {
             report.retain_cited();
         }
         report
@@ -216,10 +217,7 @@ impl PersonalInput {
         match model::prepare_scan(llm, &self.context, &self.selection, publication) {
             Ok(plan) => {
                 let total = self.selection.materials.len();
-                let sent = plan
-                    .source_map
-                    .as_object()
-                    .map_or(0, |sources| sources.len());
+                let sent = plan.source_map.as_object().map_or(0, Map::len);
                 if publication.is_none() && sent < total {
                     self.selection.gaps.push(CoverageGap::new(
                         "REQUEST_MATERIAL_BOUNDED",
@@ -291,12 +289,8 @@ pub(crate) fn prepare_model_check(
 ) -> Result<PlannedStep, ReportError> {
     let input = new_input(app, context.clone(), selection)?;
     let attachment = input.bounded_attachment(&app.config.report.root_alias)?;
-    model::prepare_scan(
-        &app.config.llm,
-        &input.context,
-        &input.selection,
-        Some(&input.publication_rules(&attachment)?),
-    )
+    let rules = input.publication_rules(&attachment)?;
+    model::prepare_scan(&app.config.llm, context, &input.selection, Some(&rules))
 }
 
 pub(super) struct FrozenPersonalInput {
@@ -337,11 +331,15 @@ impl FrozenPersonalInput {
                 input
             }
         };
-        if (input.format()? == InputFormat::BoundedV7) != input.prompts.is_some()
-            || input
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.version != input.version + 1)
+        let format = input.format()?;
+        let expected_plan = match format {
+            InputFormat::LegacyV5 => LEGACY_PLAN_VERSION,
+            InputFormat::DetailedV6 => DETAILED_PLAN_VERSION,
+            InputFormat::BoundedV7 => BOUNDED_PLAN_VERSION,
+        };
+        let plan_version = input.plan.as_ref().map(|plan| plan.version);
+        if (format == InputFormat::BoundedV7) != input.prompts.is_some()
+            || plan_version.is_some_and(|version| version != expected_plan)
             || input.context.run_id != id
             || run.input_fingerprint.as_deref() != Some(&input.input_fingerprint)
             || !app
@@ -368,7 +366,8 @@ impl FrozenPersonalInput {
             reference,
             mut input,
         } = self;
-        let (attachment, publication) = if input.bounded() {
+        let format = input.format()?;
+        let (attachment, publication) = if format == InputFormat::BoundedV7 {
             check_deadline(deadline)?;
             let attachment = input.bounded_attachment(&app.config.report.root_alias)?;
             let publication = input.publication_rules(&attachment)?;
@@ -377,7 +376,7 @@ impl FrozenPersonalInput {
             (None, None)
         };
         if reference.matches_kind(&input.context.run_id, "personal-materials") {
-            if input.version < 6
+            if format == InputFormat::LegacyV5
                 || input.plan.is_some()
                 || run.phase != RunPhase::Prepared
                 || !matches!(run.status, RunStatus::Running)
@@ -420,5 +419,111 @@ impl FrozenPersonalInput {
             }
         }
         Ok((run, input, attachment))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::AppConfig, snapshots::canonical_json, types::new_run_id};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn frozen_input_preserves_version_pairs_fingerprints_and_error_order() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::create_dir(root.path().join("work")).unwrap();
+        fs::write(
+            root.path().join("config/settings.yaml"),
+            "paths:\n  work_dir: work\nllm:\n  context_window_tokens: 64000\n  verified_max_output_tokens: 2048\n",
+        )
+        .unwrap();
+        let config = AppConfig::load_with_env(root.path(), None, &BTreeMap::new()).unwrap();
+        let now = Utc::now();
+        let app = App::open(config, now).unwrap();
+        let snapshots = super::super::snapshots(&app).unwrap();
+        let load = |version, plan_version: Option<u32>, prompts: bool, corrupt: bool| {
+            let id = new_run_id();
+            let context = RunContext::new(
+                id.clone(),
+                now,
+                now.date_naive(),
+                app.fingerprint(false).unwrap(),
+            )
+            .unwrap();
+            let selection = Selection::from_user_note("审批中".into(), now);
+            let mut input = new_input(&app, context, selection).unwrap();
+            input.version = version;
+            if !prompts {
+                input.prompts = None;
+            }
+            if let Some(plan_version) = plan_version {
+                let mut plan =
+                    model::prepare_detailed_scan(&app.config.llm, &input.context, &input.selection)
+                        .unwrap();
+                plan.version = plan_version;
+                input.plan = Some(plan);
+            }
+            assert_eq!(input.report("work", None).schema_version, version.min(6));
+            let mut fields = json!({
+                "context": input.context, "selection": input.selection,
+                "plan": input.plan, "template": input.template,
+            });
+            if version >= 6 {
+                fields["version"] = json!(version);
+            }
+            if prompts {
+                fields["prompts"] = json!(input.prompts);
+            }
+            let mut reference = input.save(&snapshots, "personal-input").unwrap();
+            assert_eq!(input.input_fingerprint, fingerprint(&fields).unwrap());
+            assert_eq!(
+                snapshots.read_bytes(&reference).unwrap(),
+                canonical_json(&json!(input)).unwrap()
+            );
+            if corrupt {
+                input.input_fingerprint.clear();
+                reference = snapshots.put(&id, "personal-input", &json!(input)).unwrap();
+            }
+            app.store
+                .create_personal(&input.context, "report", &id, None, now)
+                .unwrap();
+            app.store
+                .prepare(&id, &reference, &input.input_fingerprint, &[], now)
+                .unwrap();
+            FrozenPersonalInput::load(&app, &id, &snapshots, None)
+        };
+        for (version, expected_plan, schema, prompts) in
+            [(5, 6, 5, false), (6, 7, 6, false), (7, 8, 6, true)]
+        {
+            for plan in [None, Some(6), Some(7), Some(8)] {
+                let result = load(version, plan, prompts, false);
+                if plan.is_none() || plan == Some(expected_plan) {
+                    let input = result.unwrap().input;
+                    assert_eq!(input.report("work", None).schema_version, schema);
+                } else {
+                    assert_eq!(result.err().unwrap().code, "SNAPSHOT_CONTEXT_MISMATCH");
+                }
+            }
+            let wrong_prompts = load(version, Some(expected_plan), !prompts, false);
+            assert_eq!(
+                wrong_prompts.err().unwrap().code,
+                "SNAPSHOT_CONTEXT_MISMATCH"
+            );
+        }
+        for version in [4, u32::MAX] {
+            for corrupt in [false, true] {
+                let error = load(version, Some(8), true, corrupt).err().unwrap();
+                assert_eq!(error.code, "SNAPSHOT_CONTEXT_MISMATCH");
+                assert_eq!(
+                    error.message,
+                    if corrupt {
+                        "个人日报冻结输入指纹不符"
+                    } else {
+                        "个人日报冻结输入或配置已改变"
+                    }
+                );
+            }
+        }
     }
 }

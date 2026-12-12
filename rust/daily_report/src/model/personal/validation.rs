@@ -11,7 +11,9 @@ use crate::reports::personal::{
 use crate::{
     config::Llm,
     infra::json::canonical_json,
-    model::plan::{PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION},
+    model::plan::{
+        PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION, LEGACY_PLAN_VERSION,
+    },
     ReportError,
 };
 use serde::Deserialize;
@@ -29,7 +31,7 @@ impl PlannedStep {
     pub(in crate::model) fn checked(&self, llm: &Llm) -> Result<FrozenStep<'_>, ReportError> {
         if !matches!(
             self.version,
-            6 | DETAILED_PLAN_VERSION | BOUNDED_PLAN_VERSION
+            LEGACY_PLAN_VERSION | DETAILED_PLAN_VERSION | BOUNDED_PLAN_VERSION
         ) || self.kind != StepKind::PersonalSummary
             || self.revision > 1
             || self.logical_step.is_empty()
@@ -125,7 +127,7 @@ pub(in crate::model) fn validate_response(
     step: &FrozenStep<'_>,
     value: Value,
 ) -> Result<PersonalOutput, ReportError> {
-    let legacy = step.plan.version == 6;
+    let legacy = step.plan.version == LEGACY_PLAN_VERSION;
     let mut items = response_items(value, step.draft.is_some(), legacy)?;
     validate_citations(&mut items, &step.selection)?;
     let original = items.len();

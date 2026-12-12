@@ -23,8 +23,8 @@ use crate::{
 use chrono::Utc;
 pub(super) use input::new_input;
 pub(crate) use input::prepare_model_check;
-use input::FrozenPersonalInput;
 pub use input::PersonalInput;
+use input::{FrozenPersonalInput, InputFormat};
 use serde_json::json;
 use std::{
     sync::Arc,
@@ -198,7 +198,8 @@ fn finish_frozen(
 ) -> Result<ReportOutcome, ReportError> {
     let (run, input, attachment) = FrozenPersonalInput::load(app, id, snapshots, just_saved)?
         .into_report_input(app, snapshots, deadline)?;
-    let bounded = input.bounded();
+    let format = input.format()?;
+    let bounded = format == InputFormat::BoundedV7;
     let root_alias = &app.config.report.root_alias;
     let generated = if let Some(plan) = &input.plan {
         let transport = PersonalTransport {
@@ -255,7 +256,7 @@ fn finish_frozen(
             }
         }
     }
-    if input.version >= 6 {
+    if format != InputFormat::LegacyV5 {
         let denied = denied_sources(&app.config, report.sources.iter())?;
         if !denied.is_empty() {
             if bounded
