@@ -3,7 +3,9 @@ use super::core::{
     changed_one, finish_optional_write, metadata, query, timestamp, RunRecord, Store,
     FIRST_TARGET_DATE_KEY, PERSONAL_RUN_MARKER,
 };
-use super::queries::{daily_pointer, personal_run_key, personal_run_predicate, read_run};
+use super::queries::{
+    daily_pointer, parse_utc, personal_run_key, personal_run_predicate, read_run,
+};
 use crate::{
     infra::{
         json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
@@ -316,8 +318,35 @@ fn mark_daily_published(
     tx.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,schema_version,report_kind,current_run_id) VALUES (?,'','','',?,?,?,?) ON CONFLICT(date) DO UPDATE SET completed_work='',work_summary='',next_plan='',raw_json=excluded.raw_json,schema_version=excluded.schema_version,report_kind=excluded.report_kind,current_run_id=excluded.current_run_id,updated_at=?",
         params![run.target_date,raw,version,kind,id,timestamp(now)])?;
     if run.regeneration_reason.is_some() {
-        tx.execute("UPDATE report_runs SET status='cancelled',error_code='RUN_SUPERSEDED',updated_at=?,finished_at=? WHERE run_kind='report' AND scope_id=? AND target_date=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND run_id!=? AND created_at<=?", params![timestamp(now),timestamp(now),run.scope_id,run.target_date,id,run.created_at])?;
+        supersede_older_attempts(tx, run, now)?;
     }
+    Ok(())
+}
+
+fn supersede_older_attempts(
+    tx: &Connection,
+    run: &RunRecord,
+    now: DateTime<Utc>,
+) -> Result<(), ReportError> {
+    let Some(replacement) = parse_utc(&run.created_at) else {
+        return Ok(());
+    };
+    let mut candidates = tx.prepare(
+        "SELECT run_id,created_at FROM report_runs WHERE run_kind='report' AND scope_id=? AND target_date=?
+         AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND run_id!=?
+         AND COALESCE(error_code,'') NOT IN ('OUTPUT_CONFLICT_CAPTURED','RUN_SUPERSEDED')"
+    )?;
+    let mut rows = candidates.query(params![run.scope_id, run.target_date, run.run_id])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        if parse_utc(&row.get::<_, String>(1)?).is_some_and(|prior| prior <= replacement) {
+            ids.push(row.get::<_, String>(0)?);
+        }
+    }
+    tx.execute(
+        "UPDATE report_runs SET status='cancelled',error_code='RUN_SUPERSEDED',updated_at=?1,finished_at=?1
+         WHERE run_id IN (SELECT value FROM json_each(?2))", params![timestamp(now),serde_json::to_string(&ids)?]
+    )?;
     Ok(())
 }
 
@@ -503,6 +532,45 @@ impl Store {
 mod tests {
     use super::*;
     use crate::types::new_run_id;
+
+    #[test]
+    fn regeneration_compares_instants_and_cannot_cancel_a_captured_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let instant = parse_utc("2026-12-11T16:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), instant).unwrap();
+        let conn = store.connection().unwrap();
+        let make = |stamp: &str, error: Option<&str>| {
+            let ctx = RunContext::new(new_run_id(), instant, instant.date_naive(), String::new())
+                .unwrap();
+            store.start_scan(&ctx, true, None).unwrap();
+            conn.execute(
+                "UPDATE report_runs SET phase='prepared',created_at=?,error_code=? WHERE run_id=?",
+                params![stamp, error, ctx.run_id],
+            )
+            .unwrap();
+            ctx.run_id
+        };
+        let earlier = make("2026-12-11T23:59:59.999999+08:00", None);
+        let equal = make("2026-12-12T00:00:00+08:00", None);
+        let later = make("2026-12-11T11:00:00.000001-05:00", None);
+        let conflict = make("2026-12-11T01:00:00Z", Some("OUTPUT_CONFLICT_CAPTURED"));
+        let unknown = make("?", None);
+        let current = make("2026-12-11T16:00:00Z", None);
+        supersede_older_attempts(&conn, &store.get(&current).unwrap(), instant).unwrap();
+        for id in [earlier, equal] {
+            assert_eq!(
+                store.get(&id).unwrap().error_code.as_deref(),
+                Some("RUN_SUPERSEDED")
+            );
+        }
+        for id in [later, unknown, current] {
+            assert!(store.get(&id).unwrap().error_code.is_none());
+        }
+        assert_eq!(
+            store.get(&conflict).unwrap().error_code.as_deref(),
+            Some("OUTPUT_CONFLICT_CAPTURED")
+        );
+    }
 
     #[test]
     fn publication_reuses_only_the_exact_validated_database_record() {
