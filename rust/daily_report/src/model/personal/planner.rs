@@ -16,47 +16,7 @@ use crate::{
     ReportError,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-
-fn summary_step(
-    llm: &Llm,
-    context: &RunContext,
-    selection: &Selection,
-    publication: Option<&PublicationRules>,
-) -> Result<PlannedStep, ReportError> {
-    let (version, prompt_version) = if publication.is_some() {
-        (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
-    } else {
-        (DETAILED_PLAN_VERSION, DETAILED_PROMPT_VERSION)
-    };
-    let mut target = json!({"date":context.target_date,"window_start_utc":context.window_start_utc,
-        "window_end_utc":context.window_end_utc,"selection":selection,
-        "summary_prompt_version":prompt_version});
-    if let Some(publication) = publication {
-        target["publication"] = serde_json::to_value(publication)?;
-    }
-    let mut step = PlannedStep {
-        version,
-        kind: StepKind::PersonalSummary,
-        logical_step: SUMMARY_STEP.into(),
-        revision: 0,
-        parent_sha256: None,
-        prompt_sha256: String::new(),
-        schema_sha256: String::new(),
-        target,
-        entries: vec![],
-        facts: vec![],
-        source_map: serde_json::to_value(source_map(selection.sources()))?,
-        coverage: json!({}),
-        output_capacity_bytes: MAX_REPORT_BYTES,
-        request: Value::Null,
-    };
-    let output_tokens = llm
-        .max_tokens
-        .min(llm.verified_max_output_tokens.unwrap_or(llm.max_tokens));
-    freeze_request(&mut step, llm, output_tokens)?;
-    Ok(step)
-}
+use std::collections::BTreeMap;
 
 /// Freeze the complete evidence blocks that actually fit one detailed summary request.
 pub fn prepare_detailed_scan(
@@ -74,54 +34,74 @@ pub(crate) fn prepare_scan(
     publication: Option<&PublicationRules>,
 ) -> Result<PlannedStep, ReportError> {
     full.validate()?;
-    let empty = summary_step(llm, context, &Selection::default(), publication)?;
-    let remaining = empty
+    let (version, prompt_version) = if publication.is_some() {
+        (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
+    } else {
+        (DETAILED_PLAN_VERSION, DETAILED_PROMPT_VERSION)
+    };
+    let mut target = json!({"date":context.target_date,"window_start_utc":context.window_start_utc,
+        "window_end_utc":context.window_end_utc,"selection":Selection::default(),
+        "summary_prompt_version":prompt_version});
+    if let Some(publication) = publication {
+        target["publication"] = serde_json::to_value(publication)?;
+    }
+    let mut step = PlannedStep {
+        version,
+        kind: StepKind::PersonalSummary,
+        logical_step: SUMMARY_STEP.into(),
+        revision: 0,
+        parent_sha256: None,
+        prompt_sha256: String::new(),
+        schema_sha256: String::new(),
+        target,
+        entries: vec![],
+        facts: vec![],
+        source_map: json!({}),
+        coverage: json!({}),
+        output_capacity_bytes: MAX_REPORT_BYTES,
+        request: Value::Null,
+    };
+    let output_tokens = llm
+        .max_tokens
+        .min(llm.verified_max_output_tokens.unwrap_or(llm.max_tokens));
+    freeze_request(&mut step, llm, output_tokens)?;
+    let remaining = step
         .byte_limit(llm)?
-        .checked_sub(empty.bytes()?.len())
+        .checked_sub(step.bytes()?.len())
         .ok_or_else(request_too_large)?;
     if full.materials.is_empty() {
-        return summary_step(llm, context, full, publication);
+        step.target["selection"] = serde_json::to_value(full)?;
+        return Ok(step);
     }
 
-    let included = choose_blocks(&full.materials, remaining)?;
-    if !included.contains(&true) {
-        return Err(request_too_large());
-    }
-
-    // Restore scan order so neighboring rows from one file remain readable together.
+    let (included, file_count) = choose_blocks(&full.materials, remaining)?;
     let mut summary = full.summary.clone();
+    summary.selected_chars = 0;
+    summary.selected_files = file_count;
     let mut materials = Vec::new();
     for (material, included) in full.materials.iter().zip(included) {
+        let path = material.source.relative_path.as_deref();
         if included {
-            materials.push(material.clone());
+            materials.push(material);
+            summary.selected_chars += material.source.excerpt_chars;
         } else {
-            summary.omit(
-                "budget",
-                material
-                    .source
-                    .relative_path
-                    .as_deref()
-                    .unwrap_or("user_input"),
-            );
+            if summary.omissions.get("budget") == Some(&u64::MAX) {
+                return Err(ReportError::new(
+                    "PERSONAL_REPORT_INVALID",
+                    "预算省略材料计数超出范围",
+                ));
+            }
+            summary.omit("budget", path.unwrap_or("user_input"));
         }
     }
-    summary.selected_chars = materials.iter().map(|m| m.source.excerpt_chars).sum();
-    summary.selected_files = materials
-        .iter()
-        .filter_map(|m| m.source.relative_path.as_deref())
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
-    let sent = Selection {
-        materials,
-        summary,
-        gaps: full.gaps.clone(),
-    };
-    let step = summary_step(llm, context, &sent, publication)?;
+    step.target["selection"] = json!({"materials":materials, "summary":summary, "gaps":full.gaps});
+    step.source_map = serde_json::to_value(source_map(materials.iter().map(|m| &m.source)))?;
+    freeze_request(&mut step, llm, output_tokens)?;
     step.check_capacity(llm)?;
     Ok(step)
 }
 
-fn choose_blocks(materials: &[Material], budget: usize) -> Result<Vec<bool>, ReportError> {
+fn choose_blocks(materials: &[Material], budget: usize) -> Result<(Vec<bool>, u64), ReportError> {
     let mut by_path = BTreeMap::<_, Vec<_>>::new();
     for (index, material) in materials.iter().enumerate() {
         if material.text.len() <= budget {
@@ -159,6 +139,10 @@ fn choose_blocks(materials: &[Material], budget: usize) -> Result<Vec<bool>, Rep
         spare -= minimum;
         true
     });
+    if groups.is_empty() {
+        return Err(request_too_large());
+    }
+    let file_count = groups.iter().filter(|(file, _, _)| *file).count() as u64;
     groups.sort_unstable_by_key(|(_, _, blocks)| blocks[0].0);
     let mut included = vec![false; materials.len()];
     let mut later = Vec::new();
@@ -186,7 +170,7 @@ fn choose_blocks(materials: &[Material], budget: usize) -> Result<Vec<bool>, Rep
             spare -= cost;
         }
     }
-    Ok(included)
+    Ok((included, file_count))
 }
 
 fn source_bytes(material: &Material) -> Result<usize, ReportError> {

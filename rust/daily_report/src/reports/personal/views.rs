@@ -1,4 +1,4 @@
-use super::types::{invalid, source_label, EvidenceAttachment, PersonalReport};
+use super::types::{group_index, invalid, source_label, EvidenceAttachment, PersonalReport};
 use crate::{
     reports::template::{environment, template_value},
     ReportError,
@@ -79,16 +79,20 @@ impl PersonalReport {
         let mut value = serde_json::to_value(self)?;
         value["evidence_only"] = json!(evidence_only);
         value["evidence_link"] = json!(evidence_link);
-        let mut gaps = Vec::<serde_json::Value>::new();
+        let mut position = group_index();
+        let mut gaps = Vec::new();
         for gap in &self.gaps {
-            if let Some(group) = gaps.iter_mut().find(|g| g["message"] == gap.message) {
-                group["count"] = json!(group["count"].as_u64().unwrap_or(0) + 1);
+            if let Some((_, count)) = gaps.get_mut(position(&gap.message)) {
+                *count += 1;
             } else {
-                gaps.push(json!({"message":gap.message,"count":1}));
+                gaps.push((&gap.message, 1usize));
             }
         }
-        value["gaps_grouped"] = json!(gaps);
-        value["sources_view"] = json!(self
+        value["gaps_grouped"] = gaps
+            .into_iter()
+            .map(|(message, count)| json!({"message":message, "count":count}))
+            .collect();
+        value["sources_view"] = self
             .sources
             .iter()
             .enumerate()
@@ -98,7 +102,7 @@ impl PersonalReport {
                 "observed":source.observed_at_utc,
                 "refs":self.evidence.get(&source.source_id)})
             })
-            .collect::<Vec<_>>());
+            .collect();
         let mut env = environment();
         env.add_template("personal", template)
             .map_err(|_| invalid("个人日报模板无效"))?;

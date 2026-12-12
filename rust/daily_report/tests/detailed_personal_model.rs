@@ -745,6 +745,205 @@ fn execute(
 }
 
 #[test]
+fn compaction_failure_keeps_a_complete_peer_without_dropping_next_steps() {
+    use ai_daily_report::reports::personal::SCAN_TEMPLATE_V7;
+    let config = llm();
+    let full = selection((1..=16).map(|n| row("a.xlsx", n, "合计")).collect());
+    let mut plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let ids: Vec<_> = full.materials.iter().map(|m| &m.source.source_id).collect();
+    let labels: std::collections::BTreeMap<_, _> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id, format!("S{:03}", i + 1)))
+        .collect();
+    let system = plan.request["messages"][0]["content"].as_str().unwrap();
+    plan.version = 8;
+    plan.target["summary_prompt_version"] = json!(9);
+    plan.target["publication"] = json!({
+        "prompts":{"summary":system.rsplit_once('\n').unwrap().0,"compaction":"合成测试"},
+        "template":SCAN_TEMPLATE_V7,"max_chars":1500,"labels":labels,
+        "evidence_link":format!("attachments/{}.{}.md",context().target_date,"0".repeat(64))
+    });
+    let content = &mut plan.request["messages"][1]["content"];
+    let mut input: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
+    input["max_chars"] = json!(1500);
+    *content = json!(String::from_utf8(canonical_json(&input).unwrap()).unwrap());
+    plan.validate(&config).unwrap();
+    let mut long = item(&full.materials[0], "多引用");
+    long["source_ids"] = json!(ids);
+    let short = item(&full.materials[0], "单引用");
+    let mut next = long.clone();
+    next["kind"] = json!("next_step");
+    let mut wordy = short.clone();
+    wordy["text"] = json!("长".repeat(1501));
+    for (protected, items) in [
+        (false, json!([long, short])),
+        (false, json!([short, long])),
+        (false, json!([wordy, short])),
+        (true, json!([next, short])),
+    ] {
+        let fixture = QuotaRun::new(&plan);
+        let message = json!({"schema_version":5,"items":items}).to_string();
+        let draft = serde_json::to_vec(
+            &json!({"choices":[{"finish_reason":"stop","message":{"content":message}}]}),
+        )
+        .unwrap();
+        let replies = Responses {
+            bodies: vec![draft, b"{}".to_vec()],
+            sent: AtomicUsize::new(0),
+        };
+        let output = generate(&fixture.runner(&config, &replies), &plan);
+        assert_eq!(replies.sent.load(Ordering::Relaxed), 2);
+        if protected {
+            assert_eq!(output.unwrap_err().code, "PERSONAL_REPORT_BODY_TOO_LONG");
+        } else {
+            let ok = output.unwrap();
+            assert_eq!(ok.items.len(), 1);
+            assert_eq!(ok.items[0].title, "单引用");
+            assert_eq!(ok.omitted, 1);
+            assert!(ok.compaction_error.is_some());
+        }
+    }
+}
+
+#[test]
+fn file_and_user_budgets_do_not_borrow_unused_characters() {
+    use ai_daily_report::reports::personal::{MAX_FILE_CHARS, MAX_USER_CHARS};
+    let file = row("a.xlsx", 1, &"🦀".repeat(MAX_FILE_CHARS));
+    let exact = selection(vec![file.clone(), notes(&"中".repeat(MAX_USER_CHARS))]);
+    exact.validate().unwrap();
+    let full = selection(vec![file, row("b.xlsx", 1, "多")]);
+    assert_eq!(full.validate().unwrap_err().code, "PERSONAL_REPORT_INVALID");
+    assert_eq!(
+        prepare_detailed_scan(&llm(), &context(), &full)
+            .unwrap_err()
+            .code,
+        "PERSONAL_REPORT_INVALID"
+    );
+    let user = selection(vec![notes(&"🦀".repeat(MAX_USER_CHARS + 1))]);
+    assert_eq!(user.validate().unwrap_err().code, "USER_INPUT_TOO_LARGE");
+}
+
+#[test]
+fn single_and_joined_quotes_bind_the_exact_text_hash_and_unicode_offsets() {
+    let mut single = row("a.xlsx", 1, "待确认🦀");
+    let summary = &mut single.evidence[0];
+    summary.quote_sha256 = digest(b"wrong");
+    summary.unit_sha256 = summary.quote_sha256.clone();
+    assert_eq!(
+        selection(vec![single]).validate().unwrap_err().message,
+        "原文引用的位置或指纹不一致"
+    );
+    let mut joined = row("a.xlsx", 1, "待确认🦀\n\n第二项");
+    let quote = |text: &str, start: usize| {
+        let mut part = joined.evidence[0].clone();
+        part.quote = text.into();
+        part.quote_sha256 = digest(text.as_bytes());
+        part.unit_sha256 = part.quote_sha256.clone();
+        part.input_start = start;
+        part.input_end = start + text.chars().count();
+        part
+    };
+    joined.evidence = vec![quote("待确认🦀", 0), quote("第二项", 6)];
+    let full = selection(vec![joined]);
+    full.validate().unwrap();
+    let report = ai_daily_report::reports::personal::PersonalReport::from_selection(
+        &context(),
+        "work",
+        &full,
+    );
+    report.validate().unwrap();
+    for failure in ["offset", "hash", "text"] {
+        let mut bad = full.clone();
+        let part = &mut bad.materials[0].evidence[1];
+        match failure {
+            "offset" => part.input_end = usize::MAX,
+            "hash" => {
+                part.quote_sha256 = digest(b"wrong");
+                part.unit_sha256 = part.quote_sha256.clone();
+            }
+            _ => part.quote = "第三项".into(),
+        }
+        let error = bad.validate().unwrap_err();
+        assert_eq!(error.code, "PERSONAL_REPORT_INVALID");
+        assert_eq!(
+            error.message,
+            if failure == "text" {
+                "来源缺少独立依据"
+            } else {
+                "原文引用的位置或指纹不一致"
+            }
+        );
+        let report = ai_daily_report::reports::personal::PersonalReport::from_selection(
+            &context(),
+            "work",
+            &bad,
+        );
+        assert_eq!(
+            report.validate().unwrap_err().code,
+            "PERSONAL_REPORT_INVALID"
+        );
+    }
+}
+
+#[test]
+fn empty_local_inventory_retains_its_frozen_audit_but_sends_no_sources() {
+    let mut llm = llm();
+    let mut empty = Selection::default();
+    empty.summary.observed_files = 10;
+    empty.summary.omit("budget", "不发送.xlsx");
+    empty
+        .gaps
+        .push(ai_daily_report::reports::data::CoverageGap::new(
+            "MISSING",
+            "scan",
+            None,
+            "仅限本地",
+        ));
+    let blank = prepare_detailed_scan(&llm, &context(), &Selection::default()).unwrap();
+    let expected = blank.bytes().unwrap();
+    llm.max_request_utf8_bytes = expected.len();
+    let plan = prepare_detailed_scan(&llm, &context(), &empty).unwrap();
+    assert_eq!(plan.bytes().unwrap(), expected);
+    assert_eq!(plan.target["selection"], json!(empty));
+    plan.validate(&llm).unwrap();
+    llm.max_request_utf8_bytes -= 1;
+    assert_eq!(
+        prepare_detailed_scan(&llm, &context(), &empty)
+            .unwrap_err()
+            .code,
+        "MODEL_REQUEST_TOO_LARGE"
+    );
+}
+
+#[test]
+fn budget_omission_count_reaches_the_limit_without_wrapping_the_audit() {
+    let mut llm = llm();
+    let first = row("a.xlsx", 1, "合计");
+    let one = selection(vec![first.clone()]);
+    llm.max_request_utf8_bytes = prepare_detailed_scan(&llm, &context(), &one)
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .len();
+    let mut full = selection(vec![first, row("b.xlsx", 1, "合计")]);
+    full.summary.omissions.insert("budget".into(), u64::MAX - 1);
+    let plan = prepare_detailed_scan(&llm, &context(), &full).unwrap();
+    assert_eq!(
+        plan.target["selection"]["summary"]["omissions"]["budget"],
+        u64::MAX
+    );
+    plan.validate(&llm).unwrap();
+    full.summary.omissions.insert("budget".into(), u64::MAX);
+    let error = prepare_detailed_scan(&llm, &context(), &full).unwrap_err();
+    assert_eq!(error.code, "PERSONAL_REPORT_INVALID");
+    assert_eq!(error.message, "预算省略材料计数超出范围");
+    assert_eq!(full.summary.omissions["budget"], u64::MAX);
+    llm.max_request_utf8_bytes *= 2;
+    prepare_detailed_scan(&llm, &context(), &full).unwrap();
+}
+
+#[test]
 fn small_request_must_not_exclude_user_notes_to_make_room_for_files() {
     let mut config = llm();
     let file = row("a.xlsx", 1, "金额待复核");
@@ -962,6 +1161,31 @@ fn only_detailed_plans_reject_titles_longer_than_160_unicode_characters() {
         execute(&llm, &legacy, oversized).0.unwrap().items[0].title,
         long
     );
+}
+
+#[test]
+fn matching_json_numbers_still_require_the_same_frozen_sign_bit() {
+    let mut config = llm();
+    let full = selection(vec![notes("记录温度参数")]);
+    for original in [0.0, -0.0] {
+        config.temperature = original;
+        let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+        plan.validate_identity(&config).unwrap();
+        let mut changed = plan.clone();
+        changed.request["temperature"] = json!(-original);
+        assert_eq!(changed.request, plan.request);
+        assert_ne!(changed.bytes().unwrap(), plan.bytes().unwrap());
+        assert_eq!(
+            changed.validate_identity(&config).unwrap_err().code,
+            "MODEL_PLAN_IDENTITY_MISMATCH"
+        );
+        changed.request["temperature"] = json!(original);
+        changed.request["messages"][1]["content"] = json!("改写后的请求");
+        assert_eq!(
+            changed.validate_identity(&config).unwrap_err().code,
+            "MODEL_PLAN_IDENTITY_MISMATCH"
+        );
+    }
 }
 
 #[test]

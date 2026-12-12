@@ -11,7 +11,9 @@ use chrono::{DateTime, Utc};
 use daily_parsers::contract::SourceRange;
 use minijinja::{Environment, Template, Value};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 
 pub use crate::types::{MAX_FILE_CHARS, MAX_USER_CHARS};
 pub const MAX_INPUT_CHARS: usize = MAX_FILE_CHARS + MAX_USER_CHARS;
@@ -117,28 +119,41 @@ impl Selection {
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {
+        self.validate_with_file_limit(MAX_FILE_CHARS)
+    }
+
+    pub(crate) fn validate_frozen(&self) -> Result<(), ReportError> {
+        self.validate_with_file_limit(MAX_INPUT_CHARS)
+    }
+
+    fn validate_with_file_limit(&self, file_limit: usize) -> Result<(), ReportError> {
         let mut ids = BTreeSet::new();
-        let mut chars = 0;
+        let (mut file_chars, mut user_chars) = (0, 0);
         for material in &self.materials {
-            material.source.validate()?;
-            if !ids.insert(&material.source.source_id)
-                || !matches_excerpt(&material.source, &material.text)
-            {
+            let source = &material.source;
+            source.validate()?;
+            if !ids.insert(&source.source_id) || !matches_excerpt(source, &material.text) {
                 return Err(invalid("选入材料身份或正文不一致"));
             }
-            validate_evidence(&material.source, &material.evidence, &material.text)?;
-            chars += material.source.excerpt_chars;
-            if material.source.source_kind == "user_statement"
-                && material.source.excerpt_chars > MAX_USER_CHARS
-            {
+            if source.source_kind == "file" {
+                if join_evidence_quotes(&material.evidence) != material.text {
+                    return Err(invalid("来源缺少独立依据"));
+                }
+                file_chars += source.excerpt_chars;
+            } else {
+                user_chars = source.excerpt_chars;
+            }
+            validate_evidence(source, &material.evidence)?;
+            if user_chars > MAX_USER_CHARS {
                 return Err(ReportError::new(
                     "USER_INPUT_TOO_LARGE",
                     "单日补充最多 2,000 字",
                 ));
             }
         }
-        if chars > MAX_INPUT_CHARS
-            || chars != self.summary.selected_chars
+        if file_chars > file_limit
+            || self.summary.selected_chars > MAX_INPUT_CHARS
+            || file_chars + user_chars != self.summary.selected_chars
             || self.summary.omitted_paths.len() > 10
         {
             return Err(invalid("选入材料超过范围或字符统计不一致"));
@@ -239,31 +254,29 @@ pub fn body_chars(items: &[PersonalItem]) -> usize {
         .sum()
 }
 
-fn join_evidence_quotes(refs: &[EvidenceRef]) -> String {
+fn join_evidence_quotes(refs: &[EvidenceRef]) -> Cow<'_, str> {
+    if let [only] = refs {
+        return Cow::Borrowed(&only.quote);
+    }
     refs.iter()
         .map(|r| r.quote.as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
+        .into()
 }
 
 fn matches_excerpt(source: &ReportSource, text: &str) -> bool {
     text.chars().count() == source.excerpt_chars && digest(text.as_bytes()) == source.excerpt_sha256
 }
 
-fn validate_evidence(
-    source: &ReportSource,
-    refs: &[EvidenceRef],
-    text: &str,
-) -> Result<(), ReportError> {
+fn validate_evidence(source: &ReportSource, refs: &[EvidenceRef]) -> Result<(), ReportError> {
     if source.source_kind == "user_statement" {
-        if !refs.is_empty()
-            || source.content_sha256.as_deref() != Some(digest(text.as_bytes()).as_str())
-        {
+        if !refs.is_empty() || source.content_sha256.as_ref() != Some(&source.excerpt_sha256) {
             return Err(invalid("用户原文或来源不一致"));
         }
         return Ok(());
     }
-    if refs.is_empty() || join_evidence_quotes(refs) != text {
+    if refs.is_empty() {
         return Err(invalid("来源缺少独立依据"));
     }
     let mut offset = 0;
@@ -273,7 +286,11 @@ fn validate_evidence(
             || !valid_hash(&r.raw_sha256)
             || !valid_hash(&r.unit_sha256)
             || r.quote.is_empty()
-            || digest(r.quote.as_bytes()) != r.quote_sha256
+            || if refs.len() == 1 {
+                source.excerpt_sha256 != r.quote_sha256
+            } else {
+                digest(r.quote.as_bytes()) != r.quote_sha256
+            }
             || r.unit_sha256 != r.quote_sha256
             || r.unit_char_start != 0
             || matches!(r.side.as_str(), "after" | "current")
@@ -477,28 +494,31 @@ impl PersonalReport {
         {
             return Err(invalid("日报日期、格式或篇幅无效"));
         }
-        let mut ids = BTreeSet::new();
+        let mut sources = BTreeMap::new();
         for source in &self.sources {
             source.validate()?;
             if self.schema_version == 6 {
                 block_context(source)?;
             }
-            if !ids.insert(source.source_id.clone()) {
+            if sources.insert(source.source_id.as_str(), source).is_some() {
                 return Err(invalid("来源编号重复"));
             }
             let refs = self.references(source);
             let text = if source.source_kind == "user_statement" {
-                self.user_notes.clone()
+                Cow::Borrowed(self.user_notes.as_str())
             } else {
                 join_evidence_quotes(refs)
             };
             if !matches_excerpt(source, &text) {
                 return Err(invalid("长期依据与来源指纹不一致"));
             }
-            validate_evidence(source, refs, &text)?;
+            validate_evidence(source, refs)?;
         }
-        if self.evidence.keys().any(|id| !ids.contains(id))
-            || !self.user_notes.is_empty() && !ids.contains("user_input")
+        if self
+            .evidence
+            .keys()
+            .any(|id| !sources.contains_key(id.as_str()))
+            || !self.user_notes.is_empty() && !sources.contains_key("user_input")
             || self.quality == "no_changes"
                 && (!self.items.is_empty()
                     || !self.sources.is_empty()
@@ -508,7 +528,7 @@ impl PersonalReport {
         {
             return Err(invalid("日报来源或质量状态不一致"));
         }
-        validate_items(&self.items, &self.sources)
+        validate_item_sources(&self.items, &sources)
     }
 
     pub(crate) fn validate_saved(&self) -> Result<(), ReportError> {
@@ -551,6 +571,14 @@ pub(crate) fn source_label(index: usize) -> String {
     format!("S{:03}", index + 1)
 }
 
+pub(super) fn group_index<K: Eq + Hash>() -> impl FnMut(K) -> usize {
+    let mut positions = HashMap::new();
+    move |key| {
+        let next = positions.len();
+        *positions.entry(key).or_insert(next)
+    }
+}
+
 pub(crate) fn compile_template<'env, 'source>(
     env: &'env Environment<'source>,
     template: &'source str,
@@ -564,6 +592,18 @@ pub(super) fn fragment(template: &Template<'_, '_>, view: Value) -> Result<Strin
         .render(view)
         .map_err(|_| invalid("个人日报排版失败"))?;
     Ok(format!("{}\n", normalize_newlines(&text).trim_end()))
+}
+
+pub(super) fn literal_search(rendered: &str) -> impl FnMut(&str) -> bool + '_ {
+    let mut rest = rendered;
+    move |literal| {
+        if let Some((_, tail)) = rest.split_once(literal) {
+            rest = tail;
+            true
+        } else {
+            rendered.contains(literal)
+        }
+    }
 }
 
 pub(super) fn validate_attachment_link(markdown: &str, link: &str) -> Result<(), ReportError> {

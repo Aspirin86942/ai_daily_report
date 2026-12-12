@@ -88,10 +88,13 @@ pub(super) fn request_source(material: &Material, detailed: bool) -> Value {
     let source = &material.source;
     let mut value = json!({
         "source_id":source.source_id,"path":source.relative_path,"source_kind":source.source_kind,
-        "text_unverified":source.unverified(),"text":material.text,
-        "parts":material.evidence.iter().map(|e| json!({"side":e.side,"start":e.input_start,
-            "end":e.input_end,"ranges":e.ranges})).collect::<Vec<_>>()
+        "text_unverified":source.unverified(),"text":material.text
     });
+    value["parts"] = material
+        .evidence
+        .iter()
+        .map(|e| json!({"side":e.side,"start":e.input_start,"end":e.input_end,"ranges":e.ranges}))
+        .collect();
     if detailed {
         if let Some(context) = source.coverage_limits["personal"].get("context") {
             value["context"] = context.clone();
@@ -122,7 +125,7 @@ pub(in crate::model) struct FrozenStep<'a> {
 impl<'a> FrozenStep<'a> {
     pub(super) fn read(plan: &'a PlannedStep) -> Result<Self, ReportError> {
         let selection = Selection::deserialize(&plan.target["selection"])?;
-        selection.validate()?;
+        selection.validate_frozen()?;
         let sources = source_map(selection.sources());
         if plan.source_map != serde_json::to_value(&sources)?
             || !plan.entries.is_empty()

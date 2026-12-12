@@ -6,7 +6,7 @@ use super::{
 use crate::reports::personal::{
     body_chars, source_map, validate_item_sources, ItemKind, PersonalItem, Selection,
     StatementKind, MAX_BODY_CHARS, MAX_ITEMS, MAX_OVERVIEW_CHARS, MAX_SUMMARY_CHARS,
-    MAX_SUMMARY_ITEMS,
+    MAX_SUMMARY_ITEMS, SCAN_TEMPLATE_V7,
 };
 use crate::{
     config::Llm,
@@ -60,7 +60,10 @@ impl PlannedStep {
             return Err(mismatch());
         }
         let bytes = canonical_json(&request)?;
-        if bytes != self.bytes()? {
+        let temperature = |value: &Value| value["temperature"].as_f64().map(f64::to_bits);
+        let identical =
+            request == self.request && temperature(&request) == temperature(&self.request);
+        if !identical && bytes != self.bytes()? {
             return Err(mismatch());
         }
         Ok((frozen, bytes))
@@ -75,21 +78,38 @@ impl FrozenStep<'_> {
         error: ReportError,
     ) -> Result<PersonalOutput, ReportError> {
         let priorities = source_priorities(&self.selection);
-        while self.measure(&output.items)? > cap {
-            if output.items.len() <= 1 || !omit_lowest_priority(&mut output.items, &priorities) {
-                if self.publication.is_some() {
-                    return Err(ReportError::new(
-                        "PERSONAL_REPORT_BODY_TOO_LONG",
-                        format!(
-                            "精简未能形成 1,500 字以内的完整事项和下一步（{}）",
-                            error.code
-                        ),
-                    ));
+        let original = output.items.len();
+        let fitted = if let Some(rules) = self
+            .publication
+            .as_ref()
+            .filter(|rules| rules.template == SCAN_TEMPLATE_V7)
+        {
+            rules.fit_items(&mut output.items, |item| priority(item, &priorities))?
+        } else {
+            loop {
+                if output.items.len() <= 1 || !omit_lowest_priority(&mut output.items, &priorities)
+                {
+                    break false;
                 }
-                return Err(error);
+                if self.measure(&output.items)? <= cap {
+                    break true;
+                }
             }
-            output.omitted += 1;
+        };
+        if !fitted {
+            return Err(if self.publication.is_some() {
+                ReportError::new(
+                    "PERSONAL_REPORT_BODY_TOO_LONG",
+                    format!(
+                        "精简未能形成 1,500 字以内的完整事项和下一步（{}）",
+                        error.code
+                    ),
+                )
+            } else {
+                error
+            });
         }
+        output.omitted += original - output.items.len();
         output.compaction_error = Some(error.code);
         Ok(output)
     }
@@ -111,18 +131,24 @@ fn priority(item: &PersonalItem, priorities: &BTreeMap<&str, u8>) -> u8 {
         .unwrap_or(255)
 }
 
+fn removable<'a>(
+    items: &'a [PersonalItem],
+    priorities: &'a BTreeMap<&str, u8>,
+) -> impl Iterator<Item = (u8, usize)> + 'a {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind != ItemKind::NextStep)
+        .map(|(index, item)| (priority(item, priorities), index))
+}
+
 /// Preserve action items and the original display order during last-resort omission.
 pub(crate) fn omit_lowest_priority(
     items: &mut Vec<PersonalItem>,
     priorities: &BTreeMap<&str, u8>,
 ) -> bool {
-    let candidate = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.kind != ItemKind::NextStep)
-        .max_by_key(|(index, item)| (priority(item, priorities), *index))
-        .map(|(index, _)| index);
-    if let Some(index) = candidate {
+    let candidate = removable(items, priorities).max();
+    if let Some((_, index)) = candidate {
         items.remove(index);
         true
     } else {
@@ -287,4 +313,79 @@ fn validate_compaction(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_budget_matches_item_by_item_rendering_in_original_order() {
+        let ids = ["a", "b", "c", "d", "e"];
+        let priorities = BTreeMap::from([("a", 4), ("b", 1), ("c", 1), ("d", 0), ("e", 2)]);
+        let draft: Vec<_> = (0..128)
+            .map(|i| PersonalItem {
+                title: format!("事项 {i}"),
+                text: "金额需要确认。🦀".into(),
+                kind: if i % 37 == 3 {
+                    ItemKind::NextStep
+                } else {
+                    ItemKind::Progress
+                },
+                statement_kind: StatementKind::Uncertain,
+                source_ids: ids
+                    .iter()
+                    .cycle()
+                    .skip(i % 5)
+                    .take(i % 3 + 1)
+                    .map(|id| id.to_string())
+                    .collect(),
+            })
+            .collect();
+        let mut rules = bounded::PublicationRules {
+            prompts: bounded::PersonalPrompts {
+                summary: "s".into(),
+                compaction: "c".into(),
+            },
+            labels: ids
+                .iter()
+                .map(|key| (key.to_string(), key.to_string()))
+                .collect(),
+            evidence_link: "attachments/2026-12-12.abc.md".into(),
+            template: SCAN_TEMPLATE_V7.to_owned(),
+            max_chars: 1500,
+        };
+        for size in [1, 2, 4, 9, 16, 31, 128] {
+            for limit in [1, 80, 150, 1499, 1500, 1501] {
+                rules.max_chars = limit;
+                let mut expected = draft[..size].to_vec();
+                let mut actual = expected.clone();
+                let fitted = rules
+                    .fit_items(&mut actual, |item| priority(item, &priorities))
+                    .unwrap();
+                let costs: Vec<_> = expected
+                    .iter()
+                    .map(|item| rules.body_chars(std::slice::from_ref(item)).unwrap())
+                    .collect();
+                assert_eq!(
+                    rules.body_chars(&expected).unwrap(),
+                    costs.iter().sum::<usize>()
+                );
+                let mut costs = costs;
+                while costs.iter().sum::<usize>() > limit && expected.len() > 1 {
+                    let Some((_, index)) = removable(&expected, &priorities).max() else {
+                        break;
+                    };
+                    costs.remove(index);
+                    expected.remove(index);
+                }
+                if rules.body_chars(&expected).unwrap() <= limit {
+                    assert!(fitted);
+                    assert_eq!(json!(actual), json!(expected), "size={size}, limit={limit}");
+                } else {
+                    assert!(!fitted);
+                }
+            }
+        }
+    }
 }

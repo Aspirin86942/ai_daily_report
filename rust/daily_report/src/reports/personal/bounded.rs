@@ -1,7 +1,8 @@
 use super::material::{MaterialRenderer, MaterialView};
 use super::types::{
-    compile_template, fragment, invalid, material_labels, too_large, validate_attachment_link,
-    EvidenceAttachment, PersonalItem, PersonalReport, MAX_BODY_CHARS, MAX_REPORT_BYTES,
+    compile_template, fragment, invalid, literal_search, material_labels, too_large,
+    validate_attachment_link, EvidenceAttachment, PersonalItem, PersonalReport, MAX_BODY_CHARS,
+    MAX_REPORT_BYTES,
 };
 use crate::{reports::template, ReportError};
 use minijinja::{context, Template};
@@ -22,17 +23,19 @@ pub(crate) fn bounded_body(
             "evidence_link":link, "no_changes":no_changes,
         })),
     )?;
-    if body.trim().is_empty()
-        || items.iter().any(|item| {
-            !body.contains(&template::markdown_inline(&item.title))
-                || !body.contains(&template::markdown_lines(&item.text))
-                || item.source_ids.iter().any(|id| {
-                    labels.get(id).is_none_or(|label| {
-                        !body.contains(&format!("[{label}]({link}#{})", label.to_ascii_lowercase()))
+    let complete = {
+        let mut printed = literal_search(&body);
+        items.iter().all(|item| {
+            printed(&template::markdown_inline(&item.title))
+                && printed(&template::markdown_lines(&item.text))
+                && item.source_ids.iter().all(|id| {
+                    labels.get(id).is_some_and(|label| {
+                        printed(&format!("[{label}]({link}#{})", label.to_ascii_lowercase()))
                     })
                 })
         })
-    {
+    };
+    if body.trim().is_empty() || !complete {
         return Err(invalid("正文模板缺少完整事项或依据引用"));
     }
     Ok(body)
@@ -42,6 +45,31 @@ impl PersonalReport {
     pub(crate) fn prepare_bounded_attachment(
         &self,
         template: &str,
+        frozen_link: Option<&str>,
+    ) -> Result<EvidenceAttachment, ReportError> {
+        let current = self.render_bounded_attachment(template, true);
+        let Some(expected) = frozen_link else {
+            return current;
+        };
+        match current {
+            Ok(attachment) if attachment.link(&self.date) == expected => return Ok(attachment),
+            Err(error) if error.code != "PERSONAL_REPORT_TOO_LARGE" => return Err(error),
+            _ => {}
+        }
+        let historical = self.render_bounded_attachment(template, false)?;
+        if historical.link(&self.date) != expected {
+            return Err(ReportError::new(
+                "SNAPSHOT_CONTEXT_MISMATCH",
+                "冻结计划与完整依据指纹不一致",
+            ));
+        }
+        Ok(historical)
+    }
+
+    fn render_bounded_attachment(
+        &self,
+        template: &str,
+        exact_columns: bool,
     ) -> Result<EvidenceAttachment, ReportError> {
         self.validate_content()?;
         let env = template::environment();
@@ -61,7 +89,13 @@ impl PersonalReport {
         // UTF-8 uses up to four bytes per Unicode scalar in the final body.
         check_attachment_budget(markdown.len(), 0)?;
         let labels = material_labels(&self.sources);
-        let mut materials = MaterialRenderer::new(self, MaterialView::Bounded(template));
+        let mut materials = MaterialRenderer::new(
+            self,
+            MaterialView::Bounded {
+                template,
+                exact_columns,
+            },
+        );
         for source in &self.sources {
             let block = materials.render(&render, source, &labels[&source.source_id])?;
             check_attachment_budget(markdown.len() + 1 + block.len(), 0).map_err(|_| {
@@ -155,8 +189,8 @@ fn check_attachment_budget(attachment: usize, wrappers: usize) -> Result<(), Rep
 mod tests {
     use super::check_attachment_budget;
     use crate::reports::personal::{
-        compact_ranges_label, Material, PersonalReport, Selection, SelectionSummary,
-        DETAILED_SCAN_TEMPLATE, MAX_BODY_CHARS, MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
+        compact_ranges_label, Material, PersonalReport, Selection, DETAILED_SCAN_TEMPLATE,
+        MAX_BODY_CHARS, MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
     };
     use crate::{
         infra::json::digest,
@@ -175,7 +209,7 @@ mod tests {
         range
     }
 
-    fn test_report(block_count: usize, omitted_rows: u64) -> (PersonalReport, String) {
+    fn test_selection(block_count: usize, omitted_rows: u64) -> (RunContext, Selection, String) {
         let context = RunContext::new(
             new_run_id(),
             "2026-11-26T01:00:00Z"
@@ -232,18 +266,22 @@ mod tests {
                 priority: 1,
             });
         }
-        let selection = Selection {
-            summary: SelectionSummary {
-                observed_files: 1,
-                inspected_files: 1,
-                selected_files: 1,
-                selected_chars: materials.iter().map(|m| m.source.excerpt_chars).sum(),
-                ..Default::default()
-            },
-            materials,
-            gaps: vec![],
-        };
+        let mut selection = Selection::from_user_note(String::new(), context.started_at);
+        selection.summary.observed_files = 1;
+        selection.summary.inspected_files = 1;
+        selection.summary.selected_files = 1;
+        selection.summary.selected_chars = materials.iter().map(|m| m.source.excerpt_chars).sum();
+        selection.materials = materials;
         selection.validate().unwrap();
+        (context, selection, header)
+    }
+
+    fn test_report(block_count: usize, omitted_rows: u64) -> (PersonalReport, String) {
+        let (context, selection, header) = test_selection(block_count, omitted_rows);
+        let frozen = json!(selection);
+        assert_eq!(frozen["summary"].as_object().unwrap().len(), 7);
+        let selection: Selection = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(json!(selection), frozen);
         (
             PersonalReport::from_selection(&context, "work", &selection),
             header,
@@ -251,10 +289,63 @@ mod tests {
     }
 
     #[test]
+    fn fresh_omissions_never_cover_unrelated_columns_after_freezing() {
+        let (ctx, mut fresh, _) = test_selection(1, 0);
+        let whole_row = SourceRange::new(SourceRangeUnit::SheetRow, 11, 12, Some("汇总".into()));
+        fresh.materials[0].source.coverage_limits["evidence_audit"]["omitted_ranges"] = json!([
+            col_range(9, 5, 8),
+            col_range(8, 2, 4),
+            col_range(10, 5, 8),
+            col_range(8, 7, 8),
+            whole_row
+        ]);
+        let frozen = json!(fresh);
+        let restored: Selection = serde_json::from_value(frozen.clone()).unwrap();
+        assert_eq!(json!(restored), frozen);
+        let report = PersonalReport::from_selection(&ctx, "work", &restored);
+        let text = report
+            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+            .unwrap()
+            .markdown;
+        assert!(text.contains("第 8 行，第 2–3 列"));
+        assert!(text.contains("第 8 行，第 7 列"));
+        assert!(text.contains("第 9–10 行，第 5–7 列"));
+        assert!(text.contains("汇总 · 第 11 行\n"));
+        assert!(!text.contains("第 8–10 行"));
+    }
+
+    #[test]
     fn shared_material_keeps_both_attachment_formats_byte_stable() {
         let (mut report, _) = test_report(3, 2);
         report.schema_version = 6;
-        let bounded = report.prepare_bounded_attachment(SCAN_TEMPLATE_V7).unwrap();
+        let historical = format!(
+            "attachments/{}.df0fad3fae54d1a5ee7453d7f82042c4418d76aa4e283bbeab73133ffc456f6d.md",
+            report.date
+        );
+        let bounded = report
+            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, Some(&historical))
+            .unwrap();
+        let current = report
+            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+            .unwrap();
+        assert_ne!(bounded.sha256, current.sha256);
+        assert_eq!(
+            report
+                .prepare_bounded_attachment(SCAN_TEMPLATE_V7, Some(&current.link(&report.date)))
+                .unwrap()
+                .markdown,
+            current.markdown
+        );
+        assert_eq!(
+            report
+                .prepare_bounded_attachment(
+                    SCAN_TEMPLATE_V7,
+                    Some(&super::EvidenceAttachment::placeholder_link(&report.date))
+                )
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_CONTEXT_MISMATCH"
+        );
         report
             .render_detailed_output(DETAILED_SCAN_TEMPLATE)
             .unwrap();
@@ -285,7 +376,9 @@ mod tests {
     #[test]
     fn bounded_attachment_deduplicates_repeated_context_and_coalesces_omitted_ranges() {
         let (report, header) = test_report(300, 500);
-        let attachment = report.prepare_bounded_attachment(SCAN_TEMPLATE_V7).unwrap();
+        let attachment = report
+            .render_bounded_attachment(SCAN_TEMPLATE_V7, false)
+            .unwrap();
         assert!(attachment.markdown.len() < MAX_REPORT_BYTES);
         let full_header = format!(
             "<pre><code>{}</code></pre>",
@@ -317,7 +410,9 @@ mod tests {
             "{% if part.previous %}[查看相同原文](#{{ part.previous }})\n{% else %}<a id=\"{{ part.anchor }}\"></a>\n<pre><code>{{ part.text | source_verbatim }}</code></pre>\n{% endif %}",
             "<a id=\"{{ part.anchor }}\"></a>\n<pre><code>{{ part.text | source_verbatim }}</code></pre>\n",
         );
-        let legacy = small.prepare_bounded_attachment(&legacy_template).unwrap();
+        let legacy = small
+            .prepare_bounded_attachment(&legacy_template, None)
+            .unwrap();
         assert_eq!(legacy.markdown.matches(&full_header).count(), 2);
         assert!(!legacy.markdown.contains("[查看相同原文]"));
     }
@@ -343,6 +438,99 @@ mod tests {
         assert_eq!(
             compact_ranges_label(&[range(1, 3), range(3, 5)]),
             "汇总 · 第 1–4 行，第 1–3 列"
+        );
+    }
+
+    #[test]
+    fn range_groups_keep_first_order_normalized_labels_and_distinct_units() {
+        let mut first = col_range(9, 5, 8);
+        first.label = Some("汇\r\n总".into());
+        let mut more = col_range(9, 1, 6);
+        more.label = Some("汇  总".into());
+        let mut table = more.clone();
+        table.unit = SourceRangeUnit::TableRow;
+        assert_eq!(
+            compact_ranges_label(&[first, col_range(1, 7, 9), table, more]),
+            "汇  总 · 第 9 行，第 1–7 列、汇总 · 第 1 行，第 7–8 列、汇  总 · 第 9 行，第 1–5 列"
+        );
+        let overlap: Vec<_> = (1..=4096).rev().map(|row| col_range(row, 1, 6)).collect();
+        assert_eq!(
+            compact_ranges_label(&overlap),
+            "汇总 · 第 1–4096 行，第 1–5 列"
+        );
+    }
+
+    #[test]
+    fn frozen_templates_can_reorder_or_reuse_literals_but_must_print_every_link() {
+        use crate::reports::personal::{
+            compile_template, material_labels, ItemKind, PersonalItem, StatementKind,
+        };
+        let (report, _) = test_report(2, 0);
+        let labels = material_labels(&report.sources);
+        let item = PersonalItem {
+            title: "标题".into(),
+            text: "金额 < 8".into(),
+            kind: ItemKind::Progress,
+            statement_kind: StatementKind::Observed,
+            source_ids: report.sources.iter().map(|s| s.source_id.clone()).collect(),
+        };
+        let env = crate::reports::environment();
+        let render = |text: &str| {
+            super::bounded_body(
+                &compile_template(&env, text).unwrap(),
+                &[item.clone(), item.clone()],
+                &labels,
+                "e",
+                false,
+            )
+        };
+        let body = "[S002](e#s002) 金额 &lt; 8 [S001](e#s001) 标题";
+        assert_eq!(render(body).unwrap(), format!("{body}\n"));
+        for needle in ["[S002](e#s002)", "金额 &lt; 8", "标题"] {
+            assert_eq!(
+                render(&body.replace(needle, "")).unwrap_err().code,
+                "PERSONAL_REPORT_INVALID"
+            );
+        }
+    }
+
+    #[test]
+    fn omissions_and_historical_gap_messages_keep_first_seen_order() {
+        use crate::reports::data::CoverageGap;
+        let (mut report, _) = test_report(1, 0);
+        let mut a = col_range(9, 5, 8);
+        a.label = Some("甲".into());
+        let mut b = col_range(3, 2, 4);
+        b.label = Some("乙".into());
+        let mut c = col_range(8, 2, 4);
+        c.label = Some("甲".into());
+        report.sources[0].coverage_limits["evidence_audit"]["omitted_ranges"] = json!([a, b, c]);
+        let attachment = report
+            .render_bounded_attachment(SCAN_TEMPLATE_V7, false)
+            .unwrap();
+        assert!(
+            attachment
+                .markdown
+                .find("甲 · 第 8–9 行，第 2–7 列")
+                .unwrap()
+                < attachment.markdown.find("乙 · 第 3 行，第 2–3 列").unwrap()
+        );
+        report.gaps = ["乙", "甲", "乙", "丙", "甲"]
+            .iter()
+            .map(|s| CoverageGap::new("gap", "scan", None, s))
+            .collect();
+        let body = report
+            .render("{% for g in gaps_grouped %}{{ g.message }}{{ g.count }}{% endfor %}")
+            .unwrap();
+        assert_eq!(body, "乙2甲2丙1\n");
+        report.sources[0].coverage_limits["evidence_audit"]["omitted_ranges"][1]["start"] =
+            json!(0);
+        assert_eq!(
+            report
+                .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+                .unwrap_err()
+                .message,
+            "未覆盖范围位置无效"
         );
     }
 }

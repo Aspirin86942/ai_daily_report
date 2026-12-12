@@ -2,7 +2,7 @@ use crate::{
     reports::{
         environment,
         personal::{
-            bounded_body, compile_template, EvidenceAttachment, PersonalItem, Selection,
+            bounded_body, compile_template, EvidenceAttachment, ItemKind, PersonalItem, Selection,
             MAX_BODY_CHARS,
         },
     },
@@ -43,15 +43,56 @@ impl PublicationRules {
 
     pub(super) fn body_chars(&self, items: &[PersonalItem]) -> Result<usize, ReportError> {
         let env = environment();
-        Ok(bounded_body(
-            &compile_template(&env, &self.template)?,
-            items,
-            &self.labels,
-            &self.evidence_link,
-            false,
-        )?
-        .chars()
-        .count())
+        self.measure(&compile_template(&env, &self.template)?, items)
+    }
+
+    fn measure(
+        &self,
+        template: &minijinja::Template<'_, '_>,
+        items: &[PersonalItem],
+    ) -> Result<usize, ReportError> {
+        Ok(
+            bounded_body(template, items, &self.labels, &self.evidence_link, false)?
+                .chars()
+                .count(),
+        )
+    }
+
+    pub(super) fn fit_items(
+        &self,
+        items: &mut Vec<PersonalItem>,
+        priority: impl Fn(&PersonalItem) -> u8,
+    ) -> Result<bool, ReportError> {
+        let env = environment();
+        let template = compile_template(&env, &self.template)?;
+        let mut order: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.kind != ItemKind::NextStep, priority(item), index))
+            .collect();
+        order.sort_unstable();
+        let mut keep = vec![false; items.len()];
+        let mut remaining = self.max_chars;
+        let mut skipped = None;
+        for (optional, rank, index) in order {
+            if skipped.is_some_and(|best| best != rank) {
+                break;
+            }
+            let cost = self.measure(&template, std::slice::from_ref(&items[index]))?;
+            if let Some(rest) = remaining.checked_sub(cost) {
+                remaining = rest;
+                keep[index] = true;
+            } else if !optional {
+                return Ok(false);
+            } else if remaining == self.max_chars {
+                skipped = Some(rank);
+            } else {
+                break;
+            }
+        }
+        let mut keep = keep.into_iter();
+        items.retain(|_| keep.next().unwrap());
+        Ok(!items.is_empty() && self.measure(&template, items)? <= self.max_chars)
     }
 }
 

@@ -206,8 +206,12 @@ impl PersonalInput {
         &self,
         root_alias: &str,
     ) -> Result<EvidenceAttachment, ReportError> {
+        let link = self
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.target["publication"]["evidence_link"].as_str());
         PersonalReport::from_selection(&self.context, root_alias, &self.selection)
-            .prepare_bounded_attachment(&self.template)
+            .prepare_bounded_attachment(&self.template, link)
     }
 
     fn publication_rules(
@@ -341,7 +345,7 @@ impl FrozenPersonalInput {
                 })?;
                 let input: PersonalInput = serde_json::from_value(value)?;
                 input.context.validate()?;
-                input.selection.validate()?;
+                input.selection.validate_frozen()?;
                 if input.input_fingerprint != fingerprint(&input.fingerprint_fields())? {
                     return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
                 }
