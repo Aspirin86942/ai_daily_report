@@ -126,7 +126,6 @@ def compress_fixture_file(path):
 
 class SyntheticTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(tool, "plan maintenance script is not implemented")
         self.f = Fixture()
         self.addCleanup(self.f.close)
 
@@ -134,10 +133,6 @@ class SyntheticTests(unittest.TestCase):
         with self.assertRaises(tool.ToolError) as raised:
             operation()
         self.assertEqual(raised.exception.code, expected, str(raised.exception))
-
-    def require_task2(self):
-        for name in ("apply_manifest", "verify_manifest"):
-            self.assertTrue(callable(getattr(tool, name, None)), f"{name} is missing")
 
     def freeze(self):
         manifest = tool.scan_manifest(self.f.root)
@@ -408,12 +403,7 @@ class WindowTests(SyntheticTests):
             self.assert_code("TASK_RUNNING", lambda: tool.write_manifest(manifest, self.f.evidence))
         self.assertFalse(self.f.evidence.exists())
 
-    # Break caught: scanning more than 100 files without returning to the scheduler gate.
-    def test_scan_pauses_at_100_file_boundary(self):
-        for index in range(105):
-            path = self.f.root / ALLOWED[0] / f"batch-{index:03}" / "body.md"
-            path.parent.mkdir()
-            path.write_bytes(b"synthetic")
+    def scan_until_task_running(self, running_states):
         original = tool._file_metadata
         observed = set()
 
@@ -421,11 +411,24 @@ class WindowTests(SyntheticTests):
             observed.add(str(stream.name))
             return original(stream)
 
-        windows = iter((False, True))
-        with mock.patch.object(tool.files, "datetime", BatchClock), \
-             mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
-             mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
+        windows = iter(running_states)
+        with (
+            mock.patch.object(tool.files, "datetime", BatchClock),
+            mock.patch.object(tool, "_file_metadata", side_effect=metadata),
+            mock.patch.object(
+                tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))
+            ),
+        ):
             self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
+        return observed
+
+    # Break caught: scanning more than 100 files without returning to the scheduler gate.
+    def test_scan_pauses_at_100_file_boundary(self):
+        for index in range(105):
+            path = self.f.root / ALLOWED[0] / f"batch-{index:03}" / "body.md"
+            path.parent.mkdir()
+            path.write_bytes(b"synthetic")
+        observed = self.scan_until_task_running((False, True))
         self.assertEqual(len(observed), 100)
 
     # Break caught: ignoring the byte threshold when fewer than 100 files are present.
@@ -434,18 +437,7 @@ class WindowTests(SyntheticTests):
         first.parent.mkdir()
         with first.open("wb") as stream:
             stream.truncate(268_435_456 + 123)
-        original = tool._file_metadata
-        observed = set()
-
-        def metadata(stream):
-            observed.add(str(stream.name))
-            return original(stream)
-
-        windows = iter((False, True))
-        with mock.patch.object(tool.files, "datetime", BatchClock), \
-             mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
-             mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
-            self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
+        observed = self.scan_until_task_running((False, True))
         self.assertEqual(observed, {str(first)})
         self.assertEqual(first.stat().st_size, 268_435_579)
 
@@ -459,18 +451,7 @@ class WindowTests(SyntheticTests):
             path = self.f.root / ALLOWED[0] / f"batch-{index:03}" / "body.md"
             path.parent.mkdir()
             path.write_bytes(b"synthetic")
-        original = tool._file_metadata
-        observed = set()
-
-        def metadata(stream):
-            observed.add(str(stream.name))
-            return original(stream)
-
-        windows = iter((False, False, True))
-        with mock.patch.object(tool.files, "datetime", BatchClock), \
-             mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
-             mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
-            self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
+        observed = self.scan_until_task_running((False, False, True))
         self.assertEqual(len(observed), 100)
 
     # Break caught: the 100-file gate discards bytes already counted toward the 256 MiB gate.
@@ -484,18 +465,7 @@ class WindowTests(SyntheticTests):
             path = self.f.root / ALLOWED[0] / f"batch-{index:03}" / "body.md"
             path.parent.mkdir()
             path.write_bytes(b"synthetic")
-        original = tool._file_metadata
-        observed = set()
-
-        def metadata(stream):
-            observed.add(str(stream.name))
-            return original(stream)
-
-        windows = iter((False, False, True))
-        with mock.patch.object(tool.files, "datetime", BatchClock), \
-             mock.patch.object(tool, "_file_metadata", side_effect=metadata), \
-             mock.patch.object(tool, "read_task_window", side_effect=lambda now: (next(windows), now + timedelta(hours=1))):
-            self.assert_code("TASK_RUNNING", lambda: tool.scan_manifest(self.f.root))
+        observed = self.scan_until_task_running((False, False, True))
         self.assertEqual(len(observed), 101)
 
     # Break caught: a slow scheduler query consumes the last safe second, but scanning still begins.
@@ -516,7 +486,6 @@ class WindowTests(SyntheticTests):
 
     # Break caught: apply writes at exactly 300s, or on running/missing/failed actual query records.
     def test_cutoff_running_missing_and_failed_probe_pause(self):
-        self.require_task2()
         path, manifest = self.freeze()
         before = self.f.source_fingerprints()
         self.f.window_patch.stop()
@@ -550,7 +519,6 @@ class WindowTests(SyntheticTests):
 
     # Break caught: a successful first file consumes the safe second and the next file still starts.
     def test_each_file_checks_known_cutoff_without_another_task_query(self):
-        self.require_task2()
         path, manifest = self.freeze()
         paths = [self.f.root / entry["relative_path"] for entry in manifest["eligible"]]
         before = {item: self.fingerprint(item) for item in paths[1:]}
@@ -584,7 +552,6 @@ class WindowTests(SyntheticTests):
 
     # Break caught: a scheduler gate is skipped after the 100th file or skipped files are counted as changed.
     def test_apply_requeries_tasks_at_100_files(self):
-        self.require_task2()
         for index in range(101):
             item = self.f.root / ALLOWED[0] / f"batch-{index:03}/body.md"
             item.parent.mkdir()
@@ -602,7 +569,6 @@ class WindowTests(SyntheticTests):
 
     # Break caught: a large file is truncated/sampled, or the first 256MiB trial proceeds without a fresh gate.
     def test_apply_trial_reads_full_large_file_then_pauses_before_next(self):
-        self.require_task2()
         first = self.f.root / ALLOWED[0] / "000-large/body.md"
         first.parent.mkdir()
         size = 268_435_456 + 123
@@ -721,7 +687,6 @@ class CliTests(SyntheticTests):
 class NativeTests(SyntheticTests):
     # Break caught: native compression changes bytes/seek results/identity/mtime, or never compresses.
     def test_compression_preserves_hash_seek_identity_and_mtime(self):
-        self.assertTrue(callable(getattr(tool, "set_compression", None)), "native compression is missing")
         target = self.f.root / ALLOWED[0] / "synthetic/body.md"
         data = b"transparent native compression\n" * 69_906
         data = (data + b"x" * 2_097_152)[:2_097_152]
@@ -751,7 +716,6 @@ class NativeTests(SyntheticTests):
 
 class IntegrityTests(SyntheticTests):
     def prepare_failure(self):
-        self.require_task2()
         path, manifest = self.freeze()
         first, second = [self.f.root / entry["relative_path"] for entry in manifest["eligible"][:2]]
         return path, first, second, self.fingerprint(second)
@@ -900,7 +864,6 @@ class IntegrityTests(SyntheticTests):
 class ApplyVerifyTests(SyntheticTests):
     # Break caught: apply misses eligible files, touches skipped/external files, or miscounts savings.
     def test_apply_and_verify_all_candidates_with_truthful_totals(self):
-        self.require_task2()
         for relative in self.f.expected_paths:
             (self.f.root / relative).write_bytes(b"native compression fixture\n" * 81_000)
         precompressed = self.f.root / ALLOWED[0] / "synthetic/units.idx"
@@ -927,7 +890,6 @@ class ApplyVerifyTests(SyntheticTests):
 
     # Break caught: verify treats an original uncompressed candidate as a failure or sets attributes.
     def test_verify_reports_mixed_current_states_without_writing_sources(self):
-        self.require_task2()
         path, manifest = self.freeze()
         compress_fixture_file(self.f.root / manifest["eligible"][0]["relative_path"])
         before = self.f.source_fingerprints()
@@ -939,7 +901,6 @@ class ApplyVerifyTests(SyntheticTests):
 
     # Break caught: verify checks just samples and misses a changed byte outside all three blocks.
     def test_verify_hashes_complete_file_beyond_samples(self):
-        self.require_task2()
         first = self.f.root / sorted(self.f.expected_paths)[0]
         first.write_bytes(b"A" * (2_097_152 + 123))
         path, manifest = self.freeze()
@@ -957,7 +918,6 @@ class ApplyVerifyTests(SyntheticTests):
 class ResumeTests(SyntheticTests):
     # Break caught: native success without a receipt is rewritten, or old JSONL is trusted as state.
     def test_resume_after_native_success_before_receipt(self):
-        self.require_task2()
         path, manifest = self.freeze()
         first = self.f.root / manifest["eligible"][0]["relative_path"]
         old = path.parent / "runs/old-incomplete/events.jsonl"
@@ -992,7 +952,6 @@ class ResumeTests(SyntheticTests):
 
     # Break caught: a second completed apply repeats native writes or claims skipped items as changed.
     def test_completed_apply_is_idempotent_with_new_immutable_run_evidence(self):
-        self.require_task2()
         path, manifest = self.freeze()
         first = tool.apply_manifest(path)
         self.assertTrue((path.parent / "runs" / first["run_id"]).is_dir(), "new run evidence is missing")
@@ -1157,7 +1116,6 @@ print(json.dumps(result))
 class ConcurrencyTests(SyntheticTests):
     # Break caught: two apply runs interleave files under the same project root.
     def test_second_apply_is_rejected_until_first_guard_is_released(self):
-        self.require_task2()
         path, manifest = self.freeze()
         before = self.f.source_fingerprints()
         nested = []
@@ -1182,7 +1140,6 @@ class ConcurrencyTests(SyntheticTests):
 
 class RunEvidenceRaceTests(SyntheticTests):
     def assert_run_directory_is_stable(self, target):
-        self.require_task2()
         path, manifest = self.freeze()
         outside = Path(self.f.temp.name) / "outside-run-evidence"
         outside.mkdir()
@@ -1236,7 +1193,6 @@ class ApplyCliTests(SyntheticTests):
 
     # Break caught: apply/verify are absent, or CLI totals differ from the new APIs.
     def test_apply_and_verify_commands_return_completed(self):
-        self.require_task2()
         path, manifest = self.freeze()
         for command in ("apply", "verify"):
             output = io.StringIO()
@@ -1247,7 +1203,6 @@ class ApplyCliTests(SyntheticTests):
 
     # Break caught: paused apply returns success or makes a source change before checking tasks.
     def test_paused_apply_exitcode_is_one(self):
-        self.require_task2()
         path, manifest = self.freeze()
         before = self.f.source_fingerprints()
         output = io.StringIO()
@@ -1260,7 +1215,6 @@ class ApplyCliTests(SyntheticTests):
 
     # Break caught: changed sources or frozen bytes return a paused/success exit code instead of failure.
     def test_failed_apply_exitcode_is_two(self):
-        self.require_task2()
         path, manifest = self.freeze()
         first = self.f.root / manifest["eligible"][0]["relative_path"]
         first.write_bytes(b"changed fixture")
@@ -1286,11 +1240,7 @@ def volume_allocation_unit(root):
 
 
 class RollbackTests(SyntheticTests):
-    def require_rollback(self):
-        self.assertTrue(callable(getattr(tool, "rollback_manifest", None)), "rollback_manifest is missing")
-
     def compressed_plan(self):
-        self.require_rollback()
         path, manifest = self.freeze()
         applied = tool.apply_manifest(path)
         self.assertEqual(applied["status"], "completed", applied)
@@ -1298,7 +1248,6 @@ class RollbackTests(SyntheticTests):
 
     # Break caught: rollback uses directory scanning/logs rather than only original eligible entries.
     def test_only_manifest_candidates_are_restored_and_repeat_is_noop(self):
-        self.require_rollback()
         folder = self.f.root / ALLOWED[0] / "中文 与 空格"
         folder.mkdir()
         (folder / "body.md").write_bytes(b"transparent rollback\n" * 100_003)
@@ -1349,7 +1298,6 @@ class RollbackTests(SyntheticTests):
 
     # Break caught: later changed bytes are discovered only after earlier candidates were decompressed.
     def test_changed_later_file_prevents_all_writes(self):
-        self.require_rollback()
         target = self.f.root / sorted(self.f.expected_paths)[-1]
         target.write_bytes(b"A" * (2_097_152 + 123))
         path, manifest = self.compressed_plan()
@@ -1386,7 +1334,6 @@ class RollbackTests(SyntheticTests):
 
     # Break caught: logical-current allocation underestimates rounded NTFS growth or misses 1GiB reserve.
     def test_low_space_uses_total_cluster_rounded_growth_before_any_decompression(self):
-        self.require_rollback()
         unit = volume_allocation_unit(self.f.root)
         for relative in self.f.expected_paths:
             (self.f.root / relative).write_bytes(b"A" * (unit * 9 + 1))
