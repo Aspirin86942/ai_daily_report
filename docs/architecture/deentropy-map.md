@@ -105,7 +105,9 @@ flowchart LR
 
 架构检查通过离线 `cargo metadata` 取得工作区产品目标及其库或可执行程序类型，并与批准入口逐项比较。新建 `src/bin/*.rs` 或通过清单指定其他入口，会在测试中显示具体路径。自定义文件名的可执行入口同样按入口层检查。新增模块直接在已有产品入口的语法树中发现。
 
-在仓库根目录运行下面的命令。每行从调用方指向被引用的顶层模块、根定义或显式引用的工作区库；同时对全部四个编译入口的完整子模块图运行 Tarjan 强连通分量检查，并校验跨包单一真相来源、活动模板与发布清单一致性、`build-inputs.json` 与 `Cargo.toml` 版本同步、示例配置校验、`scripts/` 下 PowerShell 脚本纯 ASCII 无 BOM 以及生产源码行数上限（`31,800` 行）。根文件中的 `ReportError`、`reader_sha256`、`valid_sha256` 等共享定义单列。没有依赖时，箭头右侧为空。测试失败时会列出违反约束的源码位置。
+在仓库根目录运行下面的命令。每行从调用方指向被引用的顶层模块、根定义或显式引用的工作区库。四个编译入口的完整子模块图均使用 Tarjan 算法检查循环。其他检查覆盖跨包规则的唯一来源、活动模板与发布清单、构建依赖版本、示例配置及脚本编码。根文件中的 `ReportError`、`reader_sha256`、`valid_sha256` 等共享定义单列。没有依赖时，箭头右侧为空。
+
+`workspace_module_complexity` 按编译入口与顶层模块输出生产语句数、分支数和最深嵌套。任一指标偏离[模块基线](../../rust/daily_report/tests/architecture_contracts/complexity.json)会列出模块名、原值、现值与增量。增量按模块独立复审，计量范围与基线更新规则见[决策记录 ADR-055](deentropy-adr.md#adr-055按编译入口和顶层模块审查复杂度增量)。
 
 ```powershell
 cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts -- --show-output

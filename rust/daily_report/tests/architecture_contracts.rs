@@ -6,13 +6,18 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "architecture_contracts/complexity.rs"]
+mod complexity;
+#[path = "architecture_contracts/macro_args.rs"]
+mod macro_args;
 #[path = "architecture_contracts/regressions.rs"]
 mod regressions;
 #[path = "architecture_contracts/source.rs"]
 mod source;
 
-use source::{build_crate_graph, CrateGraph, Edges, ROOT};
+use source::{build_crate_graph, CrateGraph, Edges};
 
+const ROOT: &str = "<crate root>";
 const APPROVED_ROOTS: [&str; 4] = [
     "daily_report/src/lib.rs",
     "daily_report/src/main.rs",
@@ -859,18 +864,27 @@ fn powershell_scripts_are_ascii_without_bom() {
 }
 
 #[test]
-fn workspace_non_test_line_ceiling() {
-    // Batch 7 measured 31,780 production lines under the AST-based count.
-    const CEILING: usize = 31_800;
-
+fn workspace_module_complexity() {
     let files = production_sources();
     let total: usize = files.values().map(|file| file.lines).sum();
     println!(
-        "Production source: {total} lines across {} files (limit {CEILING})",
+        "Production source: {total} lines across {} files",
         files.len()
     );
+    let mut actual = BTreeMap::new();
+    for (target, graph) in workspace_graphs() {
+        for (owner, metrics) in &graph.complexity {
+            let key = format!("{target}::{owner}");
+            println!("\"{key}\": {}", serde_json::to_string(metrics).unwrap());
+            actual.insert(key, *metrics);
+        }
+    }
+    let baseline = serde_json::from_str(include_str!("architecture_contracts/complexity.json"))
+        .expect("invalid module complexity baseline");
+    let changes = complexity::violations(&baseline, &actual);
     assert!(
-        total <= CEILING,
-        "workspace non-test source lines exceeded ceiling: {total} > {CEILING}"
+        changes.is_empty(),
+        "Review module changes against architecture_contracts/complexity.json:\n{}",
+        changes.join("\n")
     );
 }

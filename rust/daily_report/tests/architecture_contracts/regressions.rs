@@ -1,4 +1,8 @@
-use super::{build_crate_graph, forbidden_dependencies, CrateGraph, Tarjan};
+use super::{
+    build_crate_graph,
+    complexity::{violations, Metrics},
+    forbidden_dependencies, CrateGraph, Tarjan, ROOT,
+};
 use std::fs;
 
 fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -72,6 +76,108 @@ pub(crate) use super::super::{first::apply};
 }
 
 #[test]
+fn complexity_follows_declared_modules_and_production_scopes() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            r#"
+#[path = "arbitrary.rs"]
+mod scan;
+mod model {
+    fn select() {
+        #[cfg(test)]
+        if true { while false { continue; } }
+        match state() {
+            #[cfg(test)]
+            Some(_) => unreachable!(),
+            None if unavailable() => return,
+            _ => run(),
+        }
+    }
+}
+#[cfg(test)]
+mod skipped { fn fake() { if false { return; } } }
+"#,
+        ),
+        (
+            "arbitrary.rs",
+            r#"
+mod nested;
+fn route() {
+    let Some(value) = input()? else { return };
+    if value && ready() { for item in items() { send(item); } }
+}
+#[test]
+fn only_for_tests() { if true { return; } }
+"#,
+        ),
+        ("nested.rs", "fn nested() { read(); }\n"),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert_eq!(graph.complexity.len(), 3);
+    assert_eq!(graph.complexity[ROOT], Metrics::default());
+    assert_eq!(
+        graph.complexity["scan"],
+        Metrics {
+            statements: 6,
+            branches: 5,
+            nesting: 2
+        }
+    );
+    assert_eq!(
+        graph.complexity["model"],
+        Metrics {
+            statements: 1,
+            branches: 3,
+            nesting: 1
+        }
+    );
+}
+
+#[test]
+fn module_growth_cannot_be_offset_by_other_metrics_or_modules() {
+    let before = Metrics {
+        statements: 10,
+        branches: 4,
+        nesting: 2,
+    };
+    let baseline = ["scan", "model", "removed"]
+        .map(|name| (name.to_owned(), before))
+        .into();
+    let after = Metrics {
+        statements: 8,
+        branches: 5,
+        nesting: 3,
+    };
+    let actual = [
+        ("scan".into(), after),
+        (
+            "model".into(),
+            Metrics {
+                statements: 11,
+                ..Metrics::default()
+            },
+        ),
+        ("new".into(), Metrics::default()),
+    ]
+    .into();
+    assert_eq!(
+        violations(&baseline, &actual),
+        [
+            "model: statements 10 -> 11 (+1)",
+            "model: branches 4 -> 0 (-4)",
+            "model: nesting 2 -> 0 (-2)",
+            "new: missing baseline",
+            "scan: statements 10 -> 8 (-2)",
+            "scan: branches 4 -> 5 (+1)",
+            "scan: nesting 2 -> 3 (+1)",
+            "removed: stale baseline"
+        ]
+    );
+    assert!(violations(&baseline, &baseline).is_empty());
+}
+
+#[test]
 fn test_cfgs_only_remove_their_own_items_and_statements() {
     let root = fixture(&[
         (
@@ -130,6 +236,15 @@ impl Local {
     assert_eq!(dependencies(&graph, "infra"), ["live", "windows_code"]);
     assert!(!graph.edges.contains_key("only_test_file"));
     assert!(!graph.non_test_files.contains_key("only_test_file.rs"));
+    assert!(!graph.complexity.contains_key("only_test_file"));
+    assert_eq!(
+        graph.complexity["infra"],
+        Metrics {
+            statements: 3,
+            branches: 1,
+            nesting: 1,
+        }
+    );
 
     let source = &graph.non_test_files["infra.rs"];
     assert!(!source.contains("forbidden"));
@@ -449,6 +564,7 @@ mod lower {
         });
         let _ = serde_json::json!({
             "value": [crate::json_data::VALUE],
+            "extra": vec![if ready()? { 1 } else { 0 }],
             "literal": stringify!(crate::upper::Unknown),
             "text": text
         });
@@ -458,6 +574,8 @@ mod lower {
     )]);
     let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "lower"), ["format_args", "json_data"]);
+    assert_eq!(graph.complexity["lower"].branches, 2);
+    assert_eq!(graph.complexity["lower"].nesting, 1);
     assert!(!graph.non_test_files["lib.rs"].contains("crate::upper::test_only"));
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
 }

@@ -1,4 +1,5 @@
-use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
+use super::{complexity, macro_args, ROOT};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,8 +13,6 @@ use syn::{
     visit::{self, Visit},
     Attribute, Expr, Item, ItemMod, ItemUse, Meta, MetaList, Token, UseTree,
 };
-
-pub(super) const ROOT: &str = "<crate root>";
 
 #[path = "namespace.rs"]
 mod namespace;
@@ -30,6 +29,7 @@ pub(super) struct CrateGraph {
     pub(super) binary_entry: bool,
     pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
+    pub(super) complexity: BTreeMap<String, complexity::Metrics>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -188,6 +188,12 @@ impl SourceScan<'_> {
         };
         visitor.visit_module_items(&syntax.items);
         let production = without_test_items(&raw, &mut visitor.test_spans);
+        complexity::measure(
+            &mut visitor.scan.graph.complexity,
+            top_level(&visitor.scope.owner),
+            &syntax.items,
+            &visitor.test_spans,
+        );
         self.graph.non_test_files.entry(rel).or_insert(production);
         true
     }
@@ -452,47 +458,6 @@ fn visible_from_parent(visibility: &syn::Visibility) -> bool {
     }
 }
 
-fn matching_arguments(input: ParseStream<'_>) -> syn::Result<(Expr, syn::Pat, Option<Expr>)> {
-    let value = input.parse()?;
-    input.parse::<Token![,]>()?;
-    let pattern = input.call(syn::Pat::parse_multi_with_leading_vert)?;
-    let guard = if input.peek(Token![if]) {
-        input.parse::<Token![if]>()?;
-        Some(input.parse()?)
-    } else {
-        None
-    };
-    if input.peek(Token![,]) {
-        input.parse::<Token![,]>()?;
-    }
-    Ok((value, pattern, guard))
-}
-
-fn json_expressions(input: ParseStream<'_>, expressions: &mut Vec<Expr>) -> syn::Result<()> {
-    let content;
-    let object = if input.peek(syn::token::Brace) {
-        syn::braced!(content in input);
-        true
-    } else if input.peek(syn::token::Bracket) {
-        syn::bracketed!(content in input);
-        false
-    } else {
-        expressions.push(input.parse()?);
-        return Ok(());
-    };
-    while !content.is_empty() {
-        if object {
-            expressions.push(content.parse()?);
-            content.parse::<Token![:]>()?;
-        }
-        json_expressions(&content, expressions)?;
-        if !content.is_empty() {
-            content.parse::<Token![,]>()?;
-        }
-    }
-    Ok(())
-}
-
 fn workspace_crate(name: &str) -> bool {
     matches!(name, "ai_daily_report" | "daily_parsers" | "pdf_worker")
 }
@@ -742,17 +707,9 @@ impl SourceVisitor<'_, '_> {
             for arg in args {
                 match arg {
                     Meta::NameValue(value) => self.visit_expr(&value.value),
-                    Meta::List(call) => self.visit_expression_arguments(call.tokens),
+                    Meta::List(call) => macro_args::expressions(self, call.tokens),
                     Meta::Path(_) => {}
                 }
-            }
-        }
-    }
-
-    fn visit_expression_arguments(&mut self, tokens: TokenStream) {
-        if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens) {
-            for arg in &args {
-                self.visit_expr(arg);
             }
         }
     }
@@ -914,51 +871,7 @@ impl<'ast> Visit<'ast> for SourceVisitor<'_, '_> {
             return;
         }
         self.visit_path(&node.path);
-        let name = node.path.segments.last().unwrap().ident.to_string();
-        // Inspect only known argument grammars. Opaque macros (including stringify!)
-        // and dependencies generated during macro expansion need compiler resolution.
-        match name.as_str() {
-            "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
-            | "debug_assert_ne" | "dbg" | "eprint" | "eprintln" | "format" | "format_args"
-            | "panic" | "params" | "print" | "println" | "unreachable" | "write" | "writeln" => {
-                self.visit_expression_arguments(node.tokens.clone());
-            }
-            "matches" => {
-                if let Ok((value, pattern, guard)) = matching_arguments.parse2(node.tokens.clone())
-                {
-                    self.visit_expr(&value);
-                    self.visit_pat(&pattern);
-                    if let Some(guard) = &guard {
-                        self.visit_expr(guard);
-                    }
-                }
-            }
-            "json" => {
-                let parse = |input: ParseStream<'_>| {
-                    let mut expressions = Vec::new();
-                    json_expressions(input, &mut expressions)?;
-                    Ok(expressions)
-                };
-                if let Ok(expressions) = parse.parse2(node.tokens.clone()) {
-                    for expression in &expressions {
-                        self.visit_expr(expression);
-                    }
-                }
-            }
-            "vec" => {
-                let mut group = Group::new(Delimiter::Bracket, node.tokens.clone());
-                group.set_span(node.span());
-                if let Ok(array) = syn::parse2::<Expr>(TokenTree::Group(group).into()) {
-                    self.visit_expr(&array);
-                }
-            }
-            "value_parser" => {
-                if let Ok(ty) = syn::parse2::<syn::Type>(node.tokens.clone()) {
-                    self.visit_type(&ty);
-                }
-            }
-            _ => {}
-        }
+        macro_args::visit(self, node);
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
