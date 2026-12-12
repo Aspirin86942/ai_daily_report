@@ -274,6 +274,41 @@ fn worker_count_changes_throughput_without_changing_admission_or_ranges() {
 }
 
 #[test]
+fn office_admission_preserves_the_original_extension_and_requires_the_planned_backend() {
+    let document = include_bytes!("../../../../tests/fixtures/worker_documents/modern_sample.docx");
+    let temp = tempfile::tempdir().unwrap();
+    let scanner = fixture(temp.path(), json!({}), None);
+    let input = temp.path().join("input");
+    fs::write(input.join("same.pptx"), document).unwrap();
+    let first = run(&scanner);
+    assert_eq!(first.files.len(), 1);
+    let accepted = &first.files[0];
+    assert_eq!(accepted.extension, ".pptx");
+    assert_eq!(accepted.parse_status, ParseStatus::Success);
+    assert_eq!(accepted.parser_backend, "rust_office_oxide_v2");
+    assert!(accepted.excerpt.text.contains("Rust DOCX worker content"));
+    let replay = run(&scanner);
+    assert!(replay.stats.snapshot_hit);
+    assert_same_admission(&first, &replay);
+    fs::write(input.join("other.xls"), document).unwrap();
+    for _ in 0..2 {
+        let scan = run(&scanner);
+        let files = by_path(&scan);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].extension, ".xls");
+        assert_eq!(files[0].parse_status, ParseStatus::Error);
+        assert_eq!(files[0].reason, Some("parse_failed"));
+        assert!(scan
+            .warnings
+            .iter()
+            .any(|warning| warning.error_code == ErrorCode::ParserInvalidPayload));
+        assert!(files[0].excerpt.text.is_empty());
+        assert_eq!(files[1].excerpt.text, accepted.excerpt.text);
+        assert_eq!(scan.stats.parse_attempt_count, 1);
+    }
+}
+
+#[test]
 fn file_timeout_cache_reparses_only_affected_extensions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut settings = json!({
