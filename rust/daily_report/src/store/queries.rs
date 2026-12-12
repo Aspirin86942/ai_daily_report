@@ -42,6 +42,9 @@ pub(crate) struct RunAttentionCounts {
 pub(crate) struct PersonalRecoveryCandidateRow<'row> {
     pub target_date: String,
     pub run_id: String,
+    pub created_at: Option<DateTime<Utc>>,
+    pub retrying: bool,
+    pub published: bool,
     pub report_json: Option<&'row str>,
     pub error_code: Option<String>,
     pub calls_budget_json: Option<String>,
@@ -81,6 +84,80 @@ pub(crate) fn personal_summary_key(scope: &str, date: &str) -> String {
     format!("{PERSONAL_SUMMARY_PREFIX}{scope}:{date}")
 }
 
+pub(crate) fn parse_utc(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                .ok()
+                .map(|t| t.and_utc())
+        })
+        .or_else(|| {
+            text.parse::<NaiveDate>()
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+                .map(|t| t.and_utc())
+        })
+}
+
+pub(crate) fn checked_summary(text: &str, date: &str) -> Result<Value, ReportError> {
+    let invalid = || ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报摘要结构无效");
+    let mut summary = crate::infra::json::read_frozen_report_json(text).map_err(|_| invalid())?;
+    if !summary.is_object()
+        || crate::infra::json::frozen_number(&summary).is_some()
+        || crate::types::parse_date(date).is_err()
+        || summary
+            .get("target_date")
+            .is_some_and(|v| v.as_str() != Some(date))
+        || ["runs", "failures", "elapsed_ms_total", "calls"]
+            .iter()
+            .any(|key| summary.get(key).is_some_and(|v| !v.is_u64()))
+    {
+        return Err(invalid());
+    }
+    for (name, time) in [
+        ("last_run", Some("last_created_at")),
+        ("last_failure", Some("last_failure_at")),
+        ("published", None),
+    ] {
+        let record = summary.get(name);
+        if let Some(stamp) = time.and_then(|k| summary.get(k)) {
+            if record.is_none() || stamp.as_str().and_then(parse_utc).is_none() {
+                return Err(invalid());
+            }
+        }
+        let Some(row) = record else { continue };
+        if row["run_id"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(invalid());
+        }
+        if name == "last_failure" {
+            if row
+                .get("error_code")
+                .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if (name == "last_run" && row.get("status").is_some_and(|v| !v.is_string()))
+            || row
+                .get("quality")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            || row
+                .get("elapsed_ms")
+                .is_some_and(|v| !v.is_null() && !v.is_u64())
+            || row
+                .get("finished_at")
+                .is_some_and(|v| !v.is_null() && v.as_str().and_then(parse_utc).is_none())
+        {
+            return Err(invalid());
+        }
+    }
+    summary["target_date"] = serde_json::json!(date);
+    Ok(summary)
+}
+
 pub(crate) fn is_personal_run_meta(metadata: &BTreeMap<String, String>, run_id: &str) -> bool {
     metadata
         .get(&personal_run_key(run_id))
@@ -94,17 +171,53 @@ pub(crate) fn schema_migrations_present(conn: &Connection) -> bool {
     .is_ok()
 }
 
+type DailyChoice = (Option<DateTime<Utc>>, String, bool);
+
+fn latest_by_date(
+    mut rows: rusqlite::Rows<'_>,
+) -> Result<BTreeMap<String, DailyChoice>, ReportError> {
+    let mut latest = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let (date, id, stamp, eligible): (String, String, Option<String>, bool) = row.try_into()?;
+        let attempt = (stamp.as_deref().and_then(parse_utc), id, eligible);
+        let winner = latest.entry(date).or_default();
+        if attempt > *winner {
+            *winner = attempt;
+        }
+    }
+    Ok(latest)
+}
+
+fn publication_ids(
+    conn: &Connection,
+    target: Option<NaiveDate>,
+) -> Result<Vec<String>, ReportError> {
+    let predicate = if target.is_some() {
+        "r.target_date=?2 AND (d.date IS NULL OR d.current_run_id=r.run_id)"
+    } else {
+        "d.date IS NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT r.target_date,r.run_id,r.created_at,1
+         FROM report_runs r LEFT JOIN daily_reports d ON d.date=r.target_date
+         WHERE r.scope_id=?1 AND {predicate} AND r.run_kind='report' AND r.status='succeeded' AND r.phase='published'"
+    ))?;
+    let date = target.map(|d| d.to_string());
+    let values = std::iter::once(crate::types::DEFAULT_SCOPE_ID).chain(date.as_deref());
+    let latest = latest_by_date(stmt.query(rusqlite::params_from_iter(values))?)?;
+    Ok(latest.into_values().map(|(_, id, _)| id).collect())
+}
+
 pub(crate) fn published_daily_report(
     conn: &Connection,
     target: NaiveDate,
 ) -> Result<Option<PublishedDailyRow>, ReportError> {
+    let Some(id) = publication_ids(conn, Some(target))?.pop() else {
+        return Ok(None);
+    };
     Ok(conn.query_row(
-            "SELECT r.run_id,r.quality,r.output_path,r.expected_sha256,r.report_json
-             FROM report_runs r LEFT JOIN daily_reports d ON d.date=r.target_date
-             WHERE r.target_date=?1 AND r.run_kind='report' AND r.status='succeeded' AND r.phase='published'
-               AND (d.date IS NULL OR d.current_run_id=r.run_id)
-             ORDER BY r.created_at DESC LIMIT 1",
-            [target.to_string()],
+            "SELECT run_id,quality,output_path,expected_sha256,report_json FROM report_runs WHERE run_id=?",
+            [id],
             |row| {
                 Ok(PublishedDailyRow {
                     run_id: row.get(0)?,
@@ -144,8 +257,8 @@ pub(crate) fn active_report_runs(
     let mut active = Vec::new();
     for row in rows {
         let (id, date, created_at): (String, String, String) = row?;
-        if DateTime::parse_from_rfc3339(&created_at).is_ok_and(|started| {
-            (now - started.with_timezone(&Utc))
+        if parse_utc(&created_at).is_some_and(|started| {
+            (now - started)
                 .to_std()
                 .is_ok_and(|elapsed| elapsed.as_secs() < run_budget_seconds)
         }) {
@@ -177,7 +290,6 @@ pub(crate) fn run_attention_counts(
            AND (? OR d.current_run_id=p.run_id) AND {VALID_PUBLISHED_SUMMARY_PREDICATE}"
     ))?;
     let active: BTreeSet<_> = active.iter().map(|(id, _)| id).collect();
-    let parse = |stamp: &str| DateTime::parse_from_rfc3339(stamp).ok();
     let mut times = BTreeMap::new();
     let mut counts = RunAttentionCounts::default();
     for row in attempts.query_map([earliest], |row| row.try_into())? {
@@ -199,13 +311,13 @@ pub(crate) fn run_attention_counts(
                     publications.query_map(params![scope, date, failed], |row| row.try_into())?
                 {
                     let (published, finished): (Option<String>, String) = row?;
-                    current = current.or_else(|| published.as_deref().and_then(parse));
-                    latest = latest.max(parse(&finished));
+                    current = current.or_else(|| published.as_deref().and_then(parse_utc));
+                    latest = latest.max(parse_utc(&finished));
                 }
                 entry.insert((current, latest))
             }
         };
-        let attempt = parse(&created);
+        let attempt = parse_utc(&created);
         if pending
             && !active.contains(&id)
             && current
@@ -255,18 +367,14 @@ fn recovery_statement(conn: &Connection) -> rusqlite::Result<Statement<'_>> {
     let personal = personal_run_predicate();
     let sql = format!(
         "WITH published AS MATERIALIZED ({CURRENT_PUBLICATIONS} AND p.scope_id=?1)
-         SELECT r.target_date,r.run_id,r.report_json,r.error_code,
-         (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date)
+         SELECT r.date,r.run_id,NULL,1 FROM published r WHERE {personal}
+         UNION ALL
+         SELECT r.target_date,r.run_id,
+            CASE WHEN r.status!='running' OR r.error_code IS NOT NULL OR r.report_json IS NOT NULL THEN r.created_at END,
+            {personal} AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED' AND
+            (r.phase!='published' OR NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date))
          FROM report_runs r WHERE r.scope_id=?1 AND r.run_kind='report'
-         AND {personal}
-         AND (r.run_id IN (SELECT run_id FROM published)
-           OR (r.target_date NOT IN (SELECT date FROM published)
-             AND (r.phase!='published' OR NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date))
-             AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED'
-             AND NOT EXISTS(SELECT 1 FROM report_runs n WHERE n.scope_id=r.scope_id
-                 AND n.target_date=r.target_date AND n.run_kind='report'
-                 AND (n.created_at>r.created_at OR (n.created_at=r.created_at AND n.rowid>r.rowid)))))
-         ORDER BY r.target_date"
+            AND r.target_date NOT IN (SELECT date FROM published)"
     );
     conn.prepare(&sql)
 }
@@ -276,11 +384,27 @@ pub(crate) fn visit_personal_recovery_candidates(
     scope: &str,
     mut visit: impl FnMut(PersonalRecoveryCandidateRow<'_>) -> Result<(), ReportError>,
 ) -> Result<(), ReportError> {
-    let mut statement = recovery_statement(conn)?;
-    let mut rows = statement.query([scope])?;
+    let mut candidates = recovery_statement(conn)?;
+    let latest = latest_by_date(candidates.query([scope])?)?;
+    let ids: Vec<_> = latest
+        .values()
+        .filter_map(|(_, id, eligible)| eligible.then_some(id))
+        .collect();
+    let mut statement = conn.prepare(&format!(
+        "SELECT r.target_date,r.run_id,r.report_json,r.error_code,
+         (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date),
+         r.status='running' AND r.error_code IS NULL AND r.report_json IS NULL,
+         r.phase='published' AND r.status='succeeded'
+         FROM json_each(?1) chosen CROSS JOIN report_runs r ON r.run_id=chosen.value"
+    ))?;
+    let mut rows = statement.query([serde_json::to_string(&ids)?])?;
     while let Some(row) = rows.next()? {
+        let target_date: String = row.get(0)?;
         visit(PersonalRecoveryCandidateRow {
-            target_date: row.get(0)?,
+            created_at: latest.get(&target_date).and_then(|v| v.0),
+            retrying: row.get(5)?,
+            published: row.get(6)?,
+            target_date,
             run_id: row.get(1)?,
             report_json: row
                 .get_ref(2)?
@@ -296,18 +420,22 @@ pub(crate) fn visit_personal_recovery_candidates(
 pub(crate) fn personal_failure_summaries(
     conn: &Connection,
     scope: &str,
-) -> Result<Vec<String>, ReportError> {
+) -> Result<Vec<Value>, ReportError> {
     let mut statement = conn.prepare(&format!(
-        "SELECT value FROM report_metadata WHERE substr(key,1,length(?1))=?1
-         AND json_extract(value,'$.last_failure') IS NOT NULL
+        "SELECT substr(key,length(?1)+1),value FROM report_metadata WHERE substr(key,1,length(?1))=?1
+         AND (json_extract(value,'$.last_failure') IS NOT NULL OR json_type(value,'$.last_failure_at') IS NOT NULL)
          AND NOT EXISTS(SELECT 1 FROM ({CURRENT_PUBLICATIONS}) d
-                        WHERE d.date=json_extract(value,'$.target_date') AND d.scope_id=?2)",
+                        WHERE d.date=substr(key,length(?1)+1) AND d.scope_id=?2)",
     ))?;
     let rows = statement.query_map(
         params![format!("{PERSONAL_SUMMARY_PREFIX}{scope}:"), scope],
-        |r| r.get(0),
+        |r| r.try_into(),
     )?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    rows.map(|row| {
+        let (date, text): (String, String) = row?;
+        checked_summary(&text, &date)
+    })
+    .collect()
 }
 
 pub(super) fn read_run(conn: &Connection, id: &str) -> Result<RunRecord, ReportError> {
@@ -352,6 +480,13 @@ pub(super) fn prepare_compaction(conn: &Connection) -> Result<(), ReportError> {
          INSERT OR IGNORE INTO temp.compaction_current
          SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL;",
     )?;
+    let legacy = publication_ids(conn, None)?;
+    if !legacy.is_empty() {
+        conn.execute(
+            "INSERT OR IGNORE INTO temp.compaction_current SELECT value FROM json_each(?)",
+            [serde_json::to_string(&legacy)?],
+        )?;
+    }
     Ok(())
 }
 
@@ -729,7 +864,7 @@ mod recovery_tests {
             .unwrap();
         assert_eq!(
             personal_failure_summaries(&conn, DEFAULT_SCOPE_ID).unwrap(),
-            [summary]
+            [serde_json::from_str::<Value>(summary).unwrap()]
         );
         assert!(personal_failure_summaries(&conn, "personal%")
             .unwrap()
@@ -837,11 +972,13 @@ mod recovery_tests {
         )
         .unwrap();
         let ids = || {
-            let mut statement = recovery_statement(&conn).unwrap();
-            let rows = statement
-                .query_map([DEFAULT_SCOPE_ID], |row| row.get::<_, String>(1))
-                .unwrap();
-            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            let mut ids = Vec::new();
+            visit_personal_recovery_candidates(&conn, DEFAULT_SCOPE_ID, |row| {
+                ids.push(row.run_id);
+                Ok(())
+            })
+            .unwrap();
+            ids
         };
         assert_eq!(ids(), [format!("{:032x}", 3), format!("{:032x}", 5)]);
         conn.execute(

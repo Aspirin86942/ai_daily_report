@@ -4,8 +4,9 @@ use super::core::{
     PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
 };
 use super::queries::{
-    clear_snapshot_refs, has_current_publication, parse_personal_calls_used, personal_calls_key,
-    personal_run_key, personal_summary_key, prepare_compaction, retention_runs, COMPACTION_BATCH,
+    checked_summary, clear_snapshot_refs, has_current_publication, parse_personal_calls_used,
+    parse_utc, personal_calls_key, personal_run_key, personal_summary_key, prepare_compaction,
+    retention_runs, COMPACTION_BATCH,
 };
 use crate::{processing_cache::RETENTION_DAYS, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
@@ -20,7 +21,7 @@ impl Store {
     /// Called with the report lock held. Final report bytes and call counts are
     /// permanent; personal processing references and repeat-run detail are bounded.
     pub fn compact_personal(&self, now: DateTime<Utc>, root: &Path) -> Result<(), ReportError> {
-        self.compact_personal_until(now, root, Instant::now() + Duration::from_secs(2))
+        self.compact_diagnostics(now, root, Instant::now() + Duration::from_secs(2), false)
     }
 
     pub fn compact_personal_until(
@@ -28,6 +29,16 @@ impl Store {
         now: DateTime<Utc>,
         root: &Path,
         deadline: Instant,
+    ) -> Result<(), ReportError> {
+        self.compact_diagnostics(now, root, deadline, true)
+    }
+
+    fn compact_diagnostics(
+        &self,
+        now: DateTime<Utc>,
+        root: &Path,
+        deadline: Instant,
+        defer_busy: bool,
     ) -> Result<(), ReportError> {
         if Instant::now() >= deadline {
             return Ok(());
@@ -68,6 +79,7 @@ impl Store {
                 }
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if data_version(&tx)? != version || Instant::now() >= deadline {
+                    tx.rollback()?;
                     return Ok(());
                 }
                 let mut changed = expired && expire_snapshot_refs(&tx, &mut run, now)?;
@@ -79,7 +91,11 @@ impl Store {
                     detail_bytes = detail_bytes.saturating_sub(compact_run_details(&tx, &run)?);
                     changed = true;
                 }
-                finish_optional_write(tx, changed)?;
+                if !changed || !defer_busy {
+                    finish_optional_write(tx, changed)?;
+                } else if !commit_diagnostics(tx)? {
+                    return Ok(());
+                }
             }
             if done {
                 break;
@@ -114,6 +130,23 @@ fn is_personal_run(conn: &Connection, id: &str) -> Result<bool, ReportError> {
     )?)
 }
 
+fn commit_diagnostics(tx: Transaction<'_>) -> Result<bool, ReportError> {
+    let Err(error) = tx.execute_batch("COMMIT") else {
+        return Ok(true);
+    };
+    if error
+        .sqlite_error()
+        .is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_BUSY)
+        && !tx.is_autocommit()
+    {
+        tx.execute_batch("ROLLBACK")?;
+        if tx.is_autocommit() {
+            return Ok(false);
+        }
+    }
+    Err(error.into())
+}
+
 fn data_version(conn: &Connection) -> Result<i64, ReportError> {
     Ok(conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))?)
 }
@@ -131,18 +164,12 @@ fn measure_personal_detail_bytes(
     };
     let sql = format!(
         "WITH selected(run_id) AS ({selected}) SELECT
-         (SELECT COALESCE(sum(octet_length(usage_json)+1024),0) FROM report_model_calls WHERE run_id IN selected) +
+         (SELECT COALESCE(sum(COALESCE(octet_length(usage_json),0)+1024),0) FROM report_model_calls WHERE run_id IN selected) +
          (SELECT COALESCE(sum(octet_length(metadata_json)),0) FROM report_run_sources WHERE run_id IN selected) +
          (SELECT COALESCE(sum(COALESCE(octet_length(report_json),0)+COALESCE(octet_length(markdown),0)+2048),0)
           FROM report_runs WHERE run_id IN selected AND run_id NOT IN temp.compaction_current)"
     );
     Ok(conn.query_row(&sql, params_from_iter(run_id), |row| row.get(0))?)
-}
-
-fn parse_utc(text: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
 }
 
 fn timestamp_before(left: &str, right: &str) -> bool {
@@ -231,55 +258,62 @@ fn update_personal_summary(
     let id = &run.run_id;
     let key = personal_summary_key(&run.scope_id, &run.target_date);
     let calls = used(conn, &personal_calls_key(&run.scope_id, &run.target_date))?;
-    let mut summary = Value::Object(
-        metadata(conn, &key)?
-            .map(|text| serde_json::from_str(&text))
-            .transpose()?
-            .unwrap_or_default(),
-    );
-    summary["calls"] = json!(calls);
-    summary["target_date"] = json!(run.target_date);
+    let mut summary = checked_summary(
+        metadata(conn, &key)?.as_deref().unwrap_or("{}"),
+        &run.target_date,
+    )?;
+    summary["calls"] = json!(calls.max(summary["calls"].as_u64().unwrap_or(0)));
+    let stamp = |text: &str| {
+        parse_utc(text)
+            .ok_or_else(|| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史运行时间无效"))
+    };
+    let created = stamp(&run.created_at)?;
     // This is the persisted run lifetime, including time between resumptions.
-    let elapsed_ms = run.finished_at.as_deref().and_then(|finished| {
-        u64::try_from((parse_utc(finished)? - parse_utc(&run.created_at)?).num_milliseconds()).ok()
-    });
-    let latest = |at: &Value| {
-        at.as_str()
-            .is_none_or(|at| !timestamp_before(&run.created_at, at))
+    let elapsed_ms = run
+        .finished_at
+        .as_deref()
+        .map(stamp)
+        .transpose()?
+        .and_then(|finished| u64::try_from((finished - created).num_milliseconds()).ok());
+    let latest = |at: &Value, previous: &Value| {
+        at.as_str().and_then(parse_utc).is_none_or(|time| {
+            (created, id.as_str()) >= (time, previous["run_id"].as_str().unwrap_or_default())
+        })
     };
     if !compacted {
-        let mut add = |key: &str, delta: u64| -> Result<(), ReportError> {
-            let value = summary
-                .get(key)
-                .map_or(Some(0), Value::as_u64)
-                .ok_or_else(|| {
-                    ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报累计值无效")
-                })?;
-            summary[key] = json!(value.saturating_add(delta));
-            Ok(())
+        let mut add = |key: &str, delta: u64| {
+            summary[key] = json!(summary[key].as_u64().unwrap_or(0).saturating_add(delta));
         };
-        add("runs", 1)?;
-        add("elapsed_ms_total", elapsed_ms.unwrap_or(0))?;
+        add("runs", 1);
+        add("elapsed_ms_total", elapsed_ms.unwrap_or(0));
         if run.error_code.is_some() {
-            add("failures", 1)?;
+            add("failures", 1);
             if run.run_kind == "report"
                 && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
-                && latest(&summary["last_failure_at"])
+                && latest(&summary["last_failure_at"], &summary["last_failure"])
             {
                 summary["last_failure_at"] = json!(run.created_at);
-                summary["last_failure"] = json!({"run_id":id,"error_code":run.error_code});
+                summary["last_failure"]["run_id"] = json!(id);
+                summary["last_failure"]["error_code"] = json!(run.error_code);
             }
         }
     }
-    if latest(&summary["last_created_at"]) {
+    let save_run = |row: &mut Value| {
+        row["run_id"] = json!(id);
+        row["quality"] = json!(run.quality);
+        row["finished_at"] = json!(run.finished_at);
+        row["elapsed_ms"] = json!(elapsed_ms);
+    };
+    if latest(&summary["last_created_at"], &summary["last_run"]) {
         summary["last_created_at"] = json!(run.created_at);
-        summary["last_run"] = json!({"run_id":id,"status":run.status,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
+        save_run(&mut summary["last_run"]);
+        summary["last_run"]["status"] = json!(run.status);
     }
     if current {
-        summary["published"] = json!({"run_id":id,"quality":run.quality,"finished_at":run.finished_at,"elapsed_ms":elapsed_ms});
+        save_run(&mut summary["published"]);
     }
     conn.execute("INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key,summary.to_string()])?;
+        params![key,crate::infra::json::frozen_report_json(&summary)?])?;
     Ok(())
 }
 
@@ -330,6 +364,253 @@ mod tests {
             )
             .unwrap();
         id
+    }
+
+    #[test]
+    fn lifecycle_invalid_counters_and_orphan_timestamps_preserve_every_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, "2026-10-01T00:00:00Z");
+        let conn = store.connection().unwrap();
+        conn.execute("UPDATE report_runs SET run_kind='preview',status='succeeded',phase='preview',snapshot_path='missing',snapshot_sha256='x'", []).unwrap();
+        conn.execute(
+            "INSERT INTO report_run_sources VALUES(?,'source','{}')",
+            [&id],
+        )
+        .unwrap();
+        let key = personal_summary_key(DEFAULT_SCOPE_ID, "2026-12-01");
+        for bad in [
+            json!({"failures":"bad"}),
+            json!({"calls":false}),
+            json!({"last_failure_at":"z"}),
+            json!({"last_failure_at":"2026-11-01T01:00:00Z"}),
+            json!({"last_created_at":"invalid"}),
+            json!({"last_failure":{"run_id":24}}),
+            json!({"last_run":{"run_id":"x","elapsed_ms":-1}}),
+            json!({"target_date":"2026-11-30"}),
+            json!({"published":[]}),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO report_metadata VALUES(?,?)",
+                params![key, bad.to_string()],
+            )
+            .unwrap();
+            assert!(
+                store
+                    .compact_personal_until(
+                        now,
+                        dir.path(),
+                        Instant::now() + Duration::from_secs(2)
+                    )
+                    .is_err(),
+                "{bad}"
+            );
+            assert_eq!(
+                store.get(&id).unwrap().snapshot_path.as_deref(),
+                Some("missing")
+            );
+            assert_eq!(metadata(&conn, &key).unwrap().unwrap(), bad.to_string());
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM report_run_sources", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_alert_order_survives_compaction_and_legacy_fields_round_trip() {
+        for (first, second, winner) in [
+            ("2026-10-01T09:00:00+08:00", "2026-10-01T02:00:00Z", "a"),
+            ("2026-10-01T09:00:00+08:00", "2026-10-01T01:00:00Z", "f"),
+            ("2026-10-01T01:00:00Z", "2026-10-01T01:00:00Z", "f"),
+            ("2026-10-01T01:00:00Z", "2026-10-01T01:00:00.000001Z", "a"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+            let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+            let conn = store.connection().unwrap();
+            let key = personal_summary_key(DEFAULT_SCOPE_ID, "2026-12-01");
+            let retained = r#"{"target_date":"2026-12-01","extension":[1,"old"],"exact":1234567890123456789012345,"runs":9,"last_run":{"run_id":"old","extra":7},"last_failure":{"run_id":"old","audit":true}}"#;
+            conn.execute(
+                "INSERT INTO report_metadata VALUES(?,?)",
+                params![key, retained],
+            )
+            .unwrap();
+            for (name, at) in [("f", first), ("a", second)] {
+                let id = name.repeat(32);
+                let context = RunContext::new(
+                    id.clone(),
+                    parse_utc(at).unwrap(),
+                    now.date_naive(),
+                    String::new(),
+                )
+                .unwrap();
+                store
+                    .create_personal(&context, "report", &id, None, now)
+                    .unwrap();
+                store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+                conn.execute(
+                    "UPDATE report_runs SET created_at=? WHERE run_id=?",
+                    params![at, id],
+                )
+                .unwrap();
+            }
+            let check = || {
+                let issues =
+                    crate::personal_recovery::issues(&conn, DEFAULT_SCOPE_ID, now).unwrap();
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].run_id, winner.repeat(32), "{first} {second}");
+            };
+            check();
+            store.compact_personal(now, dir.path()).unwrap();
+            check();
+            let text = metadata(&conn, &key).unwrap().unwrap();
+            assert!(text.contains("1234567890123456789012345"));
+            let saved: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(saved["runs"], 11);
+            assert_eq!(saved["last_run"]["run_id"], winner.repeat(32));
+            assert_eq!(saved["extension"], json!([1, "old"]));
+            assert_eq!(saved["last_run"]["extra"], 7);
+            assert_eq!(saved["last_failure"]["audit"], true);
+        }
+    }
+
+    #[test]
+    fn lifecycle_legacy_publication_without_daily_row_keeps_its_latest_body_and_alert() {
+        use crate::store::queries::published_daily_report;
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let conn = store.connection().unwrap();
+        let old = historical_run(&store, now, "2026-10-01T09:00:00+08:00");
+        let latest = historical_run(&store, now, "2026-10-01T02:00:00Z");
+        conn.execute(
+            "UPDATE report_runs SET phase='published',status='succeeded',report_json='invalid'",
+            [],
+        )
+        .unwrap();
+        let body = r#"{"schema_version":6,"items":[],"quality":"partial","gaps":[{"code":"MODEL_TIMEOUT"}]}"#;
+        conn.execute(
+            "UPDATE report_runs SET report_json=? WHERE run_id=?",
+            params![body, latest],
+        )
+        .unwrap();
+        let check = || {
+            let selected = published_daily_report(&conn, now.date_naive())
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.run_id, latest);
+            assert_eq!(selected.report_json.as_deref(), Some(body));
+            let issues = crate::personal_recovery::issues(&conn, DEFAULT_SCOPE_ID, now).unwrap();
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].run_id, latest);
+            assert_eq!(issues[0].reason_codes, ["MODEL_TIMEOUT"]);
+        };
+        check();
+        store.compact_personal(now, dir.path()).unwrap();
+        check();
+        assert!(store.get(&old).is_err());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM daily_reports", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn lifecycle_only_optional_commit_contention_yields_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, &timestamp(now - chrono::Duration::days(40)));
+        store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+        let reader = store.connection().unwrap();
+        reader
+            .execute(
+                "UPDATE report_runs SET snapshot_path='missing',snapshot_sha256='old'",
+                [],
+            )
+            .unwrap();
+        reader
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; SELECT run_id FROM report_runs")
+            .unwrap();
+        let until = || Instant::now() + Duration::from_millis(300);
+        store
+            .compact_personal_until(now, dir.path(), until())
+            .unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().snapshot_path.as_deref(),
+            Some("missing")
+        );
+        let key = personal_summary_key(DEFAULT_SCOPE_ID, &now.date_naive().to_string());
+        assert!(metadata(&reader, &key).unwrap().is_none());
+        assert_eq!(
+            store.compact_personal(now, dir.path()).unwrap_err().code,
+            "REPORT_DATABASE_FAILED"
+        );
+        reader.execute_batch("ROLLBACK").unwrap();
+        store
+            .compact_personal_until(now, dir.path(), until())
+            .unwrap();
+        assert!(metadata(&reader, &key).unwrap().is_some());
+        assert_eq!(store.get(&id).unwrap_err().code, "RUN_NOT_FOUND");
+    }
+
+    #[test]
+    fn lifecycle_non_busy_commit_error_is_not_deferred() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; CREATE TABLE owner(id INTEGER PRIMARY KEY);
+            CREATE TABLE entry(id INTEGER REFERENCES owner DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO entry VALUES(7)", []).unwrap();
+        assert_eq!(
+            commit_diagnostics(tx).unwrap_err().code,
+            "REPORT_DATABASE_FAILED"
+        );
+        assert!(conn.is_autocommit());
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM entry", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn lifecycle_null_usage_costs_one_kib_and_respects_the_exact_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, &timestamp(now));
+        store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+        let conn = store.connection().unwrap();
+        conn.execute("INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at)
+            VALUES(?1,?1,'req','summary',1,'2026-11-01','unknown',?2)",params![id,timestamp(now)]).unwrap();
+        let date = now.date_naive().to_string();
+        record_call(&conn, &id, DEFAULT_SCOPE_ID, &date).unwrap();
+        conn.execute(
+            "INSERT INTO report_run_sources VALUES(?,'s',zeroblob(8388608-3072))",
+            [&id],
+        )
+        .unwrap();
+        prepare_compaction(&conn).unwrap();
+        assert_eq!(measure_personal_detail_bytes(&conn, None).unwrap(), 8388608);
+        store.compact_personal(now, dir.path()).unwrap();
+        assert_eq!(store.calls(&id).unwrap().len(), 1);
+        conn.execute(
+            "INSERT INTO report_run_sources VALUES(?,'extra','x')",
+            [&id],
+        )
+        .unwrap();
+        store.compact_personal(now, dir.path()).unwrap();
+        assert_eq!(store.get(&id).unwrap_err().code, "RUN_NOT_FOUND");
+        assert_eq!(store.personal_calls(DEFAULT_SCOPE_ID, &date).unwrap(), 1);
     }
 
     #[test]

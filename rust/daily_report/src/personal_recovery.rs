@@ -2,7 +2,8 @@
 use crate::{
     processing_cache::RETENTION_DAYS,
     store::queries::{
-        parse_personal_calls_used, personal_failure_summaries, visit_personal_recovery_candidates,
+        parse_personal_calls_used, parse_utc, personal_failure_summaries,
+        visit_personal_recovery_candidates,
     },
     types, ReportError,
 };
@@ -10,7 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::Connection;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 pub struct Issue {
@@ -132,11 +133,38 @@ pub fn issues(
     scope: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<Issue>, ReportError> {
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let today = now.with_timezone(&types::shanghai()).date_naive();
-    let mut result = Vec::new();
+    let mut result = BTreeMap::new();
+    for summary in personal_failure_summaries(conn, scope)? {
+        let date = types::parse_date(summary["target_date"].as_str().unwrap_or(""))
+            .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报摘要日期无效"))?;
+        let failure = &summary["last_failure"];
+        let time = summary["last_failure_at"].as_str().and_then(parse_utc);
+        let issue = Issue {
+            target_date: date,
+            run_id: failure["run_id"].as_str().unwrap_or_default().into(),
+            missing_summary: true,
+            reason_codes: vec![failure["error_code"]
+                .as_str()
+                .unwrap_or("REPORT_NOT_PUBLISHED")
+                .into()],
+            calls_used: summary["calls"].as_u64().unwrap_or(0),
+            material_window_open: false,
+        };
+        result.insert(date, (time, issue));
+    }
     visit_personal_recovery_candidates(conn, scope, |row| {
         let target_date = types::parse_date(&row.target_date)
             .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报日期无效"))?;
+        if result.get(&target_date).is_some_and(|(time, prior)| {
+            row.retrying || (*time, &prior.run_id) > (row.created_at, &row.run_id)
+        }) {
+            return Ok(());
+        }
         let report = row
             .report_json
             .map(serde_json::from_str::<RecoveryReport>)
@@ -156,11 +184,14 @@ pub fn issues(
             )
         };
         if reason_codes.is_empty() {
+            if row.published {
+                result.remove(&target_date);
+            }
             return Ok(());
         }
         let calls_used =
             parse_personal_calls_used(row.calls_budget_json.as_deref(), "历史调用计数无效")?;
-        result.push(Issue {
+        let issue = Issue {
             target_date,
             run_id: row.run_id,
             missing_summary,
@@ -168,37 +199,11 @@ pub fn issues(
             calls_used,
             material_window_open: target_date < today
                 && target_date >= today - chrono::Duration::days(RETENTION_DAYS),
-        });
+        };
+        result.insert(target_date, (row.created_at, issue));
         Ok(())
     })?;
-    // Detailed failed runs expire; their compact daily summary must retain the alert.
-    let mut dates: BTreeSet<_> = result.iter().map(|issue| issue.target_date).collect();
-    for row in personal_failure_summaries(conn, scope)? {
-        let summary: Value = serde_json::from_str(&row)?;
-        let date = types::parse_date(summary["target_date"].as_str().unwrap_or(""))
-            .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报摘要日期无效"))?;
-        if !dates.insert(date) {
-            continue;
-        }
-        result.push(Issue {
-            target_date: date,
-            run_id: summary["last_failure"]["run_id"]
-                .as_str()
-                .unwrap_or("")
-                .into(),
-            missing_summary: true,
-            reason_codes: vec![summary["last_failure"]["error_code"]
-                .as_str()
-                .unwrap_or("REPORT_NOT_PUBLISHED")
-                .into()],
-            calls_used: summary["calls"].as_u64().unwrap_or(0),
-            material_window_open: false,
-        });
-    }
-    result.sort_unstable_by(|left, right| {
-        (left.target_date, &left.run_id).cmp(&(right.target_date, &right.run_id))
-    });
-    Ok(result)
+    Ok(result.into_values().map(|(_, issue)| issue).collect())
 }
 
 #[cfg(test)]

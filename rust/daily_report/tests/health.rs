@@ -258,6 +258,63 @@ fn late_catchup_has_a_bounded_running_window_in_every_phase() {
 }
 
 #[test]
+fn active_retry_keeps_the_failure_before_and_after_compaction_until_publication() {
+    let (dir, config) = setup();
+    let store = Store::open(&config.reports_db_path(), now()).unwrap();
+    let day = "2026-09-01";
+    insert_run(
+        &config,
+        "original",
+        day,
+        "failed",
+        "prepared",
+        "2026-09-02T01:00:00Z",
+    );
+    store.register_personal_run("original").unwrap();
+    store
+        .fail("original", "MODEL_TIMEOUT", false, now())
+        .unwrap();
+    insert_run(
+        &config,
+        "retry",
+        day,
+        "running",
+        "scanning",
+        "2026-10-18T02:59:00Z",
+    );
+    store.register_personal_run("retry").unwrap();
+    let before = check_at(&config, day, "2026-10-18T03:00:00Z");
+    assert_eq!(
+        historical(&before).evidence["reports"][0]["run_id"],
+        "original"
+    );
+    store.compact_personal(now(), dir.path()).unwrap();
+    assert!(store.get("original").is_err());
+    let outstanding = ai_daily_report::personal_recovery::issues(
+        &store.connection().unwrap(),
+        "personal_work",
+        now(),
+    )
+    .unwrap();
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].run_id, "original");
+    let check = || check_at(&config, day, "2026-10-18T03:00:00Z");
+    let result = check();
+    let prior = historical(&result);
+    assert_eq!(prior.level, "error");
+    assert_eq!(prior.evidence["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(prior.evidence["reports"][0]["run_id"], "original");
+    assert_eq!(
+        prior.evidence["reports"][0]["reason_codes"],
+        serde_json::json!(["MODEL_TIMEOUT"])
+    );
+    let db = store.connection().unwrap();
+    db.execute("UPDATE report_runs SET phase='published',status='succeeded',report_json='{}' WHERE run_id='retry'", []).unwrap();
+    db.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id) VALUES(?,'','','','{}','retry')", [day]).unwrap();
+    assert_eq!(historical(&check()).level, "ok");
+}
+
+#[test]
 fn historical_attention_keeps_a_different_failed_run_for_the_same_date() {
     let (_dir, config) = setup();
     let store = Store::open(&config.paths.db_dir.join("reports.sqlite3"), now()).unwrap();
