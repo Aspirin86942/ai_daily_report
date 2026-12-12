@@ -29,10 +29,9 @@ struct RecoveryOmissions {
 }
 
 #[derive(Default, Deserialize)]
-struct RecoverySelection<const LENIENT: bool> {
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
+#[serde(default)]
+struct RecoverySelection {
     observed_files: Option<u64>,
-    #[serde(default, deserialize_with = "projected_object::<_, _, LENIENT>")]
     omissions: Option<RecoveryOmissions>,
 }
 
@@ -44,61 +43,18 @@ struct RecoveryGap {
 
 // Stored JSON is streamed strictly. The Value API historically ignores individual
 // ill-typed fields and gaps while keeping attention reasons from the other fields.
-fn projected<
-    'de,
-    T: Deserialize<'de> + Default,
-    D: serde::Deserializer<'de>,
-    const LENIENT: bool,
->(
-    d: D,
-) -> Result<T, D::Error> {
-    let result = T::deserialize(d);
-    if LENIENT {
-        Ok(result.unwrap_or_default())
-    } else {
-        result
-    }
-}
-
-fn projected_object<'de, T, D, const LENIENT: bool>(d: D) -> Result<T, D::Error>
-where
-    T: serde::de::DeserializeOwned + Default,
-    D: serde::Deserializer<'de>,
-{
-    if !LENIENT {
-        return T::deserialize(d);
-    }
-    let value = Value::deserialize(d)?;
-    Ok(if value.is_object() {
-        T::deserialize(value).unwrap_or_default()
-    } else {
-        T::default()
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Gap<const LENIENT: bool>(
-    #[serde(deserialize_with = "projected_object::<_, _, LENIENT>")] RecoveryGap,
-);
-
 #[derive(Default, Deserialize)]
-struct RecoveryReport<const LENIENT: bool = false> {
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
+#[serde(default)]
+struct RecoveryReport {
     schema_version: Option<u64>,
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
     quality: Option<String>,
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
     items: Option<Vec<IgnoredAny>>,
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
-    gaps: Option<Vec<Gap<LENIENT>>>,
-    #[serde(default, deserialize_with = "projected_object::<_, _, LENIENT>")]
-    selection: Option<RecoverySelection<LENIENT>>,
-    #[serde(default, deserialize_with = "projected::<_, _, LENIENT>")]
+    gaps: Option<Vec<RecoveryGap>>,
+    selection: Option<RecoverySelection>,
     user_notes: Option<String>,
 }
 
-impl<const LENIENT: bool> RecoveryReport<LENIENT> {
+impl RecoveryReport {
     fn reasons(&self) -> Vec<String> {
         if !matches!(self.schema_version, Some(5 | 6)) {
             return vec![];
@@ -107,7 +63,7 @@ impl<const LENIENT: bool> RecoveryReport<LENIENT> {
             .gaps
             .iter()
             .flatten()
-            .filter_map(|gap| gap.0.code.as_deref())
+            .filter_map(|gap| gap.code.as_deref())
             .filter(|code| is_attention_gap(code))
             .map(str::to_owned)
             .collect();
@@ -147,12 +103,28 @@ fn is_attention_gap(code: &str) -> bool {
 }
 
 pub fn reasons(report: &Value) -> Vec<String> {
-    if !report.is_object() {
-        return Vec::new();
+    let selection = &report["selection"];
+    let gaps = report["gaps"].as_array().map(|items| {
+        items
+            .iter()
+            .filter(|gap| gap.is_object())
+            .filter_map(|gap| RecoveryGap::deserialize(gap).ok())
+            .collect()
+    });
+    RecoveryReport {
+        schema_version: report["schema_version"].as_u64(),
+        quality: report["quality"].as_str().map(str::to_owned),
+        items: Vec::deserialize(&report["items"]).ok(),
+        gaps,
+        selection: Some(RecoverySelection {
+            observed_files: selection["observed_files"].as_u64(),
+            omissions: Some(RecoveryOmissions {
+                read_failed: selection["omissions"]["read_failed"].as_u64(),
+            }),
+        }),
+        user_notes: report["user_notes"].as_str().map(str::to_owned),
     }
-    RecoveryReport::<true>::deserialize(report)
-        .unwrap_or_default()
-        .reasons()
+    .reasons()
 }
 
 pub fn issues(
@@ -233,6 +205,26 @@ pub fn issues(
 mod tests {
     use super::{reasons, RecoveryReport};
     use serde_json::json;
+
+    #[test]
+    fn saved_projection_preserves_optional_fields_and_rejects_wrong_types() {
+        for raw in [
+            r#"{}"#,
+            r#"[]"#,
+            r#"{"selection":[]}"#,
+            r#"{"gaps":[{},[]]}"#,
+        ] {
+            let report: RecoveryReport = serde_json::from_str(raw).unwrap();
+            assert!(report.reasons().is_empty());
+        }
+        for raw in [
+            r#"{"selection":1}"#,
+            r#"{"items":"invalid"}"#,
+            r#"{"gaps":[null]}"#,
+        ] {
+            assert!(serde_json::from_str::<RecoveryReport>(raw).is_err());
+        }
+    }
 
     #[test]
     fn value_reasons_tolerate_individual_invalid_fields_but_stored_reports_are_strict() {
