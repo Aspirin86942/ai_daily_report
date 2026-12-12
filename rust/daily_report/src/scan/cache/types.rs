@@ -150,6 +150,16 @@ impl CacheHits {
         self.entries.get(key)?.value.as_ref()
     }
 
+    pub(in crate::scan) fn retain_parse(
+        &mut self,
+        key: &CacheKey,
+        accepts: impl FnOnce(&ParseResult) -> bool,
+    ) {
+        if matches!(self.get(key), Some(CacheValue::Parsed(hit)) if !accepts(&hit.result)) {
+            self.entries.remove(key);
+        }
+    }
+
     pub(in crate::scan) fn take_for_scan(&mut self, query: &CacheQuery) -> Option<CacheValue> {
         let value = self.entries.get_mut(&query.key)?.value.take()?;
         let window = query.pdf_window.as_ref();

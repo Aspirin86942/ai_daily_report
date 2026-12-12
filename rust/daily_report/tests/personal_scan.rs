@@ -123,8 +123,11 @@ impl Fixture {
         }
     }
     fn file(&self, name: &str, text: &str, at: DateTime<Utc>) {
+        self.file_bytes(name, text.as_bytes(), at);
+    }
+    fn file_bytes(&self, name: &str, bytes: &[u8], at: DateTime<Utc>) {
         let path = self.app.config.paths.work_dir.join(name);
-        fs::write(&path, text).unwrap();
+        fs::write(&path, bytes).unwrap();
         File::options()
             .write(true)
             .open(path)
@@ -1145,6 +1148,105 @@ impl ModelTransport for Interrupted {
     fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
         unreachable!()
     }
+}
+
+#[test]
+fn office_admission_rechecks_frozen_format_before_send_and_replays_the_same_request() {
+    use ai_daily_report::run::personal::PersonalInput;
+    let document = include_bytes!("../../../tests/fixtures/worker_documents/modern_sample.docx");
+    let mut fixture = Fixture::new();
+    let name = "quarter.XLS";
+    fixture.file_bytes(name, document, utc_window(fixture.day).unwrap().0);
+    let request = fixture.request();
+    let id = request.context.run_id.clone();
+    fixture.app.transport = Box::new(Interrupted);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_daily(request, &fixture.app)
+    }))
+    .is_err());
+    let record = fixture.app.store.get(&id).unwrap();
+    let root = fixture.app.processing.as_ref().unwrap().snapshots_dir();
+    let path = root.join(record.snapshot_path.unwrap());
+    let bytes = fs::read(&path).unwrap();
+    let frozen: PersonalInput = serde_json::from_slice(&bytes).unwrap();
+    let hash = ai_daily_report::snapshots::digest(document);
+    assert!(!frozen.selection.materials.is_empty());
+    for material in &frozen.selection.materials {
+        let source = &material.source;
+        assert_eq!(source.relative_path.as_deref(), Some(name));
+        assert_eq!(source.extension.as_deref(), Some(".xls"));
+        assert_eq!(
+            source.parser_backend.as_deref(),
+            Some("rust_office_oxide_v2")
+        );
+        assert_eq!(
+            source.worker_lane.as_deref(),
+            Some("rust_office_in_process")
+        );
+        assert_eq!(source.content_sha256.as_ref(), Some(&hash));
+        assert_eq!(
+            source.coverage_limits["evidence_audit"]["detected_format"],
+            "docx"
+        );
+        assert_eq!(material.evidence[0].raw_sha256, hash);
+    }
+    let plan = frozen.plan.unwrap();
+    let sent = fixture.sent.clone();
+    fixture.app.transport = Box::new(LegacyModel {
+        request: plan.bytes().unwrap(),
+        sent: sent.clone(),
+    });
+    let settings = fixture.app.config.config_dir.join("settings.yaml");
+    let original = fs::read(&settings).unwrap();
+    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+    changed["scanner"] = json!({"allowed_extensions": [".xls"]});
+    fs::write(&settings, changed.to_string()).unwrap();
+    fs::remove_file(fixture.app.config.paths.work_dir.join(name)).unwrap();
+    let denied = run_daily(fixture.request(), &fixture.app).unwrap_err();
+    assert_eq!(denied.code, "ARCHIVE_MODEL_PERMISSION_DENIED");
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(fixture.app.store.calls(&id).unwrap().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(settings, original).unwrap();
+    let published = run_daily(fixture.request(), &fixture.app).unwrap();
+    assert_eq!(published.run_id, id);
+    assert_eq!(published.action, "published");
+    assert_eq!(fixture.cached_observations(), 1);
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    let sources = messages[0]["sources"].as_array().unwrap();
+    assert!(sources.iter().all(|source| source["path"] == name));
+    assert!(sources.iter().any(|source| source["text"]
+        .as_str()
+        .unwrap()
+        .contains("Rust DOCX worker content")));
+    let stored = fixture.app.store.get(&id).unwrap();
+    let report: PersonalReport =
+        serde_json::from_str(stored.report_json.as_deref().unwrap()).unwrap();
+    assert!(report.sources.iter().all(|source| {
+        source.parser_backend.as_deref() == Some("rust_office_oxide_v2")
+            && source.content_sha256.as_ref() == Some(&hash)
+    }));
+    let attachment = report.evidence_attachment.unwrap().markdown;
+    assert!(attachment.contains(name) && attachment.contains("Rust DOCX worker content"));
+}
+
+#[test]
+fn office_admission_denies_original_path_outside_model_scope() {
+    let mut fixture = Fixture::new();
+    fixture.app.config.archive.allow_work_dir_for_model = false;
+    fixture.file_bytes(
+        "denied.xls",
+        include_bytes!("../../../tests/fixtures/worker_documents/modern_sample.docx"),
+        utc_window(fixture.day).unwrap().0,
+    );
+    let mut request = fixture.request();
+    request.dry_run = true;
+    let result = run_daily(request, &fixture.app).unwrap();
+    let selection: Value = serde_json::from_str(&result.markdown).unwrap();
+    assert_eq!(selection["summary"]["omissions"]["out_of_scope"], 1);
+    assert_eq!(selection["materials"], json!([]));
+    assert!(fixture.sent.lock().unwrap().is_empty());
 }
 
 #[test]

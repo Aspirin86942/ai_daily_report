@@ -442,6 +442,52 @@ fn all_hit_without_snapshot_stays_read_only_across_batch_boundaries() {
 }
 
 #[test]
+fn office_admission_cache_requires_the_original_suffix_and_detected_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let example = || {
+        let mut row = parsed(dir, key("office"), "invoice", false);
+        row.result.file_type = ".xls".into();
+        row.result.file_path = dir.join("office.xls").to_string_lossy().into_owned();
+        row.result.evidence_audit.as_mut().unwrap().detected_format = Some("docx".into());
+        row
+    };
+    let accepted = example();
+    let query = accepted.query.clone();
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                parsed: vec![accepted],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let hits = open(dir).lookup([&query]).unwrap();
+    let stored = &parsed_value(&hits, &query.key).result;
+    assert_eq!(stored.file_type, ".xls");
+    assert_eq!(stored.parser_backend, ParserBackend::RustOfficeOxideV2);
+    assert_eq!(stored.detected_format(), Some("docx"));
+    for format in [None, Some("pdf"), Some("text"), Some("xlsx"), Some("xlsm")] {
+        let mut row = example();
+        row.result.evidence_audit.as_mut().unwrap().detected_format = format.map(str::to_owned);
+        assert!(EncodedEntry::parsed(row).is_err(), "{format:?}");
+    }
+    for extension in [".pdf", ".csv", ".txt"] {
+        let mut row = example();
+        row.result.file_type = extension.into();
+        row.result.file_path = format!("office{extension}");
+        assert!(EncodedEntry::parsed(row).is_err(), "{extension}");
+    }
+    let mut wrong_path = example();
+    wrong_path.result.file_path = "office.pdf".into();
+    assert!(EncodedEntry::parsed(wrong_path).is_err());
+    let mut wrong_lane = example();
+    wrong_lane.result.worker_lane = daily_parsers::contract::WorkerLane::RustCore;
+    assert!(EncodedEntry::parsed(wrong_lane).is_err());
+}
+
+#[test]
 fn identities_windows_and_corrupt_rows_are_misses() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -8,10 +8,11 @@ use crate::infra::json::digest;
 use daily_parsers::{
     contract::{
         ClassifyResult, ClassifyStatus, ParseRequest, ParseResult, ParserBackend, ParserLimits,
-        WorkerDiagnostic, OCR_CHARS_PER_FILE, OCR_TIMEOUT_MS, OFFICE_CONTENT_MISSING_MESSAGE,
+        WorkerDiagnostic, WorkerLane, OCR_CHARS_PER_FILE, OCR_TIMEOUT_MS,
+        OFFICE_CONTENT_MISSING_MESSAGE,
     },
-    discovery::DiscoveredFileOut,
-    office,
+    discovery::{archived_path_allowed, DiscoveredFileOut},
+    office::{self, OfficeRoute},
     pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfSourceGuard},
     settings::{
         DiagnosticStage, ErrorCode, ExecutionProfile, NormalizedScannerSettings,
@@ -34,22 +35,94 @@ pub(super) struct Candidate {
     pub relative_path: String,
     pub priority: u64,
     pub backend: Option<ParserBackend>,
+    pub office_routes: Vec<OfficeRoute>,
     pub guard: Option<SourceGuard>,
     pub completed: Option<Completed>,
     pub ocr: Option<Completed>,
 }
 
+fn extension_timeout(execution: &ExecutionProfile, extension: &str) -> u64 {
+    execution
+        .file_timeout_by_extension_ms
+        .get(extension)
+        .copied()
+        .unwrap_or(execution.file_timeout_ms)
+}
+
+pub(crate) fn office_route(
+    profile: &NormalizedScannerSettings,
+    path: &Path,
+    original: &str,
+    actual: &str,
+) -> Option<OfficeRoute> {
+    let planned = backend(original, profile)?;
+    let detected = backend(actual, profile)?;
+    let discovery = &profile.discovery;
+    if planned.lane() != WorkerLane::RustOfficeInProcess
+        || detected.lane() != planned.lane()
+        || !discovery
+            .allowed_extensions
+            .iter()
+            .any(|ext| ext == original)
+        || !archived_path_allowed(
+            &Path::new(path.file_name()?).with_extension(actual.strip_prefix('.')?),
+            path.parent()?,
+            &discovery.allowed_extensions,
+            &discovery.ignored_patterns,
+            &[],
+        )
+        .ok()?
+    {
+        return None;
+    }
+    Some(OfficeRoute {
+        extension: actual.to_owned(),
+        backend: detected,
+        max_file_size_bytes: file_size_limit(profile, Some(planned))
+            .min(file_size_limit(profile, Some(detected))),
+        timeout_ms: extension_timeout(&profile.execution, original)
+            .min(extension_timeout(&profile.execution, actual)),
+    })
+}
+
 impl Candidate {
+    pub fn plan_office_routes(&mut self, profile: &NormalizedScannerSettings) {
+        if self.backend.map(ParserBackend::lane) != Some(WorkerLane::RustOfficeInProcess) {
+            return;
+        }
+        let path = Path::new(&self.file.path);
+        self.office_routes = profile
+            .discovery
+            .allowed_extensions
+            .iter()
+            .filter_map(|ext| office_route(profile, path, &self.file.extension, ext))
+            .collect();
+    }
+
+    fn office_route_for(&self, result: &ParseResult) -> Option<&OfficeRoute> {
+        self.office_routes.iter().find(|route| {
+            route.backend == result.parser_backend
+                && route.extension.strip_prefix('.') == result.detected_format()
+        })
+    }
+
     fn timeout_ms(&self, execution: &ExecutionProfile, window: Option<&PdfWindow>) -> u64 {
-        let timeout = execution
-            .file_timeout_by_extension_ms
-            .get(&self.file.extension)
-            .copied()
-            .unwrap_or(execution.file_timeout_ms);
+        let timeout = extension_timeout(execution, &self.file.extension);
         match window {
             Some(window) if window.is_ocr_scan() => timeout.min(OCR_TIMEOUT_MS),
             _ => timeout,
         }
+    }
+
+    pub fn accepts(&self, result: &ParseResult) -> bool {
+        if result.file_type != self.file.extension || !result.matches_route() {
+            return false;
+        }
+        if result.worker_lane != WorkerLane::RustOfficeInProcess {
+            return self.backend == Some(result.parser_backend);
+        }
+        self.office_route_for(result)
+            .is_some_and(|route| self.file.size_bytes <= route.max_file_size_bytes)
     }
 
     pub fn result(&self) -> &Completed {
@@ -236,7 +309,7 @@ pub(super) fn query_for_window(
             pdf_identity,
         ))
     } else {
-        serde_json::to_vec(&(route, office_profile(profile)))
+        serde_json::to_vec(&(route, office_profile(profile), &file.office_routes))
     }
     .expect("parse profile is serializable");
     CacheQuery {
@@ -325,10 +398,9 @@ pub(super) fn run(
     let started = Instant::now();
     let backend = file.backend.expect("admitted file has a parser");
     let timeout_ms = file.timeout_ms(&profile.execution, query.pdf_window.as_ref());
-    let deadline = dispatch_deadline.min(started + Duration::from_millis(timeout_ms));
+    let mut deadline = dispatch_deadline.min(started + Duration::from_millis(timeout_ms));
     let guard = file.guard.as_ref().expect("admitted source has a guard");
-    let verify = || verify_source(file, root, deadline);
-    if let Err(error) = verify() {
+    if let Err(error) = verify_source(file, root, deadline) {
         return Completed::new(source_error(file, &error));
     }
     let mut pdf_scan = None;
@@ -388,8 +460,13 @@ pub(super) fn run(
         }
     } else {
         let request = request(file, backend, profile, office_profile(profile), deadline);
-        match office::parse(&request) {
-            Ok(result) => Outcome::content(result, false),
+        match office::parse_with_routes(&request, Some((started, &file.office_routes))) {
+            Ok(result) => {
+                if let Some(route) = file.office_route_for(&result) {
+                    deadline = deadline.min(started + Duration::from_millis(route.timeout_ms));
+                }
+                Outcome::content(result, false)
+            }
             Err(diagnostic) => classify_error(*diagnostic),
         }
     };
@@ -401,7 +478,7 @@ pub(super) fn run(
     {
         outcome = parsed_outcome(file, result, guard, root, deadline, inspection_only);
     }
-    if let Some(error) = verify().err().filter(|error| {
+    if let Some(error) = verify_source(file, root, deadline).err().filter(|error| {
         error.kind() != io::ErrorKind::TimedOut || outcome.status() != ParseStatus::Timeout
     }) {
         outcome = source_error(file, &error);
@@ -564,9 +641,7 @@ fn parsed_outcome(
     deadline: Instant,
     inspection_only: bool,
 ) -> Outcome {
-    if result.parser_backend != file.backend.expect("admitted source has a parser")
-        || result.worker_lane != result.parser_backend.lane()
-        || result.file_type != file.file.extension
+    if !file.accepts(&result)
         || result.file_path != file.file.path
         || result.observed_source_version != file.file.source_version
         || result.content.chars().count() > MAX_PARSED_FILE_CHARS as usize

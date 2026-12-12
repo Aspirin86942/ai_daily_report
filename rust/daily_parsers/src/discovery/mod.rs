@@ -437,7 +437,7 @@ pub fn archived_path_allowed(
         }))
 }
 
-fn lower_extension(path: &Path) -> String {
+pub fn lower_extension(path: &Path) -> String {
     path.extension()
         .map(|value| format!(".{}", value.to_string_lossy().to_lowercase()))
         .unwrap_or_default()

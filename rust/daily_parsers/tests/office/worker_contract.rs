@@ -327,6 +327,160 @@ fn format_detection_selects_one_native_parser_and_keeps_the_original_name() {
 }
 
 #[test]
+fn office_admission_checks_the_main_part_type_without_requiring_a_manifest_for_minimal_xlsx() {
+    let dir = tempdir().unwrap();
+    let original = rich_fixture("settlement.xlsx");
+    let path = dir.path().join("report.xls");
+    let read = || {
+        parse(&request_for_route(
+            &path,
+            ".xls",
+            ParserBackend::RustXlsCalamineV3,
+            source_version(&path),
+            5_000_000,
+        ))
+    };
+    write_minimal_xlsx(&path);
+    assert_eq!(
+        read().unwrap().parser_backend,
+        ParserBackend::RustXlsxBoundedV2
+    );
+    let supported = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+    for kind in [
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    ] {
+        edit_member(&original, &path, "[Content_Types].xml", |xml| {
+            assert!(xml.contains(supported));
+            xml.replace(supported, kind)
+        });
+        let error = read().unwrap_err();
+        assert_eq!(error.error_code, ErrorCode::ParserFailed.as_str());
+        assert_eq!(error.backend.as_deref(), Some("rust_xlsx_bounded_v2"));
+    }
+    for prefix in [
+        r#"xmlns:alt="urn:example" alt:ContentType="application/xml""#,
+        r#"ContentType="application/xml""#,
+        r#"xmlns:alt="urn:example" alt:PartName="/other.xml""#,
+        r#"PartName="/other.xml""#,
+    ] {
+        edit_member(&original, &path, "[Content_Types].xml", |xml| {
+            let main = r#"PartName="/xl/workbook.xml""#;
+            assert!(xml.contains(main));
+            xml.replace(main, &format!("{prefix} {main}")).replace(
+                supported,
+                "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            )
+        });
+        assert_eq!(
+            read().unwrap_err().error_code,
+            ErrorCode::ParserFailed.as_str()
+        );
+    }
+    edit_member(&original, &path, "[Content_Types].xml", |xml| {
+        xml.replace("</Types>", r#"<Override PartName="/other.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/></Types>"#)
+    });
+    assert_eq!(
+        read().unwrap().parser_backend,
+        ParserBackend::RustXlsxBoundedV2
+    );
+    edit_member(&original, &path, "[Content_Types].xml", |xml| {
+        xml.replace(supported, "application/xml")
+    });
+    assert!(read().is_ok());
+}
+
+#[test]
+fn office_admission_rejects_macro_word_and_presentation_content_even_with_root_relationships() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("slides.xls");
+    for (name, supported, unsupported) in [
+        (
+            "modern_sample.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            "application/vnd.ms-word.document.macroEnabled.main+xml",
+        ),
+        (
+            "modern_sample.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+            "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+        ),
+    ] {
+        edit_member(&fixture_path(name), &path, "[Content_Types].xml", |xml| {
+            assert!(xml.contains(supported));
+            xml.replace(supported, unsupported)
+        });
+        let request = request_for_route(
+            &path,
+            ".xls",
+            ParserBackend::RustXlsCalamineV3,
+            source_version(&path),
+            1_000_000,
+        );
+        assert_eq!(parse(&request).unwrap_err().error_code, "PARSER_FAILED");
+    }
+}
+
+#[test]
+fn office_admission_enforces_the_detected_limits_before_reading_content() {
+    use daily_parsers::office::{parse_with_routes, OfficeRoute};
+    use std::time::{Duration, Instant};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("renamed.xls");
+    write_minimal_xlsx(&path);
+    let request = request_for_route(
+        &path,
+        ".xls",
+        ParserBackend::RustXlsCalamineV3,
+        source_version(&path),
+        1_000_000,
+    );
+    let bytes = path.metadata().unwrap().len();
+    let route = OfficeRoute {
+        extension: ".xlsx".into(),
+        backend: ParserBackend::RustXlsxBoundedV2,
+        max_file_size_bytes: bytes,
+        timeout_ms: 5_000,
+    };
+    let scan = |start, limit| parse_with_routes(&request, Some((start, &[limit])));
+    let expired = Instant::now() - Duration::from_secs(6);
+    let timed_out = scan(expired, route).unwrap_err();
+    assert_eq!(timed_out.error_code, "PARSER_TIMEOUT");
+    assert_eq!(timed_out.backend.as_deref(), Some("rust_xlsx_bounded_v2"));
+    let smaller = OfficeRoute {
+        extension: ".xlsx".into(),
+        backend: ParserBackend::RustXlsxBoundedV2,
+        max_file_size_bytes: bytes - 1,
+        timeout_ms: 5_000,
+    };
+    assert_eq!(
+        scan(Instant::now(), smaller).unwrap_err().error_code,
+        "FILE_TOO_LARGE"
+    );
+}
+
+#[test]
+fn office_admission_reports_the_detected_backend_on_damaged_spreadsheet() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source.xlsx");
+    let file = dir.path().join("broken.xls");
+    write_minimal_xlsx(&source);
+    edit_member(&source, &file, "xl/workbook.xml", |_| "<workbook".into());
+    let request = request_for_route(
+        &file,
+        ".xls",
+        ParserBackend::RustXlsCalamineV3,
+        source_version(&file),
+        1_000_000,
+    );
+    let error = parse(&request).unwrap_err();
+    assert_eq!(error.error_code, ErrorCode::ParserFailed.as_str());
+    assert_eq!(error.backend.as_deref(), Some("rust_xlsx_bounded_v2"));
+    assert_eq!(error.file_path.as_deref(), Some(request.file_path.as_str()));
+}
+
+#[test]
 fn legacy_enablement_limits_and_corruption_are_enforced_by_the_worker() {
     let directory = tempdir().unwrap();
     for (name, extension) in [("legacy_sample.doc", ".doc"), ("legacy_sample.ppt", ".ppt")] {

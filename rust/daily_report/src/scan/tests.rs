@@ -273,39 +273,245 @@ fn worker_count_changes_throughput_without_changing_admission_or_ranges() {
     }
 }
 
+const WORD_SAMPLE: &[u8] =
+    include_bytes!("../../../../tests/fixtures/worker_documents/modern_sample.docx");
+
 #[test]
-fn office_admission_preserves_the_original_extension_and_requires_the_planned_backend() {
-    let document = include_bytes!("../../../../tests/fixtures/worker_documents/modern_sample.docx");
+fn office_admission_keeps_csv_text_fallback_on_first_scan_cache_and_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let scanner = fixture(temp.path(), json!({}), None);
-    let input = temp.path().join("input");
-    fs::write(input.join("same.pptx"), document).unwrap();
+    let input = b"item,amount\ninvoice,120\n\"unfinished";
+    fs::write(temp.path().join("input/partial.csv"), input).unwrap();
     let first = run(&scanner);
-    assert_eq!(first.files.len(), 1);
-    let accepted = &first.files[0];
-    assert_eq!(accepted.extension, ".pptx");
-    assert_eq!(accepted.parse_status, ParseStatus::Success);
-    assert_eq!(accepted.parser_backend, "rust_office_oxide_v2");
-    assert!(accepted.excerpt.text.contains("Rust DOCX worker content"));
+    let file = &first.files[0];
+    assert_eq!(file.parse_status, ParseStatus::Success);
+    assert_eq!(file.extension, ".csv");
+    assert_eq!(file.parser_backend, ParserBackend::LightTextV2.as_str());
+    assert_eq!(file.worker_lane, WorkerLane::RustCore.as_str());
+    assert_eq!(file.raw_sha256, Some(sha256_hex(input)));
+    assert!(file.excerpt.text.contains("invoice,120"));
+    assert_eq!(
+        file.coverage_limits(&first.source_profile)["evidence_audit"]["detected_format"],
+        "text"
+    );
+    let cached = run(&fixture(
+        temp.path(),
+        json!({"total_deadline_ms": 80_000}),
+        None,
+    ));
+    assert!(!cached.stats.snapshot_hit);
+    assert_eq!(cached.stats.parse_cache_all_hit, Some(true));
+    assert_same_admission(&first, &cached);
     let replay = run(&scanner);
     assert!(replay.stats.snapshot_hit);
     assert_same_admission(&first, &replay);
-    fs::write(input.join("other.xls"), document).unwrap();
+}
+
+#[test]
+fn office_admission_preserves_name_hash_and_actual_route_on_scan_cache_and_snapshot() {
+    let workbook = include_bytes!("../../../daily_parsers/tests/office/fixtures/settlement.xlsx");
+    let binary = include_bytes!("../../../../tests/fixtures/worker_documents/legacy_sample.xls");
+    let cases = [
+        ("same.pptx", WORD_SAMPLE, "docx", "rust_office_oxide_v2"),
+        ("other.xls", WORD_SAMPLE, "docx", "rust_office_oxide_v2"),
+        ("sheet.xls", workbook, "xlsx", "rust_xlsx_bounded_v2"),
+        ("binary.docx", binary, "xls", "rust_xls_calamine_v3"),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let scanner = fixture(temp.path(), json!({}), None);
+    let input = temp.path().join("input");
+    for (name, bytes, ..) in cases {
+        fs::write(input.join(name), bytes).unwrap();
+    }
+    let first = run(&scanner);
+    assert_eq!(first.status, EngineStatus::Ok, "{:?}", first.warnings);
+    assert_eq!(first.files.len(), cases.len());
+    assert_eq!(first.stats.parse_attempt_count, cases.len() as u64);
+    for (name, bytes, format, backend) in cases {
+        let file = first
+            .files
+            .iter()
+            .find(|file| file.relative_path == name)
+            .unwrap();
+        assert_eq!(file.extension, &name[name.rfind('.').unwrap()..]);
+        assert_eq!(file.parse_status, ParseStatus::Success);
+        assert_eq!(file.parser_backend, backend);
+        assert_eq!(file.worker_lane, WorkerLane::RustOfficeInProcess.as_str());
+        assert_eq!(file.raw_sha256, Some(sha256_hex(bytes)));
+        let limits = file.coverage_limits(&first.source_profile);
+        assert_eq!(limits["evidence_audit"]["detected_format"], format);
+        assert_eq!(limits["evidence_audit"]["parser_version"], backend);
+        if format == "docx" {
+            assert!(file.excerpt.text.contains("Rust DOCX worker content"));
+        }
+    }
+    let replay = run(&scanner);
+    assert!(replay.stats.snapshot_hit);
+    assert_eq!(replay.stats.parse_attempt_count, 0);
+    assert_same_admission(&first, &replay);
+    let cached = run(&fixture(
+        temp.path(),
+        json!({"total_deadline_ms": 60_000}),
+        None,
+    ));
+    assert!(!cached.stats.snapshot_hit);
+    assert_eq!(cached.stats.parse_cache_all_hit, Some(true));
+    assert_eq!(cached.stats.parse_attempt_count, 0);
+    assert_same_admission(&first, &cached);
+}
+
+#[test]
+fn office_admission_rechecks_both_extensions_and_effective_timeouts_in_one_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = json!({
+        "allowed_extensions": [".docx", ".xls", ".pptx"],
+        "file_timeout_by_extension": {".xls": 40, ".docx": 20, ".pptx": 40}
+    });
+    let scanner = fixture(temp.path(), settings.clone(), None);
+    for name in ["same.pptx", "other.xls"] {
+        fs::write(temp.path().join("input").join(name), WORD_SAMPLE).unwrap();
+    }
+    let first = run(&scanner);
+    assert_eq!(first.status, EngineStatus::Ok, "{:?}", first.warnings);
+    let check = |settings: &serde_json::Value| run(&fixture(temp.path(), settings.clone(), None));
+    settings["file_timeout_by_extension"][".docx"] = json!(10);
+    let changed = check(&settings);
+    assert_eq!(changed.stats.parse_attempt_count, 2);
+    assert_same_admission(&first, &changed);
+    settings["file_timeout_by_extension"][".pdf"] = json!(1);
+    assert_eq!(check(&settings).stats.parse_attempt_count, 0);
+    for restricted in [
+        json!({"allowed_extensions": [".xls", ".pptx"]}),
+        json!({"ignored_patterns": ["*.docx"]}),
+    ] {
+        for _ in 0..2 {
+            let denied = check(&restricted);
+            assert_eq!(denied.files.len(), 2);
+            assert!(!denied.stats.snapshot_hit);
+            assert!(denied.files.iter().all(|file| {
+                file.parse_status != ParseStatus::Success
+                    && file.excerpt.text.is_empty()
+                    && file.raw_sha256.is_none()
+            }));
+        }
+    }
+    assert!(check(&json!({"allowed_extensions": [".docx"]}))
+        .files
+        .is_empty());
+    assert!(run(&scanner).stats.snapshot_hit);
+}
+
+#[test]
+fn office_admission_prevents_legacy_and_non_office_bypass() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy = include_bytes!("../../../../tests/fixtures/worker_documents/legacy_sample.doc");
+    let settings = json!({"allowed_extensions": [".doc", ".docx", ".xls"]});
+    let scanner = fixture(temp.path(), settings.clone(), None);
+    let input = temp.path().join("input");
+    fs::write(input.join("legacy.xls"), legacy).unwrap();
+    fs::write(input.join("modern.doc"), WORD_SAMPLE).unwrap();
+    fs::write(input.join("text.docx"), b"plain text masquerading as Word").unwrap();
+    fs::write(input.join("pdf.xls"), pdf(&[Some("private")])).unwrap();
+    let denied = run(&scanner);
+    assert_eq!(denied.files.len(), 4);
+    assert!(denied.files.iter().all(|file| file.excerpt.text.is_empty()));
+    let mut enabled = settings;
+    enabled["legacy_office_enabled"] = json!(true);
+    let admitted = run(&fixture(temp.path(), enabled.clone(), None));
+    let files = by_path(&admitted);
+    assert_eq!(files[0].parser_backend, "rust_legacy_office_v3");
+    assert_eq!(files[1].parser_backend, "rust_office_oxide_v2");
+    assert!(files[..2].iter().all(|file| file.raw_sha256.is_some()));
+    assert!(files[2..].iter().all(|file| file.excerpt.text.is_empty()));
+    enabled["allowed_extensions"] = json!([".xls"]);
+    let restricted = run(&fixture(temp.path(), enabled, None));
+    assert_eq!(restricted.files.len(), 2);
+    assert!(restricted
+        .files
+        .iter()
+        .all(|file| file.excerpt.text.is_empty()));
+    assert!(run(&scanner)
+        .files
+        .iter()
+        .all(|file| file.excerpt.text.is_empty()));
+}
+
+#[test]
+fn office_admission_reports_actual_parser_on_damaged_xlsx_named_xls() {
+    let mut workbook =
+        include_bytes!("../../../daily_parsers/tests/office/fixtures/settlement.xlsx").to_vec();
+    let relations = b"xl/_rels/workbook.xml.rels";
+    let index = workbook
+        .windows(relations.len())
+        .rposition(|part| part == relations)
+        .unwrap();
+    workbook[index] = b'z';
+    let temp = tempfile::tempdir().unwrap();
+    let scanner = fixture(temp.path(), json!({}), None);
+    fs::write(temp.path().join("input/broken.xls"), workbook).unwrap();
     for _ in 0..2 {
         let scan = run(&scanner);
-        let files = by_path(&scan);
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].extension, ".xls");
-        assert_eq!(files[0].parse_status, ParseStatus::Error);
-        assert_eq!(files[0].reason, Some("parse_failed"));
-        assert!(scan
-            .warnings
-            .iter()
-            .any(|warning| warning.error_code == ErrorCode::ParserInvalidPayload));
-        assert!(files[0].excerpt.text.is_empty());
-        assert_eq!(files[1].excerpt.text, accepted.excerpt.text);
+        let file = &scan.files[0];
+        assert_eq!(file.parse_status, ParseStatus::Error);
+        assert_eq!(
+            file.parser_backend,
+            ParserBackend::RustXlsxBoundedV2.as_str()
+        );
+        assert_eq!(file.worker_lane, WorkerLane::RustOfficeInProcess.as_str());
+        assert_eq!(
+            scan.warnings[0].backend.as_deref(),
+            Some(file.parser_backend)
+        );
+        assert!(file.excerpt.text.is_empty());
+        assert!(!scan.stats.snapshot_hit);
         assert_eq!(scan.stats.parse_attempt_count, 1);
     }
+}
+
+#[test]
+fn office_admission_rejects_oversized_non_xlsx_under_an_xlsx_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let scanner = fixture(temp.path(), json!({}), None);
+    let archive = temp.path().join("input/oversized.xlsx");
+    let binary = include_bytes!("../../../../tests/fixtures/worker_documents/legacy_sample.xls");
+    fs::write(&archive, binary).unwrap();
+    File::options()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_len(51 * config::MIB)
+        .unwrap();
+    let scan = run(&scanner);
+    let file = &scan.files[0];
+    assert_eq!(file.reason, Some("file_size_policy"));
+    assert_eq!(file.max_file_size_bytes, Some(50 * config::MIB));
+    assert!(file.excerpt.text.is_empty());
+    assert!(file.raw_sha256.is_none());
+}
+
+#[test]
+fn office_admission_rejects_actual_legacy_even_if_the_outer_name_is_modern() {
+    let temp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        temp.path(),
+        json!({"allowed_extensions": [".docx", ".pptx"], "legacy_office_enabled": true}),
+        None,
+    );
+    for (name, data) in [
+        (
+            "old.docx",
+            &include_bytes!("../../../../tests/fixtures/worker_documents/legacy_sample.ppt")[..],
+        ),
+        (
+            "old.pptx",
+            &include_bytes!("../../../../tests/fixtures/worker_documents/legacy_sample.doc")[..],
+        ),
+    ] {
+        fs::write(temp.path().join("input").join(name), data).unwrap();
+    }
+    let result = run(&scanner);
+    assert_eq!(result.files.len(), 2);
+    assert!(result.files.iter().all(|file| file.excerpt.text.is_empty()));
 }
 
 #[test]

@@ -118,8 +118,7 @@ impl ParsePayload {
         if result.observed_source_version != key.source_guard
             || result.file_path.is_empty()
             || result.file_path.contains('\0')
-            || !result.parser_backend.supports(&result.file_type)
-            || result.worker_lane != result.parser_backend.lane()
+            || !result.matches_route()
             || result
                 .content
                 .chars()

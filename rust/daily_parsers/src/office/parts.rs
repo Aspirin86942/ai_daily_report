@@ -15,7 +15,7 @@ pub(super) const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct CheckedReader<R> {
     inner: R,
-    deadline: Instant,
+    deadline: Rc<Cell<Instant>>,
     remaining: Rc<Cell<usize>>,
 }
 
@@ -23,7 +23,7 @@ impl<R> CheckedReader<R> {
     pub fn new(inner: R, deadline: Instant) -> Self {
         Self {
             inner,
-            deadline,
+            deadline: Rc::new(Cell::new(deadline)),
             remaining: Rc::new(Cell::new(64 * 1024 * 1024)),
         }
     }
@@ -31,11 +31,15 @@ impl<R> CheckedReader<R> {
     pub fn read_budget(&self) -> Rc<Cell<usize>> {
         Rc::clone(&self.remaining)
     }
+
+    pub fn read_deadline(&self) -> Rc<Cell<Instant>> {
+        Rc::clone(&self.deadline)
+    }
 }
 
 impl<R: Read> Read for CheckedReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        check_time(self.deadline)?;
+        check_time(self.deadline.get())?;
         let remaining = self.remaining.get();
         if remaining == 0 {
             return Err(io::Error::new(
@@ -46,14 +50,14 @@ impl<R: Read> Read for CheckedReader<R> {
         let size = bytes.len().min(remaining);
         let read = self.inner.read(&mut bytes[..size])?;
         self.remaining.set(remaining - read);
-        check_time(self.deadline)?;
+        check_time(self.deadline.get())?;
         Ok(read)
     }
 }
 
 impl<R: Seek> Seek for CheckedReader<R> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        check_time(self.deadline)?;
+        check_time(self.deadline.get())?;
         let remaining = self
             .remaining
             .get()
@@ -61,7 +65,7 @@ impl<R: Seek> Seek for CheckedReader<R> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Office seek limit"))?;
         self.remaining.set(remaining);
         let position = self.inner.seek(position)?;
-        check_time(self.deadline)?;
+        check_time(self.deadline.get())?;
         Ok(position)
     }
 }

@@ -3,6 +3,7 @@ pub mod cache;
 pub mod config;
 mod evidence;
 mod parse;
+pub(crate) use parse::office_route;
 pub mod pdf;
 mod scheduler;
 mod snapshot;
@@ -439,6 +440,7 @@ fn ordered_files(
                 relative_path,
                 priority,
                 backend,
+                office_routes: Vec::new(),
                 guard: None,
                 completed: None,
                 ocr: None,
@@ -475,6 +477,7 @@ fn ordered_files(
                 Ok(guard) => {
                     slots -= 1;
                     file.guard = Some(guard);
+                    file.plan_office_routes(profile);
                     continue;
                 }
                 Err(error) => parse::source_error(file, &error),

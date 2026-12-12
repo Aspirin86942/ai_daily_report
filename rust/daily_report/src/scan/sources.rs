@@ -157,13 +157,23 @@ impl ScannedFile {
             || (no_text
                 && classification
                     .is_some_and(|result| result.page_count > result.result_examined_pages));
+        let detected = completed.diagnostic().and_then(|diagnostic| {
+            file.office_routes
+                .iter()
+                .find(|route| Some(route.backend.as_str()) == diagnostic.backend.as_deref())
+        });
         let (parser_backend, worker_lane) =
             if file.ocr.is_some() && (parsed.is_some() || parse_attempted) {
                 (OCR_BACKEND, WorkerLane::RustPdfProcessV3.as_str())
             } else if no_text {
                 ("pdf_metadata_v2", WorkerLane::RustCore.as_str())
-            } else if parsed.is_some() || (parse_attempted && failed) {
-                let backend = file.backend.expect("parsed file has a backend");
+            } else if let Some((result, _)) = parsed {
+                (result.parser_backend.as_str(), result.worker_lane.as_str())
+            } else if parse_attempted && failed {
+                let backend = detected
+                    .map(|route| route.backend)
+                    .or(file.backend)
+                    .expect("attempted file has a backend");
                 (backend.as_str(), backend.lane().as_str())
             } else {
                 ("not_parsed", "not_parsed")
@@ -216,8 +226,11 @@ impl ScannedFile {
                 .map(|(_, hash)| hash.clone()),
             excerpt_sha256: digest(excerpt.text.as_bytes()),
             reason,
-            max_file_size_bytes: (reason == Some("file_size_policy"))
-                .then(|| parse::file_size_limit(profile, file.backend)),
+            max_file_size_bytes: (reason == Some("file_size_policy")).then(|| {
+                detected
+                    .map(|route| route.max_file_size_bytes)
+                    .unwrap_or_else(|| parse::file_size_limit(profile, file.backend))
+            }),
             ocr_tag: completed
                 .diagnostic()
                 .filter(|d| d.message.starts_with("PDF_OCR_"))

@@ -134,7 +134,11 @@ impl<'a> Scheduler<'a> {
                 .flat_map(|item| std::iter::once(&item.body).chain(&item.inspection));
             self.lookup_count += work.len() as u64;
             self.pdf_lookup_count += pdf_in_wave;
-            self.hits.extend(cache.lookup(queries)?);
+            let mut hits = cache.lookup(queries)?;
+            for item in &work {
+                hits.retain_parse(&item.body.key, |result| files[item.index].accepts(result));
+            }
+            self.hits.extend(hits);
 
             let before_refunds = self.pages_refunded;
             let before_extraction = self.extraction_slots_left;
@@ -576,6 +580,9 @@ pub(super) fn read_cached(
     let window = query.pdf_window.as_ref();
     let (outcome, observation, diagnostic) = match value {
         CacheValue::Parsed(mut cached) => {
+            if !file.accepts(&cached.result) {
+                return None;
+            }
             cached.result.file_path.clone_from(&file.file.path);
             (
                 Outcome::Parsed {

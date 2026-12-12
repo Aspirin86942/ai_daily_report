@@ -1,4 +1,4 @@
-use super::common::{check_time, OfficeContent};
+use super::common::{check_time, OfficeContent, ParseFailure};
 use super::parts::{self, u16_at, u32_at, CheckedReader};
 use super::spreadsheet::{self, XlsxBudget};
 use calamine::{Reader, Xls};
@@ -13,13 +13,12 @@ const STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub(super) enum CompoundPayload {
     Workbook(Vec<u8>),
     Document(&'static str, Vec<u8>),
-    Disabled,
+    Denied(ParseFailure),
 }
 
 pub(super) fn read_compound_file(
     mut reader: CheckedReader<impl Read + Seek>,
-    deadline: Instant,
-    legacy_enabled: bool,
+    admit: impl FnOnce(&str) -> Result<Instant, ParseFailure>,
 ) -> Result<CompoundPayload, String> {
     let mut header = [0; 60];
     reader.read_exact(&mut header).map_err(|e| e.to_string())?;
@@ -49,54 +48,52 @@ pub(super) fn read_compound_file(
             .position(|entry| entry.entry_type == EntryType::Stream && entry.name == name)
             .map(|index| (name, index))
     });
+    let (format, name, index) = match (word, slides, workbook) {
+        (None, None, Some((name, index))) => (".xls", name, index),
+        (Some(index), None, None) => (".doc", "WordDocument", index),
+        (None, Some((name, index)), None) => (".ppt", name, index),
+        _ => return Err("compound file must contain exactly one Office format".into()),
+    };
+    let deadline = match admit(format) {
+        Ok(deadline) => deadline,
+        Err(error) => return Ok(CompoundPayload::Denied(error)),
+    };
     let mut remaining = STREAM_BYTES;
-    match (word, slides, workbook) {
-        (None, None, Some((name, index))) => {
-            let workbook = read_stream(&mut cfb, index, &mut remaining)?;
-            validate_workbook(&workbook, deadline)?;
-            // Calamine 0.37 requires a root mini stream for CFB v4.
-            let file = super::compound::pack(vec![(name, workbook), ("Contents", vec![0])])?;
-            Ok(CompoundPayload::Workbook(file))
-        }
-        (Some(index), None, None) if legacy_enabled => {
-            let word = read_stream(&mut cfb, index, &mut remaining)?;
-            let table_names = if word.get(0x0b).is_some_and(|flags| flags & 2 != 0) {
-                ["1Table", "0Table"]
-            } else {
-                ["0Table", "1Table"]
-            };
-            let table = table_names
-                .into_iter()
-                .find_map(|name| cfb.find_entry(name).map(|index| (name, index)));
-            let table = table
-                .map(|(name, index)| {
-                    read_stream(&mut cfb, index, &mut remaining).map(|bytes| (name, bytes))
-                })
-                .transpose()?;
-            validate_doc(
-                &word,
-                deadline,
-                table.as_ref().map(|(_, bytes)| bytes.as_slice()),
-            )?;
-            let streams = std::iter::once(("WordDocument", word))
-                .chain(table)
-                .collect();
-            Ok(CompoundPayload::Document(
-                ".doc",
-                super::compound::pack(streams)?,
-            ))
-        }
-        (None, Some((name, index)), None) if legacy_enabled => {
-            let slides = read_stream(&mut cfb, index, &mut remaining)?;
-            validate_ppt(&slides, deadline)?;
-            Ok(CompoundPayload::Document(
-                ".ppt",
-                super::compound::pack(vec![(name, slides)])?,
-            ))
-        }
-        (Some(_), None, None) | (None, Some(_), None) => Ok(CompoundPayload::Disabled),
-        _ => Err("compound file must contain exactly one Office format".into()),
+    let main = read_stream(&mut cfb, index, &mut remaining)?;
+    if format == ".xls" {
+        validate_workbook(&main, deadline)?;
+        // Calamine 0.37 requires a root mini stream for CFB v4.
+        let file = super::compound::pack(vec![(name, main), ("Contents", vec![0])])?;
+        return Ok(CompoundPayload::Workbook(file));
     }
+    let table = if format == ".doc" {
+        let table_names = if main.get(0x0b).is_some_and(|flags| flags & 2 != 0) {
+            ["1Table", "0Table"]
+        } else {
+            ["0Table", "1Table"]
+        };
+        let table = table_names
+            .into_iter()
+            .find_map(|name| cfb.find_entry(name).map(|index| (name, index)))
+            .map(|(name, index)| {
+                read_stream(&mut cfb, index, &mut remaining).map(|bytes| (name, bytes))
+            })
+            .transpose()?;
+        validate_doc(
+            &main,
+            deadline,
+            table.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        )?;
+        table
+    } else {
+        validate_ppt(&main, deadline)?;
+        None
+    };
+    let streams = std::iter::once((name, main)).chain(table).collect();
+    Ok(CompoundPayload::Document(
+        format,
+        super::compound::pack(streams)?,
+    ))
 }
 
 fn read_stream<R: Read + Seek>(

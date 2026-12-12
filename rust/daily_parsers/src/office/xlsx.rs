@@ -22,6 +22,22 @@ pub(super) fn parse<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     budget: &XlsxBudget,
 ) -> Result<OfficeContent, String> {
+    if zip
+        .file_names()
+        .any(|name| name.eq_ignore_ascii_case("[Content_Types].xml"))
+    {
+        let types = parts
+            .complete(zip, "[Content_Types].xml", PART_LIMIT)
+            .ok_or("incomplete workbook content types")?;
+        let decoded = office_oxide::core::xml::ensure_utf8(&types);
+        let xml = decoded.as_deref().unwrap_or(&types);
+        super::parts::validate_xml(xml, parts.deadline, &mut 160_000)?;
+        super::ooxml::validate_main_type(
+            xml,
+            "xl/workbook.xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        )?;
+    }
     parts.reserve_render_time();
     let (book, book_partial) = parts.read(zip, "xl/workbook.xml", 2 * 1024 * 1024)?;
     let (rels, rels_partial) = parts.read(zip, "xl/_rels/workbook.xml.rels", 2 * 1024 * 1024)?;

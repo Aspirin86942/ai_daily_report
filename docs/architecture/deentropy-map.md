@@ -66,7 +66,7 @@ flowchart LR
 | 日报与恢复 | `run_report` 和 `run_daily` 指向同一函数。`run/personal/input.rs` 识别冻结版本、核对入选材料。历史输入 v5、v6、v7 的配对见 [ADR-045](deentropy-adr.md) | `personal_scan`、`personal_pipeline`、`state_recovery` |
 | 外部模型与权限 | `model/plan.rs` 维护计划版本和容量。`model/runner.rs` 复用校验过的字节，`run/personal/transport.rs` 只接收匹配的材料。`evidence.rs` 复核访问权限，`store/calls.rs` 保存调用状态 | `personal_scan`、`detailed_personal_model`、`personal_model`、`maintenance` |
 | 配置与凭据 | `config/load.rs` 处理来源及覆盖顺序，`config/schema.rs` 定义类型，`config/validate.rs` 校验设置与恢复指纹。示例只表达可公开的配置。诊断输出验证凭据不会泄漏 | `config_defaults`、`cli_config`、`operations` |
-| 文件发现与解析 | `rust/daily_parsers` 定义格式、页审计、执行通道和 PDF 帧。`rust/pdf_worker` 管理文档句柄。`scan/parse.rs` 同时将有效单文件超时用于执行和缓存身份 | `discovery`、`office`、`pdf_stdio`、`scan::tests` |
+| 文件发现与解析 | `rust/daily_parsers` 定义格式、页审计、执行通道和 PDF 帧。`rust/pdf_worker` 管理文档句柄。`scan/parse.rs` 汇总原后缀与实际 Office 格式的准入规则，执行、缓存和来源授权共用该规则 | `discovery`、`office`、`pdf_stdio`、`scan::tests`、`personal_scan` |
 | 调度、缓存与快照 | `scan/scheduler.rs` 负责当次预算。`scan/cache` 校验记录和引用，`scan/snapshot.rs` 复核顺序与预算。缓存记录可重建，已冻结的报告输入按原始字节恢复 | `scan::cache::tests`、`personal_cache` |
 | 报告库与发布 | `store` 在事务内持有运行、调用和正式版本指针。`publish.rs` 负责附件先行、正文替换、冲突保护和修复 | `publication`、`personal_retirement`、`v2_app_boundaries` |
 | 检索与维护 | `store/core.rs` 定义报告库的检索触发器。`search/storage.rs` 管理独立索引及重建视图。`maintenance` 保护跨代引用 | `search`、`maintenance`、`state_recovery` |

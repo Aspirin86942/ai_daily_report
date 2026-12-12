@@ -4,10 +4,75 @@ use office_oxide::core::{
     opc::PartName,
     relationships::{rel_types, Relationships},
 };
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, Write};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+fn declaration_attribute(tag: &BytesStart<'_>, key: &[u8]) -> Result<Option<String>, String> {
+    let mut value = None;
+    for attribute in tag.attributes().with_checks(false) {
+        let attribute = attribute.map_err(|error| error.to_string())?;
+        if attribute.key.local_name().as_ref() != key {
+            continue;
+        }
+        if value.is_some() || attribute.key.as_ref() != key {
+            return Err("ambiguous Office content type attribute".into());
+        }
+        value = Some(
+            attribute
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, tag.decoder())
+                .map_err(|error| error.to_string())?
+                .into_owned(),
+        );
+    }
+    Ok(value)
+}
+
+pub(super) fn validate_main_type(xml: &[u8], main: &str, expected: &str) -> Result<(), String> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let main = part_key(main);
+    let supported = |kind: &str| {
+        [expected, "application/xml", "text/xml"]
+            .iter()
+            .any(|mime| kind.trim().eq_ignore_ascii_case(mime))
+    };
+    let mut explicit = false;
+    let mut compatible_default = true;
+    loop {
+        let tag = match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(tag) | Event::Empty(tag) => tag,
+            Event::Eof => break,
+            _ => continue,
+        };
+        match tag.local_name().as_ref() {
+            b"Override"
+                if declaration_attribute(&tag, b"PartName")?
+                    .is_some_and(|part| part_key(&part) == main) =>
+            {
+                let kind = declaration_attribute(&tag, b"ContentType")?
+                    .ok_or("missing Office main type")?;
+                if !supported(&kind) {
+                    return Err("unsupported Office main type".into());
+                }
+                explicit = true;
+            }
+            b"Default"
+                if declaration_attribute(&tag, b"Extension")?
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) =>
+            {
+                compatible_default &= declaration_attribute(&tag, b"ContentType")?
+                    .as_deref()
+                    .is_none_or(supported);
+            }
+            _ => {}
+        }
+    }
+    if !explicit && !compatible_default {
+        return Err("unsupported Office main type".into());
+    }
+    Ok(())
+}
 
 // Copy the text parser's dependencies, including XML with nonstandard names.
 // Media bytes are unused by both Markdown projections. The relationships and
@@ -36,17 +101,17 @@ pub(super) fn bounded_document<R: Read + Seek>(
     let types = package
         .copy("[Content_Types].xml")?
         .ok_or("missing Office content types")?;
+    let mime = if word {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    } else {
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    };
     let root = package.relationships("_rels/.rels")?;
     let main = if let Some(relation) = root.first_by_type(rel_types::OFFICE_DOCUMENT) {
         root.resolve_target_from_root(&relation.id)
             .map_err(|e| e.to_string())?
     } else {
         let types = ContentTypes::parse(&types).map_err(|e| e.to_string())?;
-        let mime = if word {
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
-        } else {
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
-        };
         types
             .overrides()
             .iter()
@@ -54,6 +119,7 @@ pub(super) fn bounded_document<R: Read + Seek>(
             .map(|(part, _)| part.clone())
             .ok_or("missing Office document part")?
     };
+    validate_main_type(&types, main.as_str(), mime)?;
     let body = package
         .copy(main.as_str())?
         .ok_or("missing Office document body")?;

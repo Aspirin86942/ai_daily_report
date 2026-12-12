@@ -1,10 +1,12 @@
 //! Typed parser input, output and source ranges.
+use crate::discovery::lower_extension;
 use crate::settings::{
     require_range as validate_range, require_source_version, validate_text_window,
 };
 use crate::settings::{OfficeParseProfile, Validate};
 pub use crate::settings::{PdfPageAudit, PdfPageObservation, SourceGuardKind, OCR_RANGE_LABEL};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 mod content_audit;
 pub use content_audit::{
@@ -65,6 +67,19 @@ impl ParserBackend {
 
     pub fn supports(self, extension: &str) -> bool {
         Self::for_extension(extension, true) == Some(self)
+    }
+
+    pub fn for_result(extension: &str, detected: Option<&str>) -> Option<Self> {
+        let planned = Self::for_extension(extension, true)?;
+        let Some(format) = detected else {
+            return Some(planned);
+        };
+        if planned == Self::LightTextV2 {
+            return (format == "text" || (extension == ".csv" && format == "csv"))
+                .then_some(planned);
+        }
+        let actual = Self::for_extension(&format!(".{format}"), true)?;
+        (actual.lane() == planned.lane()).then_some(actual)
     }
 
     pub fn is_legacy_extension(extension: &str) -> bool {
@@ -188,6 +203,9 @@ impl ParseRequest<ParserLimits> {
 impl ParseRequest<OfficeParseProfile> {
     pub fn validate(&self) -> Result<(), String> {
         self.validate_route(WorkerLane::RustOfficeInProcess)?;
+        if lower_extension(Path::new(&self.file_path)) != self.file_type {
+            return Err("Office request does not match the filename".into());
+        }
         self.parser_limits.validate()
     }
 }
@@ -266,6 +284,18 @@ impl ClassifyResult {
 }
 
 impl ParseResult {
+    pub fn detected_format(&self) -> Option<&str> {
+        self.evidence_audit.as_ref()?.detected_format.as_deref()
+    }
+
+    pub fn matches_route(&self) -> bool {
+        ParserBackend::for_result(&self.file_type, self.detected_format())
+            == Some(self.parser_backend)
+            && self.parser_backend.lane() == self.worker_lane
+            && (self.worker_lane != WorkerLane::RustOfficeInProcess
+                || lower_extension(Path::new(&self.file_path)) == self.file_type)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(audit) = &self.evidence_audit {
             audit.validate(&self.content)?;
@@ -273,16 +303,7 @@ impl ParseResult {
         validate_absolute_path(&self.file_path, "file_path")?;
         validate_extension(&self.file_type, "file_type")?;
         require_source_version(&self.observed_source_version, "observed_source_version")?;
-        let detected = self
-            .evidence_audit
-            .as_ref()
-            .and_then(|audit| audit.detected_format.as_ref())
-            .map(|format| format!(".{format}"));
-        if self
-            .parser_backend
-            .supports(detected.as_deref().unwrap_or(&self.file_type))
-            && self.parser_backend.lane() == self.worker_lane
-        {
+        if self.matches_route() {
             Ok(())
         } else {
             Err("parse result route is inconsistent".to_string())
