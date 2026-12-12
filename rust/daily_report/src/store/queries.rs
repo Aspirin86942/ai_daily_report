@@ -1,7 +1,7 @@
 use super::core::{
-    query, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX,
-    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS,
-    SEARCH_REVISION_TRIGGERS,
+    finish_optional_write, query, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX,
+    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX,
+    SEARCH_REVISION_KEYS, SEARCH_REVISION_TRIGGERS,
 };
 use crate::ReportError;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -19,6 +19,9 @@ const PENDING_RUN_STATUS: &str = "status!='succeeded' AND COALESCE(error_code,''
 const VALID_PUBLISHED_SUMMARY_PREDICATE: &str =
     "(COALESCE(json_extract(p.report_json,'$.schema_version'),0) NOT IN (5,6)
       OR json_array_length(p.report_json,'$.items')>0 OR p.quality='no_changes')";
+const CURRENT_PUBLICATIONS: &str =
+    "SELECT d.date, p.run_id, p.scope_id FROM daily_reports d JOIN report_runs p ON p.run_id=d.current_run_id
+     WHERE p.target_date=d.date AND p.run_kind='report' AND p.phase='published' AND p.status='succeeded'";
 
 pub(crate) struct PublishedDailyRow {
     pub run_id: String,
@@ -35,10 +38,10 @@ pub(crate) struct RunAttentionCounts {
     pub failures: Vec<String>,
 }
 
-pub(crate) struct PersonalRecoveryCandidateRow {
+pub(crate) struct PersonalRecoveryCandidateRow<'row> {
     pub target_date: String,
     pub run_id: String,
-    pub report_json: Option<String>,
+    pub report_json: Option<&'row str>,
     pub error_code: Option<String>,
     pub calls_budget_json: Option<String>,
 }
@@ -98,7 +101,7 @@ pub(crate) fn published_daily_report(
             "SELECT r.run_id,r.quality,r.output_path,r.expected_sha256,r.report_json
              FROM report_runs r LEFT JOIN daily_reports d ON d.date=r.target_date
              WHERE r.target_date=?1 AND r.run_kind='report' AND r.status='succeeded' AND r.phase='published'
-               AND (d.current_run_id IS NULL OR d.current_run_id=r.run_id)
+               AND (d.date IS NULL OR d.current_run_id=r.run_id)
              ORDER BY r.created_at DESC LIMIT 1",
             [target.to_string()],
             |row| {
@@ -157,36 +160,41 @@ pub(crate) fn run_attention_counts(
     active: &[(String, String)],
 ) -> Result<RunAttentionCounts, ReportError> {
     let pending_sql = format!(
-        "SELECT run_id FROM report_runs r WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
-         AND NOT EXISTS(SELECT 1 FROM daily_reports d JOIN report_runs p ON p.run_id=d.current_run_id
-             WHERE p.scope_id=r.scope_id AND p.target_date=r.target_date AND p.created_at>r.created_at
-             AND p.status='succeeded' AND p.phase='published'
-             AND {VALID_PUBLISHED_SUMMARY_PREDICATE})"
+        "SELECT run_id,created_at,(
+             SELECT p.created_at FROM daily_reports d JOIN report_runs p ON p.run_id=d.current_run_id
+             WHERE d.date=r.target_date AND p.scope_id=r.scope_id AND p.target_date=r.target_date
+             AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
+             AND {VALID_PUBLISHED_SUMMARY_PREDICATE})
+         FROM report_runs r WHERE {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}"
     );
     let mut pending_statement = conn.prepare(&pending_sql)?;
-    let pending = pending_statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|id| !active.iter().any(|(active_id, _)| active_id == id))
-        .count();
+    let mut pending = 0;
+    for row in pending_statement.query_map([], |row| row.try_into())? {
+        let (id, created, published): (String, String, Option<String>) = row?;
+        let resolved = published
+            .as_deref()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .zip(DateTime::parse_from_rfc3339(&created).ok())
+            .is_some_and(|(publication, attempt)| publication > attempt);
+        if !resolved && !active.iter().any(|(active_id, _)| active_id == &id) {
+            pending += 1;
+        }
+    }
     let cutoff = now - Duration::hours(24);
     let sql_cutoff = (cutoff - Duration::days(2)).format("%Y-%m-%d").to_string();
     let failures_sql = format!(
-        "SELECT r.created_at, (
-             SELECT MAX(COALESCE(p.finished_at,p.created_at)) FROM report_runs p
-             WHERE p.scope_id=r.scope_id AND p.target_date=r.target_date
-               AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
-               AND {VALID_PUBLISHED_SUMMARY_PREDICATE}
-         ) FROM report_runs r WHERE r.status='failed' AND r.created_at>=?1"
+        "SELECT r.rowid,r.created_at,COALESCE(p.finished_at,p.created_at)
+         FROM report_runs r LEFT JOIN report_runs p
+           ON p.scope_id=r.scope_id AND p.target_date=r.target_date
+          AND p.run_kind='report' AND p.status='succeeded' AND p.phase='published'
+          AND {VALID_PUBLISHED_SUMMARY_PREDICATE}
+         WHERE r.status='failed' AND r.created_at>=?1"
     );
     let mut statement = conn.prepare(&failures_sql)?;
     let rows = statement.query_map([&sql_cutoff], |row| row.try_into())?;
-    let mut recent_failures = 0usize;
-    let mut resolved_failures = 0usize;
-    let mut failures = Vec::new();
+    let mut recent = BTreeMap::new();
     for row in rows {
-        let (text, published): (String, Option<String>) = row?;
+        let (id, text, published): (i64, String, Option<String>) = row?;
         let Ok(at) = DateTime::parse_from_rfc3339(&text) else {
             continue;
         };
@@ -197,15 +205,15 @@ pub(crate) fn run_attention_counts(
         let resolved = published
             .and_then(|published_at| DateTime::parse_from_rfc3339(&published_at).ok())
             .is_some_and(|published_at| published_at > at);
-        if resolved {
-            resolved_failures += 1;
-            continue;
-        }
-        recent_failures += 1;
-        if failures.len() < 5 {
-            failures.push(text);
-        }
+        recent.entry(id).or_insert((text, false)).1 |= resolved;
     }
+    let resolved_failures = recent.values().filter(|(_, resolved)| *resolved).count();
+    let recent_failures = recent.len() - resolved_failures;
+    let failures = recent
+        .into_values()
+        .filter_map(|(time, resolved)| (!resolved).then_some(time))
+        .take(5)
+        .collect();
     Ok(RunAttentionCounts {
         pending,
         recent_failures,
@@ -240,17 +248,19 @@ pub(crate) fn run_phase(conn: &Connection, run_id: &str) -> String {
 fn recovery_statement(conn: &Connection) -> rusqlite::Result<Statement<'_>> {
     let personal = personal_run_predicate();
     let sql = format!(
-        "SELECT r.target_date,r.run_id,r.report_json,r.error_code,
+        "WITH published AS MATERIALIZED ({CURRENT_PUBLICATIONS} AND p.scope_id=?1)
+         SELECT r.target_date,r.run_id,r.report_json,r.error_code,
          (SELECT value FROM report_metadata WHERE key='{PERSONAL_CALLS_PREFIX}'||r.scope_id||':'||r.target_date)
          FROM report_runs r WHERE r.scope_id=?1 AND r.run_kind='report'
          AND {personal}
-         AND (r.run_id IN (SELECT current_run_id FROM daily_reports)
-           OR (NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date)
+         AND (r.run_id IN (SELECT run_id FROM published)
+           OR (r.target_date NOT IN (SELECT date FROM published)
+             AND (r.phase!='published' OR NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=r.target_date))
              AND COALESCE(r.error_code,'')!='RUN_SUPERSEDED'
              AND NOT EXISTS(SELECT 1 FROM report_runs n WHERE n.scope_id=r.scope_id
                  AND n.target_date=r.target_date AND n.run_kind='report'
                  AND (n.created_at>r.created_at OR (n.created_at=r.created_at AND n.rowid>r.rowid)))))
-         ORDER BY r.target_date,r.run_id"
+         ORDER BY r.target_date"
     );
     conn.prepare(&sql)
 }
@@ -258,7 +268,7 @@ fn recovery_statement(conn: &Connection) -> rusqlite::Result<Statement<'_>> {
 pub(crate) fn visit_personal_recovery_candidates(
     conn: &Connection,
     scope: &str,
-    mut visit: impl FnMut(PersonalRecoveryCandidateRow) -> Result<(), ReportError>,
+    mut visit: impl FnMut(PersonalRecoveryCandidateRow<'_>) -> Result<(), ReportError>,
 ) -> Result<(), ReportError> {
     let mut statement = recovery_statement(conn)?;
     let mut rows = statement.query([scope])?;
@@ -266,7 +276,10 @@ pub(crate) fn visit_personal_recovery_candidates(
         visit(PersonalRecoveryCandidateRow {
             target_date: row.get(0)?,
             run_id: row.get(1)?,
-            report_json: row.get(2)?,
+            report_json: row
+                .get_ref(2)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?,
             error_code: row.get(3)?,
             calls_budget_json: row.get(4)?,
         })?;
@@ -278,14 +291,16 @@ pub(crate) fn personal_failure_summaries(
     conn: &Connection,
     scope: &str,
 ) -> Result<Vec<String>, ReportError> {
-    let mut statement = conn.prepare(
-        "SELECT value FROM report_metadata WHERE key LIKE ?1
+    let mut statement = conn.prepare(&format!(
+        "SELECT value FROM report_metadata WHERE substr(key,1,length(?1))=?1
          AND json_extract(value,'$.last_failure') IS NOT NULL
-         AND NOT EXISTS(SELECT 1 FROM daily_reports d WHERE d.date=json_extract(value,'$.target_date'))",
+         AND NOT EXISTS(SELECT 1 FROM ({CURRENT_PUBLICATIONS}) d
+                        WHERE d.date=json_extract(value,'$.target_date') AND d.scope_id=?2)",
+    ))?;
+    let rows = statement.query_map(
+        params![format!("{PERSONAL_SUMMARY_PREFIX}{scope}:"), scope],
+        |r| r.get(0),
     )?;
-    let rows = statement.query_map([format!("{PERSONAL_SUMMARY_PREFIX}{scope}:%")], |r| {
-        r.get(0)
-    })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -296,6 +311,20 @@ pub(super) fn read_run(conn: &Connection, id: &str) -> Result<RunRecord, ReportE
         .ok_or_else(|| ReportError::new("RUN_NOT_FOUND", "运行记录不存在"))?;
     serde_json::from_value(value)
         .map_err(|_| ReportError::new("RUN_RECORD_INVALID", "运行记录结构无效"))
+}
+
+pub(super) fn has_current_publication(
+    conn: &Connection,
+    scope: &str,
+    date: &str,
+) -> Result<bool, ReportError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM ({CURRENT_PUBLICATIONS}) WHERE scope_id=? AND date=?)"
+        ),
+        params![scope, date],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn daily_pointer(conn: &Connection, date: &str) -> Result<Option<String>, ReportError> {
@@ -369,24 +398,27 @@ pub(crate) fn clear_run_snapshot_and_calls(
     delete_run: bool,
 ) -> Result<bool, ReportError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    clear_snapshot_refs(&tx, run_id)?;
+    let changed = clear_snapshot_refs(&tx, run_id)?;
     if delete_run {
         tx.execute("DELETE FROM report_runs WHERE run_id=?", [run_id])?;
     }
-    tx.commit()?;
+    finish_optional_write(tx, changed || delete_run)?;
     Ok(delete_run)
 }
 
-pub(super) fn clear_snapshot_refs(tx: &Transaction<'_>, run_id: &str) -> Result<(), ReportError> {
-    tx.execute(
-        "UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL WHERE run_id=?",
+pub(super) fn clear_snapshot_refs(tx: &Transaction<'_>, run_id: &str) -> Result<bool, ReportError> {
+    let runs = tx.execute(
+        "UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=NULL
+         WHERE run_id=? AND (snapshot_path IS NOT NULL OR snapshot_sha256 IS NOT NULL)",
         [run_id],
     )?;
-    tx.execute(
-        "UPDATE report_model_calls SET request_path=NULL,request_sha256=NULL,response_path=NULL,response_sha256=NULL WHERE run_id=?",
+    let calls = tx.execute(
+        "UPDATE report_model_calls SET request_path=NULL,request_sha256=NULL,response_path=NULL,response_sha256=NULL
+         WHERE run_id=? AND (request_path IS NOT NULL OR request_sha256 IS NOT NULL
+                       OR response_path IS NOT NULL OR response_sha256 IS NOT NULL)",
         [run_id],
     )?;
-    Ok(())
+    Ok(runs + calls > 0)
 }
 
 pub(crate) fn pending_personal_runs_with_unresolved_calls(
@@ -401,9 +433,8 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
            AND r.phase IN ('prepared','generating') AND {PENDING_RUN_STATUS}
            AND {personal}
            AND NOT EXISTS (
-               SELECT 1 FROM daily_reports d JOIN report_runs published ON published.run_id=d.current_run_id
-               WHERE d.date=r.target_date AND published.target_date=r.target_date
-                 AND published.scope_id=r.scope_id AND published.phase='published' AND published.status='succeeded'
+               SELECT 1 FROM ({CURRENT_PUBLICATIONS}) published
+               WHERE published.date=r.target_date AND published.scope_id=r.scope_id
            )
            AND EXISTS (
                SELECT 1 FROM report_model_calls c
@@ -562,6 +593,32 @@ mod recovery_tests {
     }
 
     #[test]
+    fn compacted_failures_require_an_exact_scope_and_a_current_publication() {
+        let conn = history(1);
+        let day = "2020-01-02";
+        let summary = r#"{"target_date":"2020-01-02","last_failure":{"run_id":"failed"}}"#;
+        for scope in [DEFAULT_SCOPE_ID, "personalXwork"] {
+            conn.execute(
+                "INSERT INTO report_metadata VALUES(?,?)",
+                params![personal_summary_key(scope, day), summary],
+            )
+            .unwrap();
+        }
+        assert!(personal_failure_summaries(&conn, DEFAULT_SCOPE_ID)
+            .unwrap()
+            .is_empty());
+        conn.execute("UPDATE daily_reports SET current_run_id=NULL", [])
+            .unwrap();
+        assert_eq!(
+            personal_failure_summaries(&conn, DEFAULT_SCOPE_ID).unwrap(),
+            [summary]
+        );
+        assert!(personal_failure_summaries(&conn, "personal%")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn recovery_does_not_rescan_every_publication_per_run() {
         let days = 256;
         let conn = history(days);
@@ -574,11 +631,30 @@ mod recovery_tests {
             .len();
         assert_eq!(count, days as usize);
         let scanned = statement.get_status(StatementStatus::FullscanStep);
+        assert_eq!(statement.get_status(StatementStatus::Sort), 0);
         println!("{scanned} full scan steps for {days} dates");
         assert!(
             scanned <= 4 * days,
             "{scanned} full scan steps for {days} dates"
         );
+    }
+
+    #[test]
+    fn invalid_pointer_does_not_duplicate_the_latest_failure() {
+        let conn = history(2);
+        conn.execute_batch(
+            "DELETE FROM daily_reports WHERE date='2020-01-03';
+             UPDATE report_runs SET target_date='2020-01-02', status='failed',phase='generating',
+                    error_code='MODEL_TIMEOUT';",
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        visit_personal_recovery_candidates(&conn, DEFAULT_SCOPE_ID, |row| {
+            ids.push(row.run_id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, [format!("{:032x}", 2)]);
     }
 
     #[test]

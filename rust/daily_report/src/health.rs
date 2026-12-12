@@ -80,12 +80,17 @@ impl HealthCheck {
 }
 
 fn open_read(path: &Path) -> Result<Connection, ReportError> {
-    open_read_only(
+    let connection = open_read_only(
         path,
         std::time::Duration::from_secs(5),
         "HEALTH_PATH_REDIRECTED",
         "HEALTH_DB_MISSING",
-    )
+    )?;
+    if let Ok(metadata) = path.metadata() {
+        let window = (metadata.len() / 2).min(128 * 1024 * 1024) as i64;
+        let _ = connection.pragma_update(None, "mmap_size", window);
+    }
+    Ok(connection)
 }
 
 enum PublishedQuery {

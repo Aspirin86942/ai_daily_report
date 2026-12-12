@@ -1,11 +1,11 @@
 //! Personal run accounting and bounded diagnostic retention.
 use super::core::{
-    metadata, timestamp, RunRecord, RunStatus, Store, PERSONAL_COMPACTED_PREFIX,
-    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
+    finish_optional_write, metadata, timestamp, RunRecord, RunStatus, Store,
+    PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
 };
 use super::queries::{
-    clear_snapshot_refs, parse_personal_calls_used, personal_calls_key, personal_run_key,
-    personal_summary_key, read_run,
+    clear_snapshot_refs, has_current_publication, parse_personal_calls_used, personal_calls_key,
+    personal_run_key, personal_summary_key, read_run,
 };
 use crate::{processing_cache::RETENTION_DAYS, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
@@ -130,9 +130,9 @@ fn measure_personal_detail_bytes(
     };
     let sql = format!(
         "WITH selected(run_id) AS ({selected}) SELECT
-         (SELECT COALESCE(sum(length(CAST(usage_json AS BLOB))+1024),0) FROM report_model_calls WHERE run_id IN selected) +
-         (SELECT COALESCE(sum(length(CAST(metadata_json AS BLOB))),0) FROM report_run_sources WHERE run_id IN selected) +
-         (SELECT COALESCE(sum(COALESCE(length(CAST(report_json AS BLOB)),0)+COALESCE(length(CAST(markdown AS BLOB)),0)+2048),0)
+         (SELECT COALESCE(sum(octet_length(usage_json)+1024),0) FROM report_model_calls WHERE run_id IN selected) +
+         (SELECT COALESCE(sum(octet_length(metadata_json)),0) FROM report_run_sources WHERE run_id IN selected) +
+         (SELECT COALESCE(sum(COALESCE(octet_length(report_json),0)+COALESCE(octet_length(markdown),0)+2048),0)
           FROM report_runs WHERE run_id IN selected AND run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))"
     );
     Ok(conn.query_row(&sql, params_from_iter(run_id), |row| row.get(0))?)
@@ -163,7 +163,7 @@ fn expire_stale_snapshot_refs(
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    clear_snapshot_refs(&tx, &run.run_id)?;
+    let mut changed = clear_snapshot_refs(&tx, &run.run_id)?;
     if matches!(run.status, RunStatus::Running)
         && !matches!(
             run.phase,
@@ -175,9 +175,9 @@ fn expire_stale_snapshot_refs(
             params![timestamp(now), run.run_id],
         )?;
         *run = read_run(&tx, &run.run_id)?;
+        changed = true;
     }
-    tx.commit()?;
-    Ok(())
+    finish_optional_write(tx, changed)
 }
 
 fn is_resumable_unpublished_run(
@@ -191,11 +191,7 @@ fn is_resumable_unpublished_run(
         && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
         && !timestamp_before(&run.created_at, input_cutoff)
         && snapshot_exists
-        && !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE date=?)",
-            [&run.target_date],
-            |row| row.get::<_, bool>(0),
-        )?)
+        && !has_current_publication(conn, &run.scope_id, &run.target_date)?)
 }
 
 fn compact_run_details(conn: &mut Connection, run: &RunRecord) -> Result<i64, ReportError> {
@@ -267,7 +263,10 @@ fn update_personal_summary(
             .saturating_add(elapsed_ms.unwrap_or(0)));
         if run.error_code.is_some() {
             summary["failures"] = json!(summary["failures"].as_u64().unwrap_or(0) + 1);
-            if latest(&summary["last_failure_at"]) {
+            if run.run_kind == "report"
+                && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
+                && latest(&summary["last_failure_at"])
+            {
                 summary["last_failure_at"] = json!(run.created_at);
                 summary["last_failure"] = json!({"run_id":id,"error_code":run.error_code});
             }
@@ -332,6 +331,99 @@ mod tests {
             )
             .unwrap();
         id
+    }
+
+    #[test]
+    fn expired_empty_references_do_not_need_a_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let old = now - chrono::Duration::days(10);
+        let id = historical_run(&store, now, &timestamp(old));
+        store.fail(&id, "MODEL_TIMEOUT", false, old).unwrap();
+        let reader = store.connection().unwrap();
+        reader.execute(
+            "INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,
+             attempt,call_date,status,started_at) VALUES(?1,?1,'req','summary',1,'2026-11-01','unknown',?2)",
+            params![id,timestamp(old)],
+        ).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT run_id FROM report_runs")
+            .unwrap();
+        let lock = crate::infra::locking::ReportLock::acquire(
+            &store.path,
+            DEFAULT_SCOPE_ID,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let reopened = Store::open_locked(&store.path, now, &lock).unwrap();
+        reopened.recover_interrupted(now, &lock).unwrap();
+        store.compact_personal(now, dir.path()).unwrap();
+        reader.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().error_code.as_deref(),
+            Some("MODEL_TIMEOUT")
+        );
+        assert_eq!(store.calls(&id).unwrap()[0]["status"], "unknown");
+    }
+
+    #[test]
+    fn expired_call_references_are_cleared_even_when_the_run_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let old = now - chrono::Duration::days(10);
+        let id = historical_run(&store, now, &timestamp(old));
+        store.fail(&id, "MODEL_TIMEOUT", false, old).unwrap();
+        let conn = store.connection().unwrap();
+        conn.execute(
+            "INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,
+             attempt,call_date,status,started_at,request_path,response_sha256)
+             VALUES(?1,?1,'req','summary',1,'2026-11-01','unknown',?2,'retired.json','hash')",
+            params![id, timestamp(old)],
+        )
+        .unwrap();
+        store.compact_personal(now, dir.path()).unwrap();
+        let calls = store.calls(&id).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["request_path"].is_null() && calls[0]["response_sha256"].is_null());
+        assert_eq!(calls[0]["status"], "unknown");
+    }
+
+    #[test]
+    fn unsatisfied_daily_pointer_never_releases_resumable_material_under_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, &timestamp(now));
+        let snapshots = SnapshotStore::new(dir.path().join("inputs"), 1024).unwrap();
+        let input = snapshots
+            .put(&id, "personal-input", &json!({"version":7}))
+            .unwrap();
+        store.prepare(&id, &input, &input.sha256, &[], now).unwrap();
+        store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+        let conn = store.connection().unwrap();
+        let day = now.date_naive().to_string();
+        conn.execute(
+            "INSERT INTO report_run_sources VALUES(?,'s',zeroblob(8388609))",
+            [&id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id)
+             VALUES(?,'','','','{}',NULL)",
+            [&day],
+        ).unwrap();
+        store.compact_personal(now, &snapshots.root).unwrap();
+        assert_eq!(store.pending(Some(&day)).unwrap().len(), 1);
+        assert_eq!(
+            store.get(&id).unwrap().snapshot_sha256.as_deref(),
+            Some(input.sha256.as_str())
+        );
+        assert_eq!(snapshots.read(&input).unwrap(), json!({"version":7}));
+        let issues = crate::personal_recovery::issues(&conn, DEFAULT_SCOPE_ID, now).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].reason_codes, ["MODEL_TIMEOUT"]);
     }
 
     #[test]
@@ -425,6 +517,73 @@ mod tests {
         assert_eq!(summary["runs"], 2);
         assert_eq!(summary["last_failure"]["run_id"], newer);
         assert_eq!(summary["last_run"]["run_id"], newer);
+    }
+
+    #[test]
+    fn detail_lengths_match_persisted_bytes_including_nulls_and_embedded_nuls() {
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "encoding", encoding).unwrap();
+            conn.execute_batch("CREATE TABLE sample(payload TEXT)")
+                .unwrap();
+            for value in [Some(""), Some("成本\0📝"), None] {
+                conn.execute("INSERT INTO sample VALUES(?)", [value])
+                    .unwrap();
+                let sizes: (Option<i64>,Option<i64>)=conn.query_row(
+                    "SELECT octet_length(payload),length(CAST(payload AS BLOB)) FROM sample WHERE rowid=last_insert_rowid()",
+                    [],
+                    |row| row.try_into(),
+                ).unwrap();
+                assert_eq!(sizes.0, sizes.1, "{encoding}");
+            }
+        }
+    }
+
+    #[test]
+    fn compacting_diagnostics_keeps_counts_without_manufacturing_missing_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let past = now - chrono::Duration::days(40);
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let conn = store.connection().unwrap();
+        let attempts = [
+            ("preview", "MODEL_TIMEOUT"),
+            ("model_check", "MODEL_CONNECTION_FAILED"),
+            ("report", "RUN_SUPERSEDED"),
+            ("report", "MODEL_TIMEOUT"),
+            ("preview", "MODEL_CONNECTION_FAILED"),
+        ];
+        let issue_codes = || {
+            crate::personal_recovery::issues(&conn, DEFAULT_SCOPE_ID, now)
+                .unwrap()
+                .into_iter()
+                .flat_map(|issue| issue.reason_codes)
+                .collect::<Vec<_>>()
+        };
+        for (index, (kind, code)) in attempts.into_iter().enumerate() {
+            let context = RunContext::new(
+                new_run_id(),
+                past + chrono::Duration::seconds(index as i64),
+                past.date_naive(),
+                String::new(),
+            )
+            .unwrap();
+            store
+                .create_personal(&context, kind, &context.run_id, None, context.started_at)
+                .unwrap();
+            store
+                .fail(&context.run_id, code, false, context.started_at)
+                .unwrap();
+            let before = issue_codes();
+            store.compact_personal(now, dir.path()).unwrap();
+            assert_eq!(issue_codes(), before);
+        }
+        assert_eq!(issue_codes(), ["MODEL_TIMEOUT"]);
+        let key = personal_summary_key(DEFAULT_SCOPE_ID, &past.date_naive().to_string());
+        let summary: Value =
+            serde_json::from_str(&metadata(&conn, &key).unwrap().unwrap()).unwrap();
+        assert_eq!(summary["runs"], 5);
+        assert_eq!(summary["failures"], 5);
     }
 
     #[test]

@@ -167,7 +167,6 @@ pub fn issues(
             .map_err(|_| ReportError::new("PERSONAL_RECOVERY_INVALID", "历史日报日期无效"))?;
         let report = row
             .report_json
-            .as_deref()
             .map(serde_json::from_str::<RecoveryReport>)
             .transpose()?;
         let (reason_codes, missing_summary) = if let Some(report) = &report {
@@ -223,7 +222,11 @@ pub fn issues(
             material_window_open: false,
         });
     }
-    result.sort_by_key(|issue| issue.target_date);
+    result.sort_by(|left, right| {
+        left.target_date
+            .cmp(&right.target_date)
+            .then_with(|| left.run_id.cmp(&right.run_id))
+    });
     Ok(result)
 }
 

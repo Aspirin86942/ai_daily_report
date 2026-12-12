@@ -12,7 +12,7 @@ use crate::{
     ReportError,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -268,8 +268,10 @@ impl Store {
             SEARCH_REVISION_KEYS,
             |row| row.get(0),
         )?;
-        if tracks_search || existing_keys > 0 {
-            let reset_revision = !missing_triggers.is_empty();
+        let reset_revision = !missing_triggers.is_empty();
+        let update_revision =
+            (tracks_search || existing_keys > 0) && (reset_revision || existing_keys < 2);
+        if update_revision {
             if reset_revision {
                 for sql in missing_triggers {
                     transaction.execute_batch(sql)?;
@@ -280,15 +282,13 @@ impl Store {
                     [SEARCH_REVISION_KEY],
                 )?;
             }
-            if reset_revision || existing_keys < 2 {
-                transaction.execute(
-                    "INSERT OR IGNORE INTO report_metadata(key,value) VALUES
-                     (?1,lower(hex(randomblob(16)))), (?2,lower(hex(randomblob(16))))",
-                    SEARCH_REVISION_KEYS,
-                )?;
-            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO report_metadata(key,value) VALUES
+                 (?1,lower(hex(randomblob(16)))), (?2,lower(hex(randomblob(16))))",
+                SEARCH_REVISION_KEYS,
+            )?;
         }
-        transaction.commit()?;
+        finish_optional_write(transaction, count == 0 || update_revision)?;
         Ok(store)
     }
 
@@ -303,6 +303,15 @@ impl Store {
     pub fn quick_check(&self) -> Result<bool, ReportError> {
         Ok(crate::infra::sqlite::quick_check(&self.connection()?))
     }
+}
+
+pub(super) fn finish_optional_write(tx: Transaction<'_>, changed: bool) -> Result<(), ReportError> {
+    if changed {
+        tx.commit()?;
+    } else {
+        tx.rollback()?;
+    }
+    Ok(())
 }
 
 pub(super) fn metadata(conn: &Connection, key: &str) -> Result<Option<String>, ReportError> {

@@ -2,12 +2,12 @@
 use crate::{
     infra::{
         fs::{
-            normalized_path, reject_redirects, temporary_file, write_immutable_file, write_synced,
-            ImmutableInstall,
+            normalized_path, optional_file_sha256, reject_redirects, temporary_file,
+            write_immutable_file, write_synced, ImmutableInstall,
         },
         locking::{is_lock_filename, ReportLock},
     },
-    types::DAILY_CACHE_DIR,
+    types::{parse_snapshot_filename, DAILY_CACHE_DIR},
     ReportError,
 };
 use chrono::{DateTime, Utc};
@@ -111,24 +111,29 @@ impl ProcessingSession {
 
     pub fn prune_snapshots(&self) -> Result<(), ReportError> {
         let snapshots = self.snapshots_dir();
-        for path in self.quota.expired()? {
-            check_deadline(self.quota.deadline)?;
-            // Legacy archive objects are retired explicitly, never by this scanner.
-            if path.starts_with(&snapshots) {
-                self.quota.remove(&path)?;
-                let mut directory = path.parent();
-                while let Some(current) = directory {
-                    if current == snapshots || !current.starts_with(&snapshots) {
+        let mut state = self.quota.state.lock().map_err(|_| full())?;
+        let initial = state.entries.len();
+        let paths = self.quota.expired_paths(&state)?;
+        let result = paths
+            .into_iter()
+            .filter(|path| path != &snapshots && path.starts_with(&snapshots))
+            .try_for_each(|path| {
+                check_deadline(self.quota.deadline)?;
+                self.quota.remove_entry(&mut state, &path)?;
+                for parent in path.ancestors().skip(1) {
+                    if parent == snapshots
+                        || !parent.starts_with(&snapshots)
+                        || fs::remove_dir(parent).is_err()
+                    {
                         break;
                     }
-                    if fs::remove_dir(current).is_err() {
-                        break;
-                    }
-                    directory = current.parent();
                 }
-            }
+                Ok(())
+            });
+        if state.entries.len() != initial {
+            self.quota.save(&state)?;
         }
-        Ok(())
+        result
     }
 }
 
@@ -252,9 +257,10 @@ impl CacheQuota {
             if control(&relative) {
                 controls = controls.saturating_add(size);
             } else if entries.contains_key(relative.as_str())
-                || relative
-                    .match_indices('/')
-                    .any(|(index, _)| entries.contains_key(&relative[..index]))
+                || !Path::new(&relative).starts_with(SNAPSHOTS_SUBDIR)
+                    && relative
+                        .match_indices('/')
+                        .any(|(index, _)| entries.contains_key(&relative[..index]))
             {
                 used = used.saturating_add(size);
             } else {
@@ -328,12 +334,20 @@ impl CacheQuota {
 
     pub fn expired(&self) -> Result<Vec<PathBuf>, ReportError> {
         let state = self.state.lock().map_err(|_| full())?;
+        self.expired_paths(&state)
+    }
+
+    fn expired_paths(&self, state: &State) -> Result<Vec<PathBuf>, ReportError> {
+        let Some(cutoff) = self
+            .now
+            .checked_sub_signed(chrono::Duration::days(RETENTION_DAYS))
+        else {
+            return Ok(Vec::new());
+        };
         state
             .entries
             .iter()
-            .filter(|(_, e)| {
-                !e.pending && e.created <= self.now - chrono::Duration::days(RETENTION_DAYS)
-            })
+            .filter(|(_, entry)| !entry.pending && entry.created < cutoff)
             .map(|(path, _)| self.path(path))
             .collect()
     }
@@ -353,18 +367,41 @@ impl CacheQuota {
 
     /// The caller must release database references before removing a registered object.
     pub fn remove(&self, path: &Path) -> Result<(), ReportError> {
-        let relative = self.relative(path)?;
         let mut state = self.state.lock().map_err(|_| full())?;
-        if !state.entries.contains_key(&relative) {
+        self.remove_entry(&mut state, path)?;
+        self.save(&state)
+    }
+
+    fn remove_entry(&self, state: &mut State, path: &Path) -> Result<(), ReportError> {
+        let relative = self.relative(path)?;
+        let entry = state
+            .entries
+            .get(&relative)
+            .ok_or_else(|| ReportError::new("PROCESSING_UNKNOWN_FILE", "禁止清理未登记材料"))?;
+        if entry.pending {
             return Err(ReportError::new(
-                "PROCESSING_UNKNOWN_FILE",
-                "禁止清理未登记材料",
+                "PROCESSING_WRITE_CONFLICT",
+                "禁止清理待写材料",
             ));
+        }
+        if let Some((_, expected)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_snapshot_filename)
+        {
+            if optional_file_sha256(path, "PROCESSING_PATH_REDIRECTED")?
+                .is_some_and(|actual| actual != expected)
+            {
+                return Err(ReportError::new(
+                    "SNAPSHOT_HASH_MISMATCH",
+                    "已登记的快照内容发生变化，保留原文件",
+                ));
+            }
         }
         let size = self.remove_path(path)?;
         state.used = state.used.saturating_sub(size);
         state.entries.remove(&relative);
-        self.save(&state)
+        Ok(())
     }
 
     fn measured_files(
@@ -391,24 +428,38 @@ impl CacheQuota {
             })
     }
 
-    fn size(&self, path: &Path) -> Result<u64, ReportError> {
-        if !path.exists() {
-            reject_redirects(path, "PROCESSING_PATH_REDIRECTED")?;
-            return Ok(0);
+    fn material_info(&self, path: &Path) -> Result<Option<fs::Metadata>, ReportError> {
+        check_deadline(self.deadline)?;
+        reject_redirects(path, "PROCESSING_PATH_REDIRECTED")?;
+        match fs::symlink_metadata(path) {
+            Ok(info) => Ok(Some(info)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        self.measured_files(path, full)
-            .try_fold(0_u64, |sum, item| Ok(sum.saturating_add(item?.1)))
+    }
+
+    fn size(&self, path: &Path) -> Result<u64, ReportError> {
+        match self.material_info(path)? {
+            Some(info) if info.is_file() => Ok(info.len()),
+            Some(_) => self
+                .measured_files(path, full)
+                .try_fold(0_u64, |sum, item| Ok(sum.saturating_add(item?.1))),
+            None => Ok(0),
+        }
     }
 
     fn remove_path(&self, path: &Path) -> Result<u64, ReportError> {
-        self.relative(path)?;
-        let size = self.size(path)?; // Check every descendant before recursive deletion.
-        if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else if path.exists() {
-            fs::remove_file(path)?;
+        let Some(info) = self.material_info(path)? else {
+            return Ok(0);
+        };
+        if !info.is_file() {
+            return Err(ReportError::new(
+                "PROCESSING_WRITE_CONFLICT",
+                "登记路径不是普通文件",
+            ));
         }
-        Ok(size)
+        fs::remove_file(path)?;
+        Ok(info.len())
     }
 }
 

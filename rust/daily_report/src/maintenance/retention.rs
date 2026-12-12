@@ -6,7 +6,7 @@ use crate::{
         locking::ReportLock,
     },
     processing_cache::ProcessingSession,
-    snapshots::{parse_snapshot_filename, SnapshotRef, SnapshotStore},
+    snapshots::{SnapshotRef, SnapshotStore},
     store::{
         queries::{
             all_metadata, all_run_records, clear_run_snapshot_and_calls,
@@ -14,7 +14,7 @@ use crate::{
         },
         RunStatus, Store,
     },
-    types::RunPhase,
+    types::{parse_snapshot_filename, RunPhase},
     ReportError,
 };
 use chrono::{DateTime, Utc};

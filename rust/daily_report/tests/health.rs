@@ -392,6 +392,28 @@ fn early_check_still_verifies_an_existing_publication() {
 }
 
 #[test]
+fn null_publication_pointer_does_not_claim_an_unlinked_run() {
+    let (_dir, config) = setup();
+    let date = "2026-10-17";
+    insert_run(
+        &config,
+        "unlinked",
+        date,
+        "succeeded",
+        "published",
+        "2026-10-18T00:00:00Z",
+    );
+    let conn = rusqlite::Connection::open(config.paths.db_dir.join("reports.sqlite3")).unwrap();
+    conn.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id)
+                  VALUES(?,'','','','{}',NULL)",[date]).unwrap();
+    let result = check_at(&config, date, "2026-10-18T03:00:00Z");
+    assert!(result
+        .checks
+        .iter()
+        .any(|check| check.code == "REPORT_NOT_PUBLISHED" && check.level == "error"));
+}
+
+#[test]
 fn invalid_or_future_run_time_does_not_suppress_alerts() {
     for at in ["invalid-time", "2026-10-18T04:00:00Z"] {
         let (_dir, config) = setup();
@@ -444,6 +466,51 @@ fn run_attention_marks_failure_resolved_by_later_published_report() {
         0,
         "{check:?}"
     );
+}
+
+#[test]
+fn resolution_uses_instants_instead_of_timestamp_spelling() {
+    let (_dir, config) = setup();
+    let day = "2026-10-17";
+    insert_run(
+        &config,
+        "fail",
+        day,
+        "failed",
+        "generating",
+        "2026-10-17T11:00:00+08:00",
+    );
+    insert_run(
+        &config,
+        "local",
+        day,
+        "succeeded",
+        "published",
+        "2026-10-17T12:00:00+10:00",
+    );
+    let db = rusqlite::Connection::open(config.reports_db_path()).unwrap();
+    db.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json,current_run_id)
+                VALUES(?,'','','','{}','local')",[day]).unwrap();
+    let check = attention(&config, day);
+    assert_eq!(check.evidence["pending"], 1);
+    assert_eq!(check.evidence["recent_failures"], 1);
+    insert_run(
+        &config,
+        "utc",
+        day,
+        "succeeded",
+        "published",
+        "2026-10-17T03:00:00.000001Z",
+    );
+    db.execute(
+        "UPDATE daily_reports SET current_run_id='utc' WHERE date=?",
+        [day],
+    )
+    .unwrap();
+    let check = attention(&config, day);
+    assert_eq!(check.evidence["pending"], 0);
+    assert_eq!(check.evidence["resolved_failures"], 1);
+    assert_eq!(check.evidence["recent_failures"], 0);
 }
 
 #[test]

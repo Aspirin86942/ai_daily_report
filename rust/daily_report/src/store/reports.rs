@@ -1,7 +1,7 @@
 use super::calls::INTERRUPT_RESERVED_CALLS;
 use super::core::{
-    changed_one, metadata, query, timestamp, RunRecord, Store, FIRST_TARGET_DATE_KEY,
-    PERSONAL_RUN_MARKER,
+    changed_one, finish_optional_write, metadata, query, timestamp, RunRecord, Store,
+    FIRST_TARGET_DATE_KEY, PERSONAL_RUN_MARKER,
 };
 use super::queries::{daily_pointer, personal_run_key, personal_run_predicate, read_run};
 use crate::{
@@ -9,8 +9,8 @@ use crate::{
         json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
         locking::ReportLock,
     },
-    snapshots::{relative_path, SnapshotRef},
-    types::{parse_date, RunContext, RunPhase},
+    snapshots::SnapshotRef,
+    types::{parse_date, snapshot_relative_path, RunContext, RunPhase},
     ReportError,
 };
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
@@ -386,7 +386,7 @@ impl Store {
                AND generation_id=?9 AND config_fingerprint=?10
                AND NOT EXISTS (SELECT 1 FROM report_model_calls WHERE generation_id=report_runs.generation_id)",
             params![planned.path, planned.sha256, fingerprint, timestamp(now), materials.run_id,
-                    materials.snapshot_sha256.as_deref().map(|sha| relative_path(&materials.run_id, "personal-materials", sha)),
+                materials.snapshot_sha256.as_deref().map(|sha| snapshot_relative_path(&materials.run_id, "personal-materials", sha)),
                     materials.snapshot_sha256, materials.input_fingerprint,
                     materials.generation_id, materials.config_fingerprint],
         )?;
@@ -425,18 +425,17 @@ impl Store {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let personal = personal_run_predicate();
-        tx.execute(
+        let calls = tx.execute(
             &format!("{INTERRUPT_RESERVED_CALLS} AND {personal}"),
             [timestamp(now)],
         )?;
-        tx.execute(
+        let runs = tx.execute(
             &format!(
                 "UPDATE report_runs AS r SET status='failed',error_code='RUN_INTERRUPTED',updated_at=?1,finished_at=?1
                  WHERE status='running' AND {personal} AND (phase IN ('created','scanning') OR run_kind!='report')"
             ),
             [timestamp(now)],
         )?;
-        tx.commit()?;
-        Ok(())
+        finish_optional_write(tx, calls + runs > 0)
     }
 }

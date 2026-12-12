@@ -54,6 +54,136 @@ fn scan_retention_removes_only_expired_snapshots_without_creating_archive() {
 }
 
 #[test]
+fn pruning_never_follows_a_registered_filename_into_an_unregistered_directory() {
+    for reopen in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let start = |time| {
+            ProcessingSession::at(
+                &dir.path().join("cache"),
+                time,
+                Instant::now() + Duration::from_secs(30),
+                32_768,
+                8_192,
+                Duration::ZERO,
+            )
+        };
+        let session = start(now - chrono::Duration::days(8)).unwrap();
+        let file = session.snapshots_dir().join("expired/registered.json");
+        session.quota.write(&file, b"saved").unwrap();
+        fs::rename(&file, dir.path().join("saved")).unwrap();
+        fs::create_dir(&file).unwrap();
+        let unrelated = file.join("not-a-snapshot.txt");
+        fs::write(&unrelated, b"external").unwrap();
+        if reopen {
+            drop(session);
+            if let Ok(session) = start(now) {
+                assert!(session.prune_snapshots().is_err());
+            }
+        } else {
+            assert!(session.quota.remove(&file).is_err());
+        }
+        assert_eq!(fs::read(dir.path().join("saved")).unwrap(), b"saved");
+        assert_eq!(fs::read(unrelated).unwrap(), b"external");
+    }
+}
+
+#[test]
+fn pruning_respects_the_exact_retention_cutoff_and_a_changed_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |now| {
+        ProcessingSession::at(
+            dir.path(),
+            now,
+            Instant::now() + Duration::from_secs(30),
+            32_768,
+            8_192,
+            Duration::ZERO,
+        )
+        .unwrap()
+    };
+    let now = Utc::now();
+    let session = start(now - chrono::Duration::days(7));
+    let store =
+        SnapshotStore::with_quota(session.snapshots_dir(), 24_576, Arc::clone(&session.quota))
+            .unwrap();
+    let saved = store
+        .put_bytes(&"c".repeat(32), "model-request", b"original")
+        .unwrap();
+    let path = store.root.join(&saved.path);
+    drop(store);
+    drop(session);
+    let session = start(now);
+    session.prune_snapshots().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    drop(session);
+    fs::write(&path, b"external").unwrap();
+    let session = start(now + chrono::Duration::microseconds(1));
+    assert_eq!(
+        session.prune_snapshots().unwrap_err().code,
+        "SNAPSHOT_HASH_MISMATCH"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    assert_eq!(session.quota.expired().unwrap().len(), 1);
+    fs::write(&path, b"original").unwrap();
+    session.prune_snapshots().unwrap();
+    assert!(!path.exists());
+    assert_eq!(session.quota.used_bytes().unwrap(), 8192);
+}
+
+#[test]
+fn pruning_preserves_new_and_pending_entries_across_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let session = ProcessingSession::at(
+        dir.path(),
+        now - chrono::Duration::days(7) - chrono::Duration::microseconds(1),
+        Instant::now() + Duration::from_secs(30),
+        32_768,
+        8_192,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let root = session.snapshots_dir();
+    for index in 0..8 {
+        session
+            .quota
+            .write(&root.join(format!("run/{index}.json")), b"stale")
+            .unwrap();
+    }
+    drop(session);
+    let session = ProcessingSession::at(
+        dir.path(),
+        now,
+        Instant::now() + Duration::from_secs(30),
+        32_768,
+        8_192,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let fresh = root.join("run/fresh.json");
+    session.quota.write(&fresh, b"ok").unwrap();
+    let pending = root.join("run/pending.json");
+    let mut reservation = session.quota.reserve(4).unwrap();
+    reservation.track(&pending).unwrap();
+    fs::write(&pending, b"work").unwrap();
+    assert_eq!(
+        session.quota.remove(&pending).unwrap_err().code,
+        "PROCESSING_WRITE_CONFLICT"
+    );
+    session.prune_snapshots().unwrap();
+    assert_eq!(session.quota.used_bytes().unwrap(), 8194);
+    assert_eq!(fs::read(&pending).unwrap(), b"work");
+    reservation.commit(std::slice::from_ref(&pending)).unwrap();
+    drop(session);
+    let reopened = open(dir.path());
+    assert!(reopened.quota.expired().unwrap().is_empty());
+    assert_eq!(reopened.quota.used_bytes().unwrap(), 8198);
+    assert_eq!(fs::read(fresh).unwrap(), b"ok");
+    assert_eq!(fs::read_dir(root.join("run")).unwrap().count(), 2);
+}
+
+#[test]
 fn reservations_share_capacity_and_survive_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
     let session = open(dir.path());

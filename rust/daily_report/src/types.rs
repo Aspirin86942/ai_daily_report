@@ -1,5 +1,5 @@
 use crate::{
-    infra::json::{digest, valid_run_id},
+    infra::json::{digest, valid_hash, valid_run_id},
     ReportError,
 };
 use chrono::{
@@ -7,6 +7,20 @@ use chrono::{
 };
 pub use daily_parsers::settings::ReportMode;
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn snapshot_relative_path(run_id: &str, kind: &str, sha256: &str) -> String {
+    format!("{run_id}/{kind}-{sha256}.json")
+}
+
+pub(crate) fn parse_snapshot_filename(name: &str) -> Option<(&str, &str)> {
+    let (kind, sha256) = name.strip_suffix(".json")?.rsplit_once('-')?;
+    (kind.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && valid_hash(sha256))
+    .then_some((kind, sha256))
+}
 
 pub const DEFAULT_SCOPE_ID: &str = "personal_work";
 pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";

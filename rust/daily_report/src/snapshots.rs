@@ -9,6 +9,7 @@ use crate::{
         json::{decode_frozen_json, valid_run_id},
     },
     processing_cache::{write_immutable, write_reservation_bytes, CacheReservation},
+    types::{parse_snapshot_filename, snapshot_relative_path},
     ReportError,
 };
 use serde::{Deserialize, Serialize};
@@ -27,25 +28,11 @@ pub struct SnapshotRef {
     pub sha256: String,
 }
 
-pub(crate) fn relative_path(run_id: &str, kind: &str, sha256: &str) -> String {
-    format!("{run_id}/{kind}-{sha256}.json")
-}
-
-pub(crate) fn parse_snapshot_filename(name: &str) -> Option<(&str, &str)> {
-    let (kind, sha256) = name.strip_suffix(".json")?.rsplit_once('-')?;
-    (kind.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && kind
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-        && valid_hash(sha256))
-    .then_some((kind, sha256))
-}
-
 impl SnapshotRef {
     fn for_bytes(run: &str, kind: &str, bytes: &[u8]) -> Self {
         let sha256 = digest(bytes);
         Self {
-            path: relative_path(run, kind, &sha256),
+            path: snapshot_relative_path(run, kind, &sha256),
             sha256,
         }
     }
@@ -144,9 +131,11 @@ impl SnapshotStore {
     ) -> Result<ModelSnapshots<'a>, ReportError> {
         let request = SnapshotRef::for_bytes(run, "model-request", request_bytes);
         let revision = SnapshotRef::for_bytes(run, "model-plan", plan_bytes);
-        let response_path = self
-            .root
-            .join(relative_path(run, "model-response", &request.sha256));
+        let response_path = self.root.join(snapshot_relative_path(
+            run,
+            "model-response",
+            &request.sha256,
+        ));
         let mut capacity = if let Some(quota) = &self.quota {
             let mut inputs = Vec::new();
             let mut missing = |reference, bytes: &[u8]| -> Result<u64, ReportError> {
@@ -353,7 +342,7 @@ mod tests {
         let kind = "personal-materials_v2";
         let name = format!("{kind}-{sha}.json");
         let mut reference = SnapshotRef {
-            path: relative_path(&run, kind, &sha),
+            path: snapshot_relative_path(&run, kind, &sha),
             sha256: sha.clone(),
         };
         assert_eq!(reference.path, format!("{run}/{name}"));
