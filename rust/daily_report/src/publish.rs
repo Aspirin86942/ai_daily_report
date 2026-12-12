@@ -67,13 +67,8 @@ fn validate_staged_attachment(
 ) -> Result<Option<(String, EvidenceAttachment)>, ReportError> {
     attachment(run.report_json.as_deref().unwrap_or("{}"), |report| {
         report.validate_output(markdown)?;
-        if run.phase == RunPhase::DbCommitted
-            && report.sources.iter().any(|s| s.source_kind == "file")
-        {
-            let config = config.ok_or_else(crate::evidence::permission_denied)?;
-            if !crate::evidence::denied_sources(config, report.sources.iter())?.is_empty() {
-                return Err(crate::evidence::permission_denied());
-            }
+        if run.phase == RunPhase::DbCommitted {
+            crate::evidence::require_permission(config, report.sources.iter())?;
         }
         Ok(())
     })

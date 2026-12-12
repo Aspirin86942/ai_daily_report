@@ -44,7 +44,7 @@ pub(crate) const DAILY_RENDER_TEMPLATE: (&str, &str) = active_template!("daily_r
 pub const SCAN_TEMPLATE_V7: &str = DAILY_RENDER_TEMPLATE.1;
 pub(super) const ATTACHMENT_REDUCED: &str = "PERSONAL_EVIDENCE_REDUCED";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
     pub source: ReportSource,

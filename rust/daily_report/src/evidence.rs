@@ -1,6 +1,6 @@
 //! Evidence identities and sending permissions shared by personal reporting.
 pub use crate::reports::data::EvidenceRef;
-use crate::{config::AppConfig, ReportError};
+use crate::{config::AppConfig, reports::data::ReportSource, ReportError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -74,16 +74,28 @@ pub(crate) fn permission_denied() -> ReportError {
     ReportError::new("ARCHIVE_MODEL_PERMISSION_DENIED", "来源当前未获使用许可")
 }
 
+pub(crate) fn require_permission<'a>(
+    config: Option<&AppConfig>,
+    sources: impl Iterator<Item = &'a ReportSource>,
+) -> Result<(), ReportError> {
+    if denied_sources(config, sources)?.is_empty() {
+        Ok(())
+    } else {
+        Err(permission_denied())
+    }
+}
+
 pub(crate) fn denied_sources<'a>(
-    config: &AppConfig,
-    sources: impl Iterator<Item = &'a crate::reports::data::ReportSource>,
+    config: Option<&AppConfig>,
+    sources: impl Iterator<Item = &'a ReportSource>,
 ) -> Result<BTreeSet<String>, ReportError> {
     let mut files = sources.filter(|s| s.source_kind == "file").peekable();
     let mut denied = BTreeSet::new();
     if files.peek().is_none() {
         return Ok(denied);
     }
-    let current = crate::config::AppConfig::load(&config.program_dir, Some(&config.config_dir))?;
+    let config = config.ok_or_else(permission_denied)?;
+    let current = AppConfig::load(&config.program_dir, Some(&config.config_dir))?;
     let initial = EvidencePermissions::new(config);
     let active = EvidencePermissions::new(&current);
     let mut checked = BTreeMap::new();

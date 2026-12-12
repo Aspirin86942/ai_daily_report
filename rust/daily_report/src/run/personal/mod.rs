@@ -204,8 +204,7 @@ fn finish_frozen(
     let generated = if let Some(plan) = &input.plan {
         let transport = PersonalTransport {
             app,
-            selection: &input.selection,
-            plan,
+            selection: input.planned_selection(plan)?,
             deadline,
             snapshot_bytes: write_reservation_bytes(plan.bytes()?.len() as u64)
                 + crate::snapshots::RESPONSE_RESERVATION_BYTES,
@@ -257,7 +256,7 @@ fn finish_frozen(
         }
     }
     if format != InputFormat::LegacyV5 {
-        let denied = denied_sources(&app.config, report.sources.iter())?;
+        let denied = denied_sources(Some(&app.config), report.sources.iter())?;
         if !denied.is_empty() {
             if bounded
                 || report

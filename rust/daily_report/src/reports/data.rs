@@ -25,7 +25,7 @@ pub struct EvidenceRef {
     pub ranges: Vec<SourceRange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReportSource {
     pub source_id: String,

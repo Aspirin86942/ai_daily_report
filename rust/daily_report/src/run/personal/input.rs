@@ -23,7 +23,7 @@ use crate::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
-use std::{fs, io::ErrorKind, path::Path, time::Instant};
+use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path, time::Instant};
 
 const BOUNDED_INPUT_VERSION: u32 = 7;
 
@@ -49,6 +49,23 @@ pub struct PersonalInput {
 }
 
 impl PersonalInput {
+    pub(super) fn planned_selection(&self, plan: &PlannedStep) -> Result<Selection, ReportError> {
+        let mismatch = || snapshot_mismatch("模型计划的材料与冻结输入不一致");
+        let planned = Selection::deserialize(&plan.target["selection"]).map_err(|_| mismatch())?;
+        let admitted: BTreeMap<_, _> = self
+            .selection
+            .materials
+            .iter()
+            .map(|item| (&item.source.source_id, item))
+            .collect();
+        for item in &planned.materials {
+            if admitted.get(&item.source.source_id) != Some(&item) {
+                return Err(mismatch());
+            }
+        }
+        Ok(planned)
+    }
+
     pub(super) fn format(&self) -> Result<InputFormat, ReportError> {
         match self.version {
             5 => Ok(InputFormat::LegacyV5),

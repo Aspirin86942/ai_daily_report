@@ -8,7 +8,7 @@ use ai_daily_report::{
         transport::{HttpResponse, ModelTransport, TransportFailure},
     },
     operations,
-    reports::personal::{PersonalReport, MAX_FILE_CHARS, MAX_REPORT_BYTES},
+    reports::personal::{PersonalReport, Selection, MAX_FILE_CHARS, MAX_REPORT_BYTES},
     run::{run_daily, App},
     snapshots::{SnapshotRef, SnapshotStore},
     types::{new_run_id, utc_window, Period, ReportMode, ReportRequest, ReportSource, RunContext},
@@ -159,23 +159,30 @@ impl Fixture {
             .unwrap()
     }
 
-    fn freeze_detailed(
+    fn freeze_detailed(&self, context: RunContext) -> (SnapshotStore, SnapshotRef, PlannedStep) {
+        self.freeze_detailed_with(context, |_| {})
+    }
+
+    fn freeze_detailed_with(
         &self,
         mut context: RunContext,
+        change_outer: impl FnOnce(&mut Selection),
     ) -> (SnapshotStore, SnapshotRef, PlannedStep) {
         use ai_daily_report::{
-            infra::json::fingerprint,
-            model::personal::prepare_detailed_scan,
-            reports::personal::{Selection, DETAILED_SCAN_TEMPLATE},
+            infra::json::fingerprint, model::personal::prepare_detailed_scan,
+            reports::personal::DETAILED_SCAN_TEMPLATE,
         };
         let mut preview = self.request();
         preview.scheduled = false;
         preview.dry_run = true;
-        let selection: Selection =
+        let mut selection: Selection =
             serde_json::from_str(&run_daily(preview, &self.app).unwrap().markdown).unwrap();
         context.config_fingerprint = self.app.fingerprint(false).unwrap();
         let plan = prepare_detailed_scan(&self.app.config.llm, &context, &selection).unwrap();
         assert_eq!(plan.version, 7);
+        plan.validate(&self.app.config.llm).unwrap();
+        change_outer(&mut selection);
+        selection.validate().unwrap();
         let mut frozen = json!({
             "version":6, "context":context, "selection":selection,
             "plan":plan, "template":DETAILED_SCAN_TEMPLATE
@@ -1167,29 +1174,158 @@ fn interrupted_scan_resumes_frozen_content_after_source_changes() {
         .ends_with(original));
 }
 
+struct LegacyModel {
+    request: Vec<u8>,
+    sent: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ModelTransport for LegacyModel {
+    fn send(&self, bytes: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+        assert_eq!(bytes, self.request);
+        let request: Value = serde_json::from_slice(bytes).unwrap();
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let id = input["sources"][0]["source_id"].clone();
+        self.sent.lock().unwrap().push(input);
+        Ok(model_response(vec![json!({
+            "title":"金额待确认","text":"金额 120 元，满足条件后生效。",
+            "kind":"attention","statement_kind":"observed","source_ids":[id]
+        })]))
+    }
+}
+
+fn reject_detailed_mismatch(revoke_second: bool, change_outer: impl FnOnce(&mut Selection)) {
+    let mut fixture = Fixture::new();
+    let start = utc_window(fixture.day).unwrap().0;
+    fixture.file("one.md", "甲方案金额 120 元，待确认。", start);
+    fixture.file("two.md", "乙方案金额 120 元，待确认。", start);
+    let context = fixture.request().context;
+    let id = context.run_id.clone();
+    let date = fixture.day.to_string();
+    let (snapshots, reference, plan) = fixture.freeze_detailed_with(context, change_outer);
+    let planned = plan.target["selection"]["materials"].as_array().unwrap();
+    assert_eq!(planned.len(), 2);
+    if revoke_second {
+        let source = &planned[1]["source"];
+        let config = &fixture.app.config;
+        let path = config.config_dir.join("settings.yaml");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["scanner"]["ignored_patterns"] = json!([source["relative_path"]]);
+        fs::write(path, settings.to_string()).unwrap();
+        let active = AppConfig::load_with_env(fixture._dir.path(), None, &BTreeMap::new()).unwrap();
+        let file = Path::new(
+            source["coverage_limits"]["personal"]["absolute_path"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(ai_daily_report::evidence::permitted(config, file));
+        assert!(!ai_daily_report::evidence::permitted(&active, file));
+    }
+    fixture.app.transport = Box::new(LegacyModel {
+        request: plan.bytes().unwrap(),
+        sent: fixture.sent.clone(),
+    });
+    let before = snapshots.read_bytes(&reference).unwrap();
+    let result = run_daily(fixture.request(), &fixture.app);
+    let store = &fixture.app.store;
+    let run = store.get(&id).unwrap();
+    let calls = store.calls(&id).unwrap();
+    let counted = store.personal_calls(&run.scope_id, &date).unwrap();
+    let sent = fixture.sent.lock().unwrap().len();
+    let published = store.current(&date).unwrap().is_some();
+    assert_eq!(
+        result.as_ref().err().map(|error| error.code),
+        Some("SNAPSHOT_CONTEXT_MISMATCH"),
+        "calls={}, counted={counted}, sent={sent}, published={published}",
+        calls.len()
+    );
+    assert_eq!((calls.len(), counted, sent), (0, 0, 0));
+    assert!(!published && run.report_json.is_none() && run.markdown.is_none());
+    let output_month = fixture.app.config.paths.reports_dir.join(&date[..7]);
+    assert!(!output_month.exists());
+    assert_eq!(snapshots.read_bytes(&reference).unwrap(), before);
+}
+
+#[test]
+fn frozen_detailed_rejects_missing_revoked_source() {
+    reject_detailed_mismatch(true, |outer| {
+        let missing = outer.materials.remove(1);
+        outer.summary.selected_chars -= missing.source.excerpt_chars;
+        outer.summary.selected_files -= 1;
+    });
+}
+
+#[test]
+fn frozen_detailed_rejects_same_id_with_different_permission_path() {
+    reject_detailed_mismatch(true, |outer| {
+        let allowed =
+            outer.materials[0].source.coverage_limits["personal"]["absolute_path"].clone();
+        outer.materials[1].source.coverage_limits["personal"]["absolute_path"] = allowed;
+    });
+}
+
+#[test]
+fn frozen_detailed_rejects_same_id_with_different_text() {
+    reject_detailed_mismatch(false, |outer| {
+        let material = &mut outer.materials[1];
+        material.text = material.text.replace("120", "350");
+        let hash = ai_daily_report::snapshots::digest(material.text.as_bytes());
+        material.source.excerpt_sha256 = hash.clone();
+        material.source.content_sha256 = Some(hash.clone());
+        let evidence = &mut material.evidence[0];
+        evidence.quote = material.text.clone();
+        evidence.quote_sha256 = hash.clone();
+        evidence.unit_sha256 = hash.clone();
+        evidence.version_id = format!("scan-content:{hash}");
+        evidence.unit_id = format!("scan-excerpt:{hash}");
+        evidence.raw_sha256 = hash;
+    });
+}
+
+#[test]
+fn frozen_detailed_rejects_same_source_with_different_evidence_range() {
+    reject_detailed_mismatch(false, |outer| {
+        let range = &mut outer.materials[1].evidence[0].ranges[0];
+        assert!(range.end > range.start + 1);
+        range.end -= 1;
+    });
+}
+
+#[test]
+fn frozen_detailed_accepts_a_strict_subset_and_keeps_supplemental_evidence() {
+    let mut fixture = Fixture::new();
+    fixture.app.config.llm.max_request_utf8_bytes = 4400;
+    let start = utc_window(fixture.day).unwrap().0;
+    fixture.file("short.md", "金额 120 元，待确认。", start);
+    fixture.file("long.md", &"补".repeat(500), start);
+    let context = fixture.request().context;
+    let id = context.run_id.clone();
+    let (snapshots, reference, plan) = fixture.freeze_detailed(context);
+    let frozen = snapshots.read(&reference).unwrap();
+    let outer = frozen["selection"]["materials"].as_array().unwrap();
+    let planned = plan.target["selection"]["materials"].as_array().unwrap();
+    assert_eq!((outer.len(), planned.len()), (2, 1));
+    assert!(outer.contains(&planned[0]));
+    assert_eq!(planned[0]["source"]["relative_path"], "short.md");
+    fixture.app.transport = Box::new(LegacyModel {
+        request: plan.bytes().unwrap(),
+        sent: fixture.sent.clone(),
+    });
+    let outcome = run_daily(fixture.request(), &fixture.app).unwrap();
+    assert_eq!(outcome.run_id, id);
+    assert_eq!(outcome.action, "published");
+    assert_eq!(fixture.sent.lock().unwrap().len(), 1);
+    let run = fixture.app.store.get(&id).unwrap();
+    let report: PersonalReport = serde_json::from_str(run.report_json.as_deref().unwrap()).unwrap();
+    assert_eq!(report.sources.len(), 2);
+    let attachment = report.evidence_attachment.unwrap();
+    assert!(attachment.markdown.contains(&"补".repeat(500)));
+}
+
 #[test]
 fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_changes() {
     use ai_daily_report::{model::ModelRunner, run::personal::PersonalInput};
     use std::time::Instant;
-
-    struct LegacyModel {
-        request: Vec<u8>,
-        sent: Arc<Mutex<Vec<Value>>>,
-    }
-    impl ModelTransport for LegacyModel {
-        fn send(&self, bytes: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
-            assert_eq!(bytes, self.request);
-            let request: Value = serde_json::from_slice(bytes).unwrap();
-            let input: Value =
-                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let id = input["sources"][0]["source_id"].clone();
-            self.sent.lock().unwrap().push(input);
-            Ok(model_response(vec![json!({
-                "title":"金额待确认","text":"金额 120 元，满足条件后生效。",
-                "kind":"attention","statement_kind":"observed","source_ids":[id]
-            })]))
-        }
-    }
 
     for configured in [None, Some(50_000)] {
         let mut f = Fixture::new();
