@@ -346,6 +346,15 @@ pub(super) fn daily_pointer(conn: &Connection, date: &str) -> Result<Option<Stri
 
 pub(super) const COMPACTION_BATCH: usize = 128;
 
+pub(super) fn prepare_compaction(conn: &Connection) -> Result<(), ReportError> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE compaction_current(run_id TEXT PRIMARY KEY) WITHOUT ROWID;
+         INSERT OR IGNORE INTO temp.compaction_current
+         SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn retention_runs(
     conn: &Connection,
     cursor: Option<&(String, String)>,
@@ -358,7 +367,7 @@ pub(crate) fn retention_runs(
                 SELECT r.rowid FROM report_runs r INDEXED BY idx_report_runs_business_key
                 WHERE {personal} AND (r.created_at,r.run_id)>(?1,?2)
                 AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
-                     OR r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))
+                     OR r.run_id NOT IN temp.compaction_current)
                 ORDER BY r.created_at,r.run_id LIMIT {COMPACTION_BATCH})"
         );
         query_without_text(conn, &sql, params![created, id], omitted)?
@@ -752,6 +761,7 @@ mod recovery_tests {
     fn maintenance_and_run_lists_page_equal_timestamps_without_projecting_bodies() {
         let total = COMPACTION_BATCH * 4 + 1;
         let conn = history(total as i32);
+        prepare_compaction(&conn).unwrap();
         conn.execute(
             "UPDATE report_runs SET report_json='{}',markdown=printf('%02048d',rowid),updated_at='changed'",
             [],
