@@ -120,6 +120,15 @@ pub(crate) fn query(
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<Vec<Value>, ReportError> {
+    query_without_text(conn, sql, values, &[])
+}
+
+pub(super) fn query_without_text(
+    conn: &Connection,
+    sql: &str,
+    values: impl rusqlite::Params,
+    omitted: &[&str],
+) -> Result<Vec<Value>, ReportError> {
     let mut statement = conn.prepare(sql)?;
     let columns: Vec<_> = statement
         .column_names()
@@ -134,6 +143,10 @@ pub(crate) fn query(
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(value) => json!(value),
                 ValueRef::Real(value) => json!(value),
+                ValueRef::Text(bytes) if omitted.contains(&name.as_str()) => {
+                    std::str::from_utf8(bytes)?;
+                    continue;
+                }
                 ValueRef::Text(_) => Value::String(row.get(index)?),
                 ValueRef::Blob(_) => {
                     return Err(rusqlite::Error::InvalidColumnType(

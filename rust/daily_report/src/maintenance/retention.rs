@@ -9,8 +9,8 @@ use crate::{
     snapshots::{SnapshotRef, SnapshotStore},
     store::{
         queries::{
-            all_metadata, all_run_records, clear_run_snapshot_and_calls,
-            current_referenced_run_ids, is_personal_run_meta, open_job_call_run_ids,
+            all_metadata, clear_run_snapshot_and_calls, current_referenced_run_ids,
+            is_personal_run_meta, open_job_call_run_ids, retention_runs,
         },
         RunStatus, Store,
     },
@@ -284,7 +284,7 @@ where
     let _lock = ReportLock::acquire(&inputs.store.path, inputs.scope_id, Duration::from_secs(5))?;
     reject_redirects(&inputs.snapshots.root, "RETENTION_PATH_REDIRECTED")?;
     let conn = inputs.store.connection()?;
-    let runs = all_run_records(&conn)?;
+    let runs = retention_runs(&conn, None)?;
     let current = current_referenced_run_ids(&conn, &runs)?;
     let metadata = all_metadata(&conn)?;
     let protected = collect_protected_runs(inputs.snapshots, &conn, &runs, &metadata)?;

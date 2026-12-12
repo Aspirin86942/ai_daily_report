@@ -5,7 +5,7 @@ use super::core::{
 };
 use super::queries::{
     clear_snapshot_refs, has_current_publication, parse_personal_calls_used, personal_calls_key,
-    personal_run_key, personal_summary_key, read_run,
+    personal_run_key, personal_summary_key, retention_runs, COMPACTION_BATCH,
 };
 use crate::{processing_cache::RETENTION_DAYS, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
@@ -40,16 +40,16 @@ impl Store {
         let input_cutoff = (now - chrono::Duration::days(RETENTION_DAYS)).to_rfc3339();
         let mut cursor = (String::new(), String::new());
         while Instant::now() < deadline {
-            let batch = next_compaction_batch(&conn, &cursor)?;
-            if batch.is_empty() {
-                break;
+            let batch = retention_runs(&conn, Some(&cursor))?;
+            if let Some(last) = batch.last() {
+                cursor.0.clone_from(&last.created_at);
+                cursor.1.clone_from(&last.run_id);
             }
-            for (created, id) in batch {
+            let done = batch.len() < COMPACTION_BATCH;
+            for mut run in batch {
                 if Instant::now() >= deadline {
                     return Ok(());
                 }
-                let mut run = read_run(&conn, &id)?;
-                cursor = (created, id);
                 let snapshot_exists = run
                     .snapshot_path
                     .as_ref()
@@ -70,6 +70,9 @@ impl Store {
                     detail_bytes =
                         detail_bytes.saturating_sub(compact_run_details(&mut conn, &run)?);
                 }
+            }
+            if done {
+                break;
             }
         }
         Ok(())
@@ -99,22 +102,6 @@ fn is_personal_run(conn: &Connection, id: &str) -> Result<bool, ReportError> {
         params![personal_run_key(id), PERSONAL_RUN_MARKER],
         |row| row.get(0),
     )?)
-}
-
-fn next_compaction_batch(
-    conn: &Connection,
-    cursor: &(String, String),
-) -> Result<Vec<(String, String)>, ReportError> {
-    let sql = format!(
-        "SELECT r.created_at,r.run_id FROM report_runs r JOIN report_metadata m ON m.key='{PERSONAL_RUN_PREFIX}'||r.run_id
-         WHERE m.value='{PERSONAL_RUN_MARKER}' AND (r.created_at,r.run_id)>(?1,?2)
-         AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
-              OR r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))
-         ORDER BY r.created_at,r.run_id LIMIT 128"
-    );
-    let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(params![cursor.0, cursor.1], |row| row.try_into())?;
-    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn measure_personal_detail_bytes(
@@ -170,11 +157,13 @@ fn expire_stale_snapshot_refs(
             RunPhase::Published | RunPhase::Preview | RunPhase::DbCommitted
         )
     {
+        run.status = RunStatus::Failed;
+        run.error_code = Some("PERSONAL_INPUT_EXPIRED".into());
+        run.finished_at = Some(timestamp(now));
         tx.execute(
-            "UPDATE report_runs SET status='failed',error_code='PERSONAL_INPUT_EXPIRED',finished_at=? WHERE run_id=?",
-            params![timestamp(now), run.run_id],
+            "UPDATE report_runs SET status='failed',error_code=?,finished_at=? WHERE run_id=?",
+            params![run.error_code, run.finished_at, run.run_id],
         )?;
-        *run = read_run(&tx, &run.run_id)?;
         changed = true;
     }
     finish_optional_write(tx, changed)
@@ -492,6 +481,44 @@ mod tests {
             .compact_personal(now + chrono::Duration::microseconds(1), &snapshots.root)
             .unwrap();
         assert_eq!(store.get(&id).unwrap_err().code, "RUN_NOT_FOUND");
+    }
+
+    #[test]
+    fn malformed_report_fields_stop_retention_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = historical_run(&store, now, "2026-10-30T23:59:59Z");
+        store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
+        let conn = store.connection().unwrap();
+        for field in [
+            "report_json",
+            "markdown",
+            "context_json",
+            "updated_at",
+            "previous_sha256",
+        ] {
+            for value in ["X'41'", "CAST(X'ff' AS TEXT)"] {
+                conn.execute_batch(&format!("UPDATE report_runs SET {field}={value}"))
+                    .unwrap();
+                assert!(retention_runs(&conn, None).is_err(), "{field}={value}");
+                assert!(store.compact_personal(now, dir.path()).is_err());
+                assert_eq!(
+                    conn.query_row("SELECT run_id FROM report_runs", [], |row| row
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    id
+                );
+            }
+            conn.execute_batch(&format!("UPDATE report_runs SET {field}='ok'"))
+                .unwrap();
+        }
+        let projected = retention_runs(&conn, None).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert!(projected[0].markdown.is_none() && projected[0].report_json.is_none());
+        assert_eq!(store.get(&id).unwrap().markdown.as_deref(), Some("ok"));
+        store.compact_personal(now, dir.path()).unwrap();
+        assert!(store.get(&id).is_err());
     }
 
     #[test]

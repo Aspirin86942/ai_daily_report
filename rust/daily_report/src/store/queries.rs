@@ -1,7 +1,7 @@
 use super::core::{
-    finish_optional_write, query, ReportTable, RunRecord, Store, CURRENT_PERIOD_PREFIX,
-    PERSONAL_CALLS_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX,
-    SEARCH_REVISION_KEYS, SEARCH_REVISION_TRIGGERS,
+    finish_optional_write, query, query_without_text, ReportTable, RunRecord, Store,
+    CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER,
+    PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS, SEARCH_REVISION_TRIGGERS,
 };
 use crate::ReportError;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -338,12 +338,40 @@ pub(super) fn daily_pointer(conn: &Connection, date: &str) -> Result<Option<Stri
         .flatten())
 }
 
-pub(crate) fn all_run_records(conn: &Connection) -> Result<Vec<RunRecord>, ReportError> {
-    query(conn, "SELECT * FROM report_runs ORDER BY run_id", [])?
+pub(super) const COMPACTION_BATCH: usize = 128;
+
+pub(crate) fn retention_runs(
+    conn: &Connection,
+    cursor: Option<&(String, String)>,
+) -> Result<Vec<RunRecord>, ReportError> {
+    let omitted = &["report_json", "markdown"];
+    let rows = if let Some((created, id)) = cursor {
+        let personal = personal_run_predicate();
+        let sql = format!(
+            "SELECT * FROM report_runs WHERE rowid IN (
+                SELECT r.rowid FROM report_runs r INDEXED BY idx_report_runs_business_key
+                WHERE {personal} AND (r.created_at,r.run_id)>(?1,?2)
+                AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
+                     OR r.run_id NOT IN(SELECT current_run_id FROM daily_reports WHERE current_run_id IS NOT NULL))
+                ORDER BY r.created_at,r.run_id LIMIT {COMPACTION_BATCH})"
+        );
+        query_without_text(conn, &sql, params![created, id], omitted)?
+    } else {
+        query_without_text(
+            conn,
+            "SELECT * FROM report_runs ORDER BY run_id",
+            [],
+            omitted,
+        )?
+    };
+    let mut runs = rows
         .into_iter()
         .map(serde_json::from_value::<RunRecord>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
+        .collect::<Result<Vec<_>, _>>()?;
+    if cursor.is_some() {
+        runs.sort_unstable_by(|a, b| (&a.created_at, &a.run_id).cmp(&(&b.created_at, &b.run_id)));
+    }
+    Ok(runs)
 }
 
 pub(crate) fn current_referenced_run_ids(
@@ -528,7 +556,11 @@ impl Store {
     }
 
     pub fn list_runs(&self, date: Option<&str>, limit: u32) -> Result<Vec<Value>, ReportError> {
-        query(&self.connection()?, "SELECT run_id,target_date,run_kind,phase,status,quality,error_code,created_at,updated_at FROM report_runs WHERE (? IS NULL OR target_date=?) ORDER BY created_at DESC,run_id LIMIT ?", params![date,date,limit.clamp(1,500)])
+        query(&self.connection()?, "SELECT run_id,target_date,run_kind,phase,status,quality,error_code,created_at,updated_at
+            FROM report_runs WHERE rowid IN (
+                SELECT rowid FROM report_runs INDEXED BY idx_report_runs_business_key
+                WHERE (?1 IS NULL OR target_date=?1) ORDER BY created_at DESC,run_id LIMIT ?2
+            ) ORDER BY created_at DESC,run_id", params![date,limit.clamp(1,500)])
     }
 
     pub fn pending(&self, date: Option<&str>) -> Result<Vec<RunRecord>, ReportError> {
@@ -637,6 +669,55 @@ mod recovery_tests {
             scanned <= 4 * days,
             "{scanned} full scan steps for {days} dates"
         );
+    }
+
+    #[test]
+    fn maintenance_and_run_lists_page_equal_timestamps_without_projecting_bodies() {
+        let total = COMPACTION_BATCH * 4 + 1;
+        let conn = history(total as i32);
+        conn.execute(
+            "UPDATE report_runs SET report_json='{}',markdown=printf('%02048d',rowid),updated_at='changed'",
+            [],
+        ).unwrap();
+        let mut cursor = (String::new(), String::new());
+        let mut ids = Vec::new();
+        for expected in [
+            COMPACTION_BATCH,
+            COMPACTION_BATCH,
+            COMPACTION_BATCH,
+            COMPACTION_BATCH,
+            1,
+            0,
+        ] {
+            let rows = retention_runs(&conn, Some(&cursor)).unwrap();
+            assert_eq!(rows.len(), expected);
+            for row in rows {
+                cursor = (row.created_at, row.run_id.clone());
+                ids.push(row.run_id);
+            }
+        }
+        assert_eq!(
+            ids,
+            (1..=total)
+                .map(|number| format!("{number:032x}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(retention_runs(&conn, None).unwrap().len(), total);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.sqlite3");
+        conn.execute("VACUUM INTO ?", [path.to_str().unwrap()])
+            .unwrap();
+        let store = Store { path };
+        let list = store.list_runs(None, u32::MAX).unwrap();
+        assert_eq!(list.len(), 500);
+        for (record, id) in list.iter().zip(ids.iter()) {
+            assert_eq!(record["run_id"].as_str(), Some(id.as_str()));
+            assert_eq!(record["updated_at"], "changed");
+            assert!(record.get("markdown").is_none() && record.get("report_json").is_none());
+        }
+        assert_eq!(store.list_runs(None, 0).unwrap(), list[..1]);
+        assert_eq!(store.list_runs(Some("2020-01-03"), 10).unwrap(), list[1..2]);
+        assert!(store.list_runs(Some("2020-01-01"), 10).unwrap().is_empty());
     }
 
     #[test]
