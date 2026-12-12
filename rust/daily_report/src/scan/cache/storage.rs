@@ -3,7 +3,13 @@ use super::types::{
     check_time, invalid, BoundReference, CacheHits, CacheKey, EncodedEntry, EncodedSnapshot,
     StoredSnapshot, MAX_BUSY_WAIT, MAX_CONTENT_BYTES, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
 };
-use crate::ReportError;
+use crate::{
+    infra::fs::{
+        immutable_file_info, pin_file, reject_redirects, temporary_file, write_immutable_file,
+        ImmutableInstall,
+    },
+    ReportError,
+};
 use rusqlite::{
     config::DbConfig, params, params_from_iter, Connection, ErrorCode, OpenFlags,
     OptionalExtension, Row, Transaction,
@@ -17,7 +23,8 @@ use std::{
 };
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-const APPLICATION_ID: i64 = 0x4144_5343;
+pub(super) const APPLICATION_ID: i64 = 0x4144_5343;
+pub(super) const REDIRECTED: &str = "SCAN_CACHE_PATH_REDIRECTED";
 const LOOKUP_COLUMNS: &str =
     "c.file_id, c.source_guard, c.profile_hash, c.payload, c.record_sha256, c.last_access_day";
 
@@ -52,7 +59,10 @@ pub(super) fn open(
     deadline: Instant,
 ) -> Result<Connection, ReportError> {
     check_time(deadline)?;
-    let database = sql(deadline, Connection::open_with_flags(path, flags))?;
+    let database = sql(
+        deadline,
+        Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW),
+    )?;
     refresh_timeout(&database, deadline)?;
     // A cache read never checkpoints on connection close.
     sql(
@@ -76,9 +86,8 @@ pub(super) fn open(
     Ok(database)
 }
 
-pub(super) fn check_paths(path: &Path) -> Result<(), ReportError> {
-    const CODE: &str = "SCAN_CACHE_PATH_REDIRECTED";
-    crate::infra::fs::reject_redirects(path, CODE)?;
+pub(super) fn check_paths(path: &Path, standalone: bool) -> Result<(), ReportError> {
+    reject_redirects(path, REDIRECTED)?;
     // The database and sidecars share the already validated ancestor chain.
     for suffix in ["-wal", "-shm", "-journal"] {
         let info = match fs::symlink_metadata(sidecar(path, suffix)) {
@@ -87,7 +96,10 @@ pub(super) fn check_paths(path: &Path) -> Result<(), ReportError> {
             Err(error) => return Err(error.into()),
         };
         if crate::infra::fs::is_redirect(&info) {
-            return Err(ReportError::new(CODE, "路径包含链接或重定向"));
+            return Err(ReportError::new(REDIRECTED, "路径包含链接或重定向"));
+        }
+        if standalone || !info.is_file() {
+            return Err(invalid("扫描缓存存在未配对的日志或共享内存文件"));
         }
     }
     Ok(())
@@ -128,24 +140,76 @@ pub(super) fn verify_schema(connection: &Connection) -> Result<(), ReportError> 
     }
 }
 
+pub(super) fn open_verified(
+    path: &Path,
+    flags: OpenFlags,
+    deadline: Instant,
+) -> Result<Connection, ReportError> {
+    let db = open(path, flags, deadline)?;
+    let schema = verify_schema(&db);
+    check_time(deadline)?;
+    schema?;
+    Ok(db)
+}
+
 fn schema_error() -> ReportError {
     ReportError::new("SCAN_CACHE_SCHEMA", "数据库不符合扫描缓存 v4 的身份或结构")
 }
 
-pub(super) fn enable_wal(connection: &Connection, deadline: Instant) -> Result<(), ReportError> {
-    refresh_timeout(connection, deadline)?;
-    sql(
-        deadline,
-        connection.pragma_update(None, "auto_vacuum", "FULL"),
+pub(super) fn install_empty(
+    path: &Path,
+    limit: u64,
+    deadline: Instant,
+) -> Result<fs::File, ReportError> {
+    const WAL_INDEX_PAGE: u64 = 32 * 1024;
+    check_time(deadline)?;
+    check_paths(path, true)?;
+    let installed = write_immutable_file(
+        path,
+        &[],
+        REDIRECTED,
+        |parent| {
+            let stage = temporary_file(parent)?;
+            check_paths(stage.path(), true)?;
+            let db = open(stage.path(), OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
+            let schema = format!(
+                "PRAGMA journal_mode=MEMORY; PRAGMA auto_vacuum=FULL; BEGIN IMMEDIATE; {SCHEMA} COMMIT;"
+            );
+            sql(deadline, db.execute_batch(&schema))?;
+            check_time(deadline)?;
+            let size = stage.as_file().metadata()?.len();
+            if size.saturating_add(WAL_INDEX_PAGE) > eviction_target(limit) {
+                return Err(invalid("扫描缓存容量不足以建立数据库和共享内存"));
+            }
+            if !check_integrity(&db, deadline)? {
+                return Err(invalid("初始扫描缓存完整性检查失败"));
+            }
+            let mode: String = sql(
+                deadline,
+                db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)),
+            )?;
+            if mode != "wal" {
+                return Err(schema_error());
+            }
+            drop(db);
+            check_paths(stage.path(), true)?;
+            check_paths(path, true)?;
+            check_time(deadline)?;
+            Ok(stage)
+        },
+        |_| Err(invalid("扫描缓存安装时目标文件已存在")),
     )?;
-    let mode = sql(
-        deadline,
-        connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)),
-    )?;
-    if mode != "wal" {
-        return Err(schema_error());
+    let ImmutableInstall::Created(file) = installed else {
+        return Err(invalid("扫描缓存已存在"));
+    };
+    check_time(deadline)?;
+    check_paths(path, true)?;
+    let pin = pin_file(path)?;
+    if immutable_file_info(&pin)? != (immutable_file_info(&file)?.0, 1) {
+        return Err(invalid("扫描缓存安装期间文件已被替换"));
     }
-    Ok(())
+    check_time(deadline)?;
+    Ok(pin)
 }
 
 fn wal_len(path: &Path) -> Result<u64, ReportError> {
@@ -403,6 +467,11 @@ pub(super) fn prune_snapshots(tx: &Transaction<'_>, deadline: Instant) -> Result
     Ok(())
 }
 
+fn eviction_target(max_bytes: u64) -> u64 {
+    // SQLite may still append dirty cache pages at COMMIT after this check.
+    max_bytes - (max_bytes / 16).min(32 * 1024 * 1024)
+}
+
 pub(super) fn evict(
     tx: &Transaction<'_>,
     path: &Path,
@@ -413,9 +482,7 @@ pub(super) fn evict(
         deadline,
         tx.pragma_query_value(None, "page_size", |row| row.get(0)),
     )?;
-    // SQLite may still append dirty cache pages at COMMIT after this check.
-    let wal_headroom = (max_bytes / 16).min(32 * 1024 * 1024);
-    let target = max_bytes - wal_headroom;
+    let target = eviction_target(max_bytes);
     let mut removed_reference = false;
     loop {
         refresh_timeout(tx, deadline)?;
@@ -546,5 +613,6 @@ pub(super) fn check_integrity(
         deadline,
         connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)),
     )?;
+    check_time(deadline)?;
     Ok(status == "ok")
 }

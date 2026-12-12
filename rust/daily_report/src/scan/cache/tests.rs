@@ -4,7 +4,7 @@ use daily_parsers::contract::{
     SourceRange, SourceRangeUnit,
 };
 use daily_parsers::contract::{ParseResult, PdfPageAudit, WorkerDiagnostic};
-use std::time::Duration;
+use std::{fs, time::Duration};
 
 fn parsed_value<'a>(hits: &'a CacheHits, key: &CacheKey) -> &'a ParseValue {
     match hits.get(key).unwrap() {
@@ -1088,6 +1088,145 @@ fn matching_version_and_application_id_do_not_bypass_schema_check() {
 }
 
 #[test]
+fn first_write_failure_does_not_strand_an_unusable_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let item = || parsed(dir, key("first"), "first record", false);
+    let mut prepared = PreparedBatch::new(
+        CacheBatch {
+            parsed: vec![item()],
+            ..CacheBatch::default()
+        },
+        deadline(),
+    )
+    .unwrap();
+    prepared.entries[0]
+        .parse
+        .as_mut()
+        .unwrap()
+        .content_sha256
+        .clear();
+    let error = open(dir).commit_prepared(prepared, TODAY).unwrap_err();
+    assert_eq!(error.code, "SCAN_CACHE_DATABASE_FAILED");
+    let retry = open(dir);
+    let query = item().query;
+    assert!(retry.lookup([&query]).unwrap().entries.is_empty());
+    retry
+        .commit_at(
+            CacheBatch {
+                parsed: vec![item()],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(open(dir).lookup([&query]).unwrap().len(), 1);
+    assert_eq!(wal_commits(dir), 1);
+}
+
+#[test]
+fn first_write_never_claims_a_racing_database_or_orphan_log() {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let holder = open(dir);
+        let unexpected = dir.join(format!("{CACHE_FILENAME}{suffix}"));
+        fs::write(&unexpected, b"preserve concurrent file").unwrap();
+        assert!(holder.initialize().is_err(), "{suffix}");
+        assert_eq!(fs::read(&unexpected).unwrap(), b"preserve concurrent file");
+        assert_eq!(dir.join(CACHE_FILENAME).exists(), suffix.is_empty());
+        assert!(ScanCache::open(dir, deadline()).is_err(), "{suffix}");
+        assert_eq!(fs::read(&unexpected).unwrap(), b"preserve concurrent file");
+    }
+}
+
+#[test]
+fn first_write_leaves_a_concurrent_v4_database_and_its_live_wal_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let holder = open(dir);
+    let path = dir.join(CACHE_FILENAME);
+    let other = direct(dir);
+    other
+        .execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")
+        .unwrap();
+    other.execute_batch(storage::SCHEMA).unwrap();
+    other
+        .execute_batch("INSERT INTO scan_snapshots VALUES('other',x'01','[]','proof',0,0); COMMIT")
+        .unwrap();
+    let wal = dir.join(format!("{CACHE_FILENAME}-wal"));
+    let original = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+    assert!(holder.initialize().is_err());
+    assert!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()) == original);
+    assert_eq!(
+        other
+            .query_row("SELECT snapshot_key FROM scan_snapshots", [], |row| row
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+        "other"
+    );
+}
+
+#[test]
+fn first_write_respects_a_too_small_limit_without_leaving_a_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    for limit in [1024, 64 * 1024] {
+        let mut holder = open(temp.path());
+        holder.max_bytes = limit;
+        assert!(holder.initialize().is_err());
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            assert!(!temp
+                .path()
+                .join(format!("{CACHE_FILENAME}{suffix}"))
+                .exists());
+        }
+    }
+    open(temp.path()).initialize().unwrap();
+}
+
+#[test]
+fn first_write_does_not_rebuild_an_existing_zero_length_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(CACHE_FILENAME);
+    fs::write(&path, []).unwrap();
+    assert_eq!(
+        ScanCache::open(temp.path(), deadline()).err().unwrap().code,
+        "SCAN_CACHE_SCHEMA"
+    );
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+}
+
+#[test]
+fn integrity_deadline_is_checked_even_if_sqlite_returns_ok() {
+    let db = Connection::open_in_memory().unwrap();
+    let stop = Instant::now() + Duration::from_millis(150);
+    let mut once = true;
+    db.progress_handler(
+        1,
+        Some(move || {
+            if std::mem::take(&mut once) {
+                std::thread::sleep(
+                    stop.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+            }
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        storage::check_integrity(&db, stop).unwrap_err().code,
+        "SCAN_CACHE_DEADLINE"
+    );
+    let missing = tempfile::tempdir().unwrap();
+    assert_eq!(
+        ScanCache::check(missing.path(), stop).unwrap_err().code,
+        "SCAN_CACHE_DEADLINE"
+    );
+}
+
+#[test]
 fn initializes_empty_schema_only_on_explicit_request() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -1271,6 +1410,31 @@ fn cache_lock_child() {
         return;
     };
     let cache = open(&dir);
+    if dir.join("crash-first-batch").exists() {
+        assert!(cache.connection.is_none());
+        let _installed =
+            storage::install_empty(&cache.path, cache.max_bytes, cache.deadline).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(!dir.join(format!("{CACHE_FILENAME}{suffix}")).exists());
+        }
+        let writer = storage::open(
+            &cache.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            cache.deadline,
+        )
+        .unwrap();
+        writer.execute_batch(
+            "PRAGMA cache_size=4; BEGIN IMMEDIATE;
+             INSERT INTO scan_snapshots VALUES('uncommitted',zeroblob(1048576),'[]','synthetic',1,1)"
+        ).unwrap();
+        assert!(
+            fs::metadata(dir.join(format!("{CACHE_FILENAME}-wal")))
+                .unwrap()
+                .len()
+                > 32
+        );
+        std::process::exit(0);
+    }
     assert!(cache.connection.is_some());
     fs::write(dir.join("ready"), b"ready").unwrap();
     let timeout = deadline();
@@ -1284,11 +1448,7 @@ fn cache_lock_child() {
     panic!("parent did not release independent process");
 }
 
-#[test]
-fn independent_process_lock_counts_wait_and_recovers_without_deleting_lock_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    open(dir).initialize().unwrap();
+fn child_command(dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .arg("--exact")
@@ -1300,7 +1460,48 @@ fn independent_process_lock_counts_wait_and_recovers_without_deleting_lock_file(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().unwrap();
+    command
+}
+
+#[test]
+fn first_write_process_exit_during_wal_spill_keeps_a_complete_empty_schema() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let old = dir.join("legacy.sqlite3");
+    fs::write(&old, b"historical bytes").unwrap();
+    fs::write(dir.join("crash-first-batch"), b"").unwrap();
+    assert!(child_command(dir).status().unwrap().success());
+    let survivor = open(dir);
+    storage::verify_schema(survivor.connection.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        direct(dir)
+            .query_row("SELECT count(*) FROM scan_snapshots", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let entry = parsed(dir, key("retry"), "retry after crash", false);
+    let query = entry.query.clone();
+    survivor
+        .commit_at(
+            CacheBatch {
+                parsed: vec![entry],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    assert_eq!(open(dir).lookup([&query]).unwrap().len(), 1);
+    ScanCache::check(dir, deadline()).unwrap();
+    assert_eq!(fs::read(old).unwrap(), b"historical bytes");
+}
+
+#[test]
+fn independent_process_lock_counts_wait_and_recovers_without_deleting_lock_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    open(dir).initialize().unwrap();
+    let mut child = child_command(dir).spawn().unwrap();
     let timeout = deadline();
     while !dir.join("ready").exists() && Instant::now() < timeout {
         assert!(child.try_wait().unwrap().is_none());

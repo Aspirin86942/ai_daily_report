@@ -6,7 +6,6 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
     collections::HashMap,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -54,32 +53,33 @@ impl ScanCache {
     pub fn open(cache_dir: &Path, deadline: Instant) -> Result<Self, ReportError> {
         let path = std::path::absolute(cache_dir)?.join(CACHE_FILENAME);
         check_time(deadline)?;
-        storage::check_paths(&path)?;
+        crate::infra::fs::reject_redirects(&path, storage::REDIRECTED)?;
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .min(MAX_BUSY_WAIT);
         let lock = ReportLock::acquire(&path, LOCK_SCOPE, wait)?;
         check_time(deadline)?;
-        let mut cache = Self {
-            connection: None,
+        let exists = path.try_exists()?;
+        storage::check_paths(&path, !exists)?;
+        let connection = if exists {
+            Some(storage::open_verified(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+                deadline,
+            )?)
+        } else {
+            None
+        };
+        check_time(deadline)?;
+        Ok(Self {
+            connection,
             deadline,
             _lock: lock,
             path,
             session: Arc::new(()),
             snapshot_access: HashMap::new(),
             max_bytes: MAX_CACHE_BYTES,
-        };
-        if cache.path.try_exists()? {
-            let connection = storage::open(
-                &cache.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-                cache.deadline,
-            )?;
-            storage::verify_schema(&connection)?;
-            cache.connection = Some(connection);
-        }
-        check_time(cache.deadline)?;
-        Ok(cache)
+        })
     }
 
     /// Explicitly initialize an empty cache for doctor. Normal scans initialize with their first batch.
@@ -223,19 +223,18 @@ impl ScanCache {
     fn commit_prepared(mut self, batch: PreparedBatch, now_ms: i64) -> Result<(), ReportError> {
         let deadline = self.deadline;
         // Release the reader before opening the writer. Only the first write creates the file.
-        let initialize = self.connection.take().is_none();
-        if initialize {
-            check_time(deadline)?;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.path)?;
-        }
+        let installed = if self.connection.take().is_none() {
+            Some(storage::install_empty(
+                &self.path,
+                self.max_bytes,
+                deadline,
+            )?)
+        } else {
+            storage::check_paths(&self.path, false)?;
+            None
+        };
         let mut connection =
-            storage::open(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
-        if initialize {
-            storage::enable_wal(&connection, deadline)?;
-        }
+            storage::open_verified(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         let day = now_ms.div_euclid(86_400_000);
         refresh_timeout(&connection, deadline)?;
         storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes / 2, deadline)?;
@@ -243,8 +242,11 @@ impl ScanCache {
             deadline,
             connection.transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
-        if initialize {
-            sql(deadline, tx.execute_batch(storage::SCHEMA))?;
+        if installed.is_some() && batch.entries.is_empty() {
+            sql(
+                deadline,
+                tx.pragma_update(None, "application_id", storage::APPLICATION_ID),
+            )?;
         }
         storage::write_entries(&tx, deadline, &batch.hits, batch.entries, day, now_ms)?;
         storage::touch_snapshots(&tx, &self.snapshot_access, day, deadline)?;
@@ -260,18 +262,20 @@ impl ScanCache {
     /// Cache integrity probe. A missing database is an empty, rebuildable cache.
     pub fn check(cache_dir: &Path, deadline: Instant) -> Result<(), ReportError> {
         let path = std::path::absolute(cache_dir)?.join(CACHE_FILENAME);
-        storage::check_paths(&path)?;
-        if !path.try_exists()? {
+        check_time(deadline)?;
+        let exists = path.try_exists()?;
+        storage::check_paths(&path, !exists)?;
+        check_time(deadline)?;
+        if !exists {
             return Ok(());
         }
-        let connection = storage::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, deadline)?;
-        storage::verify_schema(&connection)?;
+        let connection = storage::open_verified(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, deadline)?;
         if !storage::check_integrity(&connection, deadline)?
             || storage::disk_len(&path)? > MAX_CACHE_BYTES
         {
             return Err(invalid("扫描缓存完整性或大小检查失败"));
         }
-        Ok(())
+        check_time(deadline)
     }
 
     pub fn cleanup(&mut self) -> Result<(), ReportError> {
@@ -282,8 +286,9 @@ impl ScanCache {
         }
         self.session = Arc::new(());
         self.snapshot_access.clear();
+        storage::check_paths(&self.path, false)?;
         let mut connection =
-            storage::open(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, self.deadline)?;
+            storage::open_verified(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes, deadline)?;
         refresh_timeout(&connection, deadline)?;
         let tx = sql(
