@@ -1,10 +1,15 @@
+#[path = "support/model_mock.rs"]
+mod model_mock;
+
 use ai_daily_report::{
     config::AppConfig,
+    infra::json::fingerprint,
     model::{
-        personal::generate,
+        personal::{generate, prepare_detailed_scan, PersonalOutput},
         transport::{HttpResponse, ModelTransport, TransportFailure},
         ModelRunner,
     },
+    reports::personal::DETAILED_SCAN_TEMPLATE,
     run::personal::PersonalInput,
     snapshots::{digest, SnapshotRef, SnapshotStore},
     store::Store,
@@ -14,9 +19,69 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+fn replay_config(root: &Path, llm: &Value) -> AppConfig {
+    fs::create_dir(root.join("config")).unwrap();
+    fs::create_dir(root.join("work")).unwrap();
+    fs::write(
+        root.join("config/settings.yaml"),
+        json!({"paths":{"work_dir":"work"}, "llm":llm}).to_string(),
+    )
+    .unwrap();
+    AppConfig::load_with_env(root, None, &BTreeMap::new()).unwrap()
+}
+
+#[test]
+fn v6_input_with_v7_plan_preserves_request_body_and_attachment_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = replay_config(
+        directory.path(),
+        &json!({"model_id":"offline-fixture", "temperature":0.2, "max_tokens":4096,
+                "context_window_tokens":128000, "verified_max_output_tokens":8192}),
+    );
+    let mut seed: PersonalInput =
+        serde_json::from_str(include_str!("fixtures/retired/input-v5.json")).unwrap();
+    seed.context.config_fingerprint = config.fingerprint(false).unwrap();
+    let plan = prepare_detailed_scan(&config.llm, &seed.context, &seed.selection).unwrap();
+    let mut frozen = json!({
+        "version":6, "context":seed.context, "selection":seed.selection,
+        "plan":plan, "template":DETAILED_SCAN_TEMPLATE,
+    });
+    frozen["input_fingerprint"] = json!(fingerprint(&frozen).unwrap());
+    frozen["recovery_fingerprint"] = json!(config.fingerprint(true).unwrap());
+    let input: PersonalInput = serde_json::from_value(frozen).unwrap();
+    let plan = input.plan.as_ref().unwrap();
+    assert_eq!((input.version, plan.version), (6, 7));
+    assert_eq!(plan.target["summary_prompt_version"], 8);
+    plan.validate(&config.llm).unwrap();
+    assert_eq!(
+        digest(&plan.bytes().unwrap()),
+        "00999321a0c363665881c2777a1082aeacba0d16bfd7a3857d6fefbef3b17990"
+    );
+    assert_eq!(
+        digest(input.template.as_bytes()),
+        "86b4ea72e1aedcc1e2d15b2422a27ccfd87c4642e50308ec692f8554cf569ec8"
+    );
+    let output = PersonalOutput {
+        items: serde_json::from_value(model_mock::reply(&plan.request)["items"].take()).unwrap(),
+        omitted: 0,
+        compaction_error: None,
+    };
+    let mut report = input.report(&config.report.root_alias, Some(Ok(output)));
+    let body = input.render_output(&mut report).unwrap();
+    let attachment = report.evidence_attachment.unwrap();
+    assert_eq!(
+        digest(attachment.markdown.as_bytes()),
+        "4a86cdb7058d7e383943351e3ff6766be226128e343218463915257dab14b241"
+    );
+    assert_eq!(
+        digest(body.as_bytes()),
+        "96eacbf79cd8da1f16db5ecf2799c967fdad5febb402322e2cd5cd4f07f3494e"
+    );
+}
 
 struct Offline;
 
@@ -47,8 +112,6 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
         let fixture = fixture_root.join("history-inputs").join(fixture);
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        fs::create_dir(root.join("config")).unwrap();
-        fs::create_dir(root.join("work")).unwrap();
         let settings: Value =
             serde_json::from_slice(&fs::read(fixture.join("config/settings.yaml")).unwrap())
                 .unwrap();
@@ -56,15 +119,7 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
             .as_str()
             .unwrap()
             .starts_with("http://127.0.0.1:"));
-        fs::write(
-            root.join("config/settings.yaml"),
-            json!({
-                "paths":{"work_dir":"work"}, "llm":settings["llm"],
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let config = AppConfig::load_with_env(root, None, &BTreeMap::new()).unwrap();
+        let config = replay_config(root, &settings["llm"]);
         let database = root.join("isolated.sqlite3");
         fs::copy(fixture.join("db/reports.sqlite3"), &database).unwrap();
         let now = Utc::now();
