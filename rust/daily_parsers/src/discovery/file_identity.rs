@@ -1,28 +1,37 @@
 //! Source identity from the file handle used for reading.
 use crate::settings::SourceGuardKind;
 use std::fs::File;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO,
+};
 
 #[cfg(windows)]
-pub fn file_identity_sha256(file: &File) -> Option<(SourceGuardKind, String)> {
-    use std::{mem::size_of_val, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO,
-    };
-
+pub fn windows_file_summary(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut summary = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut summary) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(summary)
+}
+
+#[cfg(windows)]
+pub fn windows_id_and_times(file: BorrowedHandle<'_>) -> Option<(FILE_ID_INFO, FILE_BASIC_INFO)> {
+    use std::mem::size_of_val;
     let mut id = FILE_ID_INFO::default();
     let mut basic = FILE_BASIC_INFO::default();
     let handle = file.as_raw_handle();
     // The file owns the live handle and each output has the Win32 layout for its query.
     let known = unsafe {
-        GetFileInformationByHandle(handle, &mut summary) != 0
-            && GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                (&raw mut id).cast(),
-                size_of_val(&id) as u32,
-            ) != 0
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of_val(&id) as u32,
+        ) != 0
             && GetFileInformationByHandleEx(
                 handle,
                 FileBasicInfo,
@@ -30,9 +39,15 @@ pub fn file_identity_sha256(file: &File) -> Option<(SourceGuardKind, String)> {
                 size_of_val(&basic) as u32,
             ) != 0
     };
+    known.then_some((id, basic))
+}
+
+#[cfg(windows)]
+pub fn file_identity_sha256(file: &File) -> Option<(SourceGuardKind, String)> {
+    let summary = windows_file_summary(file).ok()?;
+    let (id, basic) = windows_id_and_times(file.as_handle())?;
     let identifier = id.FileId.Identifier;
-    if !known
-        || summary.dwVolumeSerialNumber == 0
+    if summary.dwVolumeSerialNumber == 0
         || identifier == [0; 16]
         || basic.LastWriteTime <= 0
         || basic.ChangeTime <= 0

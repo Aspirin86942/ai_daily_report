@@ -76,14 +76,7 @@ pub(crate) struct FileId(u64, u64);
 pub(crate) fn immutable_file_info(file: &File) -> std::io::Result<(FileId, u64)> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        let info = daily_parsers::discovery::windows_file_summary(file)?;
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         if index == 0 || info.dwVolumeSerialNumber == 0 {
             return Err(std::io::Error::other("无法确认文件身份"));

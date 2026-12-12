@@ -13,6 +13,8 @@ mod filter;
 mod walk;
 use access::EntryAccess;
 pub use file_identity::file_identity_sha256;
+#[cfg(windows)]
+pub use file_identity::{windows_file_summary, windows_id_and_times};
 use filter::{contract_path_string, is_excluded_dir, matches_ignored_pattern, path_issue};
 pub use filter::{
     normalize_contract_path_text, strip_verbatim_prefix, DiscoveredFileOut, DiscoveryIssue,

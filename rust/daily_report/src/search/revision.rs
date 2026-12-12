@@ -65,17 +65,12 @@ pub(super) fn source_revision(snapshot: &Transaction<'_>) -> Option<String> {
 #[cfg(windows)]
 fn rollback(snapshot: &Transaction<'_>) -> Option<String> {
     use rusqlite::ffi;
-    use std::mem::size_of_val;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
-    };
+    use std::os::windows::io::BorrowedHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     let mut header = [0u8; 100];
-    let mut id = FILE_ID_INFO::default();
-    let mut basic = FILE_BASIC_INFO::default();
     // Both VFS pointers are borrowed from this live connection, on its owning thread.
     // Never close the OS handle or issue IO outside the established read transaction.
-    unsafe {
+    let (id, basic) = unsafe {
         let db = snapshot.handle();
         let main = c"main".as_ptr();
         let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
@@ -97,23 +92,14 @@ fn rollback(snapshot: &Transaction<'_>) -> Option<String> {
             return None;
         }
         let read = file.as_ref()?.pMethods.as_ref()?.xRead?;
-        if read(file, header.as_mut_ptr().cast(), header.len() as i32, 0) != ffi::SQLITE_OK
-            || GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                (&raw mut id).cast(),
-                size_of_val(&id) as u32,
-            ) == 0
-            || GetFileInformationByHandleEx(
-                handle,
-                FileBasicInfo,
-                (&raw mut basic).cast(),
-                size_of_val(&basic) as u32,
-            ) == 0
+        if handle.is_null()
+            || handle == INVALID_HANDLE_VALUE
+            || read(file, header.as_mut_ptr().cast(), header.len() as i32, 0) != ffi::SQLITE_OK
         {
             return None;
         }
-    }
+        daily_parsers::discovery::windows_id_and_times(BorrowedHandle::borrow_raw(handle))?
+    };
     if &header[..16] != b"SQLite format 3\0"
         || header[18..20] != [1, 1]
         || header[24..28] != header[92..96]
