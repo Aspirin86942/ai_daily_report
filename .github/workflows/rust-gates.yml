@@ -92,3 +92,10 @@ jobs:
           python -B scripts/verify_rich_facts.py
           --corpus .artifacts/ci-rich-facts/corpus --bundle rust/target/debug
           --output .artifacts/ci-rich-facts/result --require
+
+      - name: Verify a standalone Windows bundle and reject tampering
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'report-bundle'
+          ./scripts/build_windows_release.ps1 -OutputDirectory $bundle -ReleaseVersion "ci-$env:GITHUB_RUN_ID" -PdfiumDirectory "$env:CARGO_TARGET_DIR/debug"
+          ./tests/windows_release.ps1 -BundleDirectory $bundle -OutputDirectory "$env:RUNNER_TEMP/report-bundle-tests"

@@ -23,6 +23,13 @@ Assert-ReleaseLocalPath $destination
 if (Test-Path -LiteralPath $destination) { throw 'OutputDirectory must not already exist' }
 if ($buildPath -ieq $destination -or $buildPath.StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Cargo target must be outside OutputDirectory' }
 if (-not (Test-ReleaseVersion $ReleaseVersion)) { throw 'Invalid ReleaseVersion' }
+$inputsPath = Join-Path $repoRoot 'rust/build-inputs.json'
+$inputs = Get-Content -LiteralPath $inputsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$target = $null
+if ($inputs.PSObject.Properties['target']) { $target = $inputs.target }
+if ($target -isnot [string] -or -not $target.Equals('x86_64-pc-windows-msvc', [StringComparison]::Ordinal)) {
+    throw 'Unsupported Windows release target'
+}
 $gitRoot = & git -C $repoRoot rev-parse --show-toplevel 2>$null
 $inCheckout = $LASTEXITCODE -eq 0 -and [IO.Path]::GetFullPath($gitRoot) -ieq $repoRoot
 if ($inCheckout) {
@@ -37,7 +44,6 @@ if (-not $PdfiumDirectory) {
     $PdfiumDirectory = Join-Path $repoRoot 'rust/target/pdfium'
     & (Join-Path $PSScriptRoot 'prepare_rust_dependencies.ps1') -Destination $PdfiumDirectory | Out-Null
 }
-$inputs = Get-Content -LiteralPath (Join-Path $repoRoot 'rust/build-inputs.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($WithOcr) {
     if (-not $OcrModelDirectory) {
         $OcrModelDirectory = Join-Path $buildPath 'inputs/ppocrv6-tiny'
@@ -73,9 +79,9 @@ if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
 $features = @()
 if ($WithOcr) { $features = @('--features', 'pdf_worker/ocr') }
 if ((Get-LowerSha256 $dll) -cne $inputs.pdfium.dll_sha256) { throw 'PDFium DLL does not match pinned build input' }
-& $Cargo build --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') -p ai-daily-report -p pdf_worker @features --release --locked --target x86_64-pc-windows-msvc --target-dir $buildPath --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+& $Cargo build --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') -p ai-daily-report -p pdf_worker @features --release --locked --target $target --target-dir $buildPath --config "target.${target}.rustflags=['-C','target-feature=+crt-static']"
 if ($LASTEXITCODE -ne 0) { throw 'Locked Rust build failed' }
-$metadataText = & $Cargo metadata --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') --format-version 1 @features --locked --offline --filter-platform x86_64-pc-windows-msvc
+$metadataText = & $Cargo metadata --manifest-path (Join-Path $repoRoot 'rust/Cargo.toml') --format-version 1 @features --locked --offline --filter-platform $target
 if ($LASTEXITCODE -ne 0) { throw 'Unable to read locked dependency metadata' }
 $metadata = $metadataText | ConvertFrom-Json
 if (-not $Harness) {
@@ -93,7 +99,7 @@ $attempt = [guid]::NewGuid().ToString('N')
 $outputPath = Join-Path $parent ('.release-stage-' + $attempt)
 $acceptancePath = $destination + '-acceptance-' + $attempt
 New-Item -ItemType Directory -Path $outputPath -ErrorAction Stop | Out-Null
-foreach ($name in @('ai-daily-report.exe', 'ai-daily-pdf-worker.exe')) { Copy-Item -LiteralPath (Join-Path $buildPath "x86_64-pc-windows-msvc/release/$name") -Destination (Join-Path $outputPath $name) }
+foreach ($name in @('ai-daily-report.exe', 'ai-daily-pdf-worker.exe')) { Copy-Item -LiteralPath (Join-Path $buildPath "$target/release/$name") -Destination (Join-Path $outputPath $name) }
 Copy-Item -LiteralPath $dll -Destination (Join-Path $outputPath 'pdfium.dll')
 foreach ($folder in @('templates', 'config', 'scripts', 'docs', 'licenses/pdfium', 'licenses/rust')) { [IO.Directory]::CreateDirectory((Join-Path $outputPath $folder)) | Out-Null }
 if ($WithOcr) {
@@ -105,7 +111,7 @@ foreach ($template in $ReleaseTemplates) { Copy-Item -LiteralPath (Join-Path $re
 Copy-Item -LiteralPath (Join-Path $repoRoot 'config/settings.example.yaml') -Destination (Join-Path $outputPath 'config/settings.example.yaml')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/model-services.example.json') -Destination (Join-Path $outputPath 'config/model-services.example.json')
 foreach ($script in $ReleaseScripts) { Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/$script") -Destination (Join-Path $outputPath 'scripts') }
-Copy-Item -LiteralPath (Join-Path $repoRoot 'rust/build-inputs.json') -Destination (Join-Path $outputPath 'build-inputs.json')
+Copy-Item -LiteralPath $inputsPath -Destination (Join-Path $outputPath 'build-inputs.json')
 foreach ($document in $ReleaseDocs) {
     [IO.Directory]::CreateDirectory((Split-Path -Parent (Join-Path $outputPath $document))) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot $document) -Destination (Join-Path $outputPath $document)
@@ -147,7 +153,7 @@ $build = Assert-ReleaseBuildIdentity $outputPath ([bool]$WithOcr)
 $files = foreach ($file in Get-ChildItem -LiteralPath $outputPath -Recurse -File | Sort-Object FullName) {
     [ordered]@{ path = $file.FullName.Substring($outputPath.Length + 1).Replace('\','/'); size = $file.Length; sha256 = (Get-LowerSha256 $file.FullName) }
 }
-$manifest = [ordered]@{ schema_version = 'ai_daily_rust_release_v2'; release_version = $ReleaseVersion; git_commit = $GitCommit; source_dirty = $dirty; target = 'x86_64-pc-windows-msvc'; created_at_utc = [DateTime]::UtcNow.ToString('o'); engine_build = $build.engine_build; parser_content_identity = $build.parser_content_identity; worker_protocol = $build.protocol_version; ocr_enabled = [bool]$WithOcr; pdfium_version = $inputs.pdfium.version; files = @($files) }
+$manifest = [ordered]@{ schema_version = 'ai_daily_rust_release_v2'; release_version = $ReleaseVersion; git_commit = $GitCommit; source_dirty = $dirty; target = $target; created_at_utc = [DateTime]::UtcNow.ToString('o'); engine_build = $build.engine_build; parser_content_identity = $build.parser_content_identity; worker_protocol = $build.protocol_version; ocr_enabled = [bool]$WithOcr; pdfium_version = $inputs.pdfium.version; files = @($files) }
 Write-ReleaseJson -Path (Join-Path $outputPath 'manifest.json') -Value $manifest
 & (Join-Path $PSScriptRoot 'accept_windows_bundle.ps1') -BundleDirectory $outputPath -OutputDirectory $acceptancePath -Harness $Harness | Out-Null
 $summary = [ordered]@{ status = 'verified'; output_directory = $destination; release_version = $ReleaseVersion; files = @($files).Count;

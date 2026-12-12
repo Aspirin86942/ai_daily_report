@@ -38,6 +38,28 @@ function Update-TestManifest([string]$RelativePath) {
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 30), $utf8)
 }
 
+$fixture = Join-Path $root 'target-check'
+$fixtureScripts = Join-Path $fixture 'scripts'
+$fixtureRust = Join-Path $fixture 'rust'
+[IO.Directory]::CreateDirectory($fixtureScripts) | Out-Null
+[IO.Directory]::CreateDirectory($fixtureRust) | Out-Null
+foreach ($name in @('build_windows_release.ps1', 'release_common.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $scripts $name) -Destination $fixtureScripts
+}
+$prepare = Join-Path $fixtureScripts 'prepare_rust_dependencies.ps1'
+[IO.File]::WriteAllText($prepare, "throw 'Unexpected dependency preparation'", $utf8)
+$target = ($manifestText | ConvertFrom-Json).target
+$output = Join-Path $fixture 'bundle'
+foreach ($invalid in @(@{target='aarch64-pc-windows-msvc'}, @{target=$target.ToUpperInvariant()}, @{target=@($target)}, @{})) {
+    [IO.File]::WriteAllText((Join-Path $fixtureRust 'build-inputs.json'), ($invalid | ConvertTo-Json), $utf8)
+    Assert-Rejected {
+        function Invoke-WebRequest { throw 'Unexpected download' }
+        function Invoke-TestCargo { throw 'Unexpected Cargo invocation' }
+        & (Join-Path $fixtureScripts 'build_windows_release.ps1') -OutputDirectory $output -ReleaseVersion 'test' -Cargo 'Invoke-TestCargo'
+    } 'Unsupported Windows release target'
+    if (Test-Path -LiteralPath $output) { throw 'Unsupported target produced a release directory' }
+}
+
 # Both the manifest and directory omit the file: the verifier must know it is required.
 $required = @('scripts/health_notify.ps1', 'ai-daily-pdf-worker.exe', 'templates/daily_render_template.md')
 $hasOcrModels = Test-Path -LiteralPath (Join-Path $candidate 'ocr-models')
