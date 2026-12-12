@@ -8,7 +8,10 @@ use super::queries::{
     parse_utc, personal_calls_key, personal_run_key, personal_summary_key, prepare_compaction,
     retention_runs, COMPACTION_BATCH,
 };
-use crate::{processing_cache::RETENTION_DAYS, types::RunPhase, ReportError};
+use crate::{
+    infra::sqlite::commit_or_defer_busy, processing_cache::RETENTION_DAYS, types::RunPhase,
+    ReportError,
+};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -93,7 +96,7 @@ impl Store {
                 }
                 if !changed || !defer_busy {
                     finish_optional_write(tx, changed)?;
-                } else if !commit_diagnostics(tx)? {
+                } else if !commit_or_defer_busy(tx)? {
                     return Ok(());
                 }
             }
@@ -128,23 +131,6 @@ fn is_personal_run(conn: &Connection, id: &str) -> Result<bool, ReportError> {
         params![personal_run_key(id), PERSONAL_RUN_MARKER],
         |row| row.get(0),
     )?)
-}
-
-fn commit_diagnostics(tx: Transaction<'_>) -> Result<bool, ReportError> {
-    let Err(error) = tx.execute_batch("COMMIT") else {
-        return Ok(true);
-    };
-    if error
-        .sqlite_error()
-        .is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_BUSY)
-        && !tx.is_autocommit()
-    {
-        tx.execute_batch("ROLLBACK")?;
-        if tx.is_autocommit() {
-            return Ok(false);
-        }
-    }
-    Err(error.into())
 }
 
 fn data_version(conn: &Connection) -> Result<i64, ReportError> {
@@ -571,7 +557,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO entry VALUES(7)", []).unwrap();
         assert_eq!(
-            commit_diagnostics(tx).unwrap_err().code,
+            ReportError::from(commit_or_defer_busy(tx).unwrap_err()).code,
             "REPORT_DATABASE_FAILED"
         );
         assert!(conn.is_autocommit());

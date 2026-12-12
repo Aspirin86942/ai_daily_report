@@ -878,6 +878,9 @@ fn checked_revision_is_only_valid_for_the_index_and_source_that_were_checked() {
 #[test]
 fn reindex_preserves_unknown_tables_even_when_names_look_like_search_tables() {
     for ddl in [
+        "PRAGMA application_id=1885433964",
+        "PRAGMA user_version=31",
+        "PRAGMA page_size=16384; PRAGMA auto_vacuum=FULL; PRAGMA user_version=1",
         "CREATE TABLE fragments(dummy TEXT); INSERT INTO fragments VALUES('keep')",
         "CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
          INSERT INTO index_meta VALUES('schema_version','7');
@@ -894,9 +897,11 @@ fn reindex_preserves_unknown_tables_even_when_names_look_like_search_tables() {
         f.index().execute_batch(ddl).unwrap();
         let path=f.config.search_db_path();
         let before=fs::read(&path).unwrap();
-        let result=search::execute(&f.config,&reindex());
-        assert!(fs::read(&path).unwrap()==before,"{ddl}");
-        assert_eq!(result.unwrap_err().code,"SEARCH_INDEX_ERROR");
+        for request in [arguments("needle"), reindex()] {
+            let result=search::execute(&f.config,&request);
+            assert!(fs::read(&path).unwrap()==before,"{ddl}");
+            assert_eq!(result.unwrap_err().code,"SEARCH_INDEX_ERROR");
+        }
     }
 }
 
@@ -1034,12 +1039,7 @@ fn legacy_writer_refreshing_counts_does_not_certify_a_wrong_report_key() {
     assert_eq!(f.execute(&q)["source_rows_read"], 0);
 }
 
-#[test]
-fn legacy_literal_damage_is_repaired_before_accepting_a_revision() {
-    let f = Fixture::managed();
-    Fixture::managed_daily(&f.database(), "2026-10-12", "needle");
-    f.execute(&reindex());
-    let index = f.index();
+fn remove_verification_metadata(index: &Connection) {
     let names = index
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'search_v7_guard_*'",
@@ -1055,10 +1055,46 @@ fn legacy_literal_damage_is_repaired_before_accepting_a_revision() {
             .unwrap();
     }
     index
-        .execute_batch(
-            "DELETE FROM index_meta WHERE key='checked_revision';
-        DELETE FROM literal_parts WHERE ordinal=1",
-        )
+        .execute("DELETE FROM index_meta WHERE key='checked_revision'", [])
+        .unwrap();
+}
+
+#[test]
+fn another_reader_does_not_block_a_compatible_legacy_index_query() {
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-12", "needle");
+    f.execute(&reindex());
+    let reader = f.index();
+    reader.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+    remove_verification_metadata(&reader);
+    let path = f.config.search_db_path();
+    let before = fs::read(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM fragments")
+        .unwrap();
+    let start = Instant::now();
+    let request = arguments("needle");
+    let result = f.execute(&request);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["source_rows_read"], 0);
+    assert_eq!(result["index_rebuilt"], false);
+    assert!(fs::read(&path).unwrap() == before);
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert!(!f.meta().contains_key("checked_revision"));
+    assert_eq!(f.execute(&request)["results"], result["results"]);
+    assert_eq!(f.meta()["checked_revision"], f.meta()["source_revision"]);
+}
+
+#[test]
+fn legacy_literal_damage_is_repaired_before_accepting_a_revision() {
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-12", "needle");
+    f.execute(&reindex());
+    let index = f.index();
+    remove_verification_metadata(&index);
+    index
+        .execute("DELETE FROM literal_parts WHERE ordinal=1", [])
         .unwrap();
     let query = SearchArgs {
         phrase: true,

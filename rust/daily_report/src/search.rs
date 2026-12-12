@@ -16,7 +16,9 @@ use crate::{
     config::AppConfig,
     infra::{
         json::digest,
-        sqlite::{check_db_path, open_read_only_nolock, open_read_write_index},
+        sqlite::{
+            check_db_path, commit_or_defer_busy, open_read_only_nolock, open_read_write_index,
+        },
     },
     store::REPORT_TABLES,
     ReportError,
@@ -149,13 +151,14 @@ pub fn execute(
     let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
     let snapshot = reports.transaction().map_err(source_error)?;
     let mut revision = revision::source_revision(&snapshot);
-    let summary = if !force
+    let current = !force
         && revision::matches(
             &snapshot,
             revision.as_deref(),
             stored.map(String::as_str),
             checked.map(String::as_str),
-        ) {
+        );
+    let summary = if current {
         revision = stored.cloned();
         json!({"index_rebuilt": false, "source_rows_read": 0})
     } else {
@@ -190,7 +193,15 @@ pub fn execute(
         )
         .map_err(index_error)?
     };
-    transaction.commit().map_err(index_error)?;
+    if current {
+        // A legacy index may have other readers. Only the verification metadata is new.
+        transaction
+            .busy_timeout(Duration::ZERO)
+            .map_err(index_error)?;
+        commit_or_defer_busy(transaction).map_err(index_error)?;
+    } else {
+        transaction.commit().map_err(index_error)?;
+    }
     Ok(result)
 }
 

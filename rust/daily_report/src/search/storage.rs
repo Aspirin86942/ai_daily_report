@@ -112,6 +112,15 @@ fn check_owner(index: &Connection) -> Result<Vec<String>, ReportError> {
             _ => return Err(index_error("拒绝写入包含非检索对象的数据库")),
         }
     }
+    if empty {
+        empty = index
+            .query_one(
+                "SELECT application_id=0 AND user_version=0 FROM pragma_application_id,pragma_user_version",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(index_error)?;
+    }
     if empty || (fts && meta) || (fragments && parts && (fts || registry)) {
         return Ok(malformed);
     }

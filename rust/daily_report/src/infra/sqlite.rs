@@ -1,6 +1,6 @@
 use super::{fs::reject_redirects, locking::ReportLock};
 use crate::ReportError;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction};
 use std::{
     path::Path,
     sync::mpsc::{channel, RecvTimeoutError},
@@ -43,6 +43,24 @@ pub(crate) fn open_read_write_index(
     check_db_path(path, redirect_code)?;
     Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
         .map_err(open_error)
+}
+
+/// Only for optional maintenance. A busy commit can be deferred after a confirmed rollback.
+pub(crate) fn commit_or_defer_busy(tx: Transaction<'_>) -> rusqlite::Result<bool> {
+    let Err(error) = tx.execute_batch("COMMIT") else {
+        return Ok(true);
+    };
+    if error
+        .sqlite_error()
+        .is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_BUSY)
+        && !tx.is_autocommit()
+    {
+        tx.execute_batch("ROLLBACK")?;
+        if tx.is_autocommit() {
+            return Ok(false);
+        }
+    }
+    Err(error)
 }
 
 fn integrity_result(connection: &Connection) -> rusqlite::Result<bool> {
