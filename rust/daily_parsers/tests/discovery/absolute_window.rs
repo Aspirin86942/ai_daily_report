@@ -330,6 +330,56 @@ fn excluded_names_match_unicode_case_in_discovery_and_archive() {
 }
 
 #[test]
+fn archived_directory_names_only_apply_to_parent_directories_below_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive/ÉQUIPE/project");
+    let mut input = request(&root);
+    input.excluded_dirs = vec![
+        "archive/".into(),
+        "équipe".into(),
+        "notes.md/".into(),
+        "drafts".into(),
+    ];
+    let filter = ArchivedPathFilter::new(
+        &input.allowed_extensions,
+        &input.ignored_patterns,
+        &input.excluded_dirs,
+    )
+    .unwrap();
+    let names = [
+        ("a/notes.md", true),
+        ("a/archive/ok.md", true),
+        ("b.md", true),
+        ("drafts/hidden.md", false),
+        ("a/équipe/hidden.md", false),
+        ("a/drafts/hidden.md", false),
+        ("archive/hidden.md", false),
+        ("notes.md/hidden.md", false),
+    ];
+    for (name, _) in names {
+        write_at(&root, name, "2026-10-11T10:00:00Z");
+    }
+    let report = discover_files_with_diagnostics(&input).unwrap();
+    assert!(report.issues.is_empty());
+    for (name, allowed) in names {
+        let path = root.join(name);
+        assert_eq!(
+            report
+                .files
+                .iter()
+                .any(|file| std::path::Path::new(&file.path) == path),
+            allowed,
+            "discovery {name}"
+        );
+        assert_eq!(
+            filter.allows(&path, &root).unwrap(),
+            allowed,
+            "frozen {name}"
+        );
+    }
+}
+
+#[test]
 fn excluded_parent_components_survive_moving_the_original_directory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

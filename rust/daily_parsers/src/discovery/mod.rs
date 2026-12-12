@@ -438,15 +438,29 @@ impl ArchivedPathFilter {
         if !self.extensions.contains(&lower_extension(path)) {
             return Ok(false);
         }
-        if (!self.patterns.is_empty() || !self.names.is_empty())
+        if !self.patterns.is_empty()
             && path.components().rev().any(|part| {
                 let name = part.as_os_str().to_string_lossy().to_lowercase();
-                self.names.contains(&name) || matches_ignored_pattern(&name, &self.patterns)
+                matches_ignored_pattern(&name, &self.patterns)
             })
         {
             return Ok(false);
         }
-        Ok(self.excluded.is_empty() || !excluded_path(path, root, &self.excluded)?)
+        if self.excluded.is_empty() {
+            return Ok(true);
+        }
+        let key = directory_key(path)?;
+        let scope = directory_key(root)?;
+        if key.parent().is_some_and(|parent| {
+            parent
+                .strip_prefix(&scope)
+                .unwrap_or(parent)
+                .iter()
+                .any(|part| self.names.contains(&part.to_string_lossy().to_lowercase()))
+        }) {
+            return Ok(false);
+        }
+        Ok(!excluded_path(path, root, &key, &self.excluded)?)
     }
 }
 
@@ -461,12 +475,11 @@ pub fn archived_path_allowed(
     ArchivedPathFilter::new(extensions, patterns, excluded)?.allows(path, root)
 }
 
-fn excluded_path(path: &Path, root: &Path, excluded: &[PathBuf]) -> io::Result<bool> {
+fn excluded_path(path: &Path, root: &Path, key: &Path, excluded: &[PathBuf]) -> io::Result<bool> {
     let dirs = resolve_excluded_dirs(excluded, root, &|_| Ok(()))?;
     if let Ok(resolved) = fs::canonicalize(path) {
         return Ok(is_excluded_dir(&resolved, &dirs));
     }
-    let key = directory_key(path)?;
     for dir in &dirs {
         if key.starts_with(directory_key(dir)?) {
             return Ok(true);

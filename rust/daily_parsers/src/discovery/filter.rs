@@ -125,7 +125,7 @@ pub(super) fn excluded_names(paths: &[PathBuf]) -> HashSet<String> {
     paths
         .iter()
         .filter(|path| path.components().count() == 1)
-        .filter_map(|path| path.file_name()?.to_str().map(str::to_lowercase))
+        .filter_map(|path| path.to_str().map(str::to_lowercase))
         .collect()
 }
 
