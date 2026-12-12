@@ -532,11 +532,15 @@ fn parent_working_set() -> u64 {
 
 fn cached_pdf(
     pages: u64,
-    status: ClassifyStatus,
     observation: Option<PdfObservation>,
     diagnostic: Option<daily_parsers::contract::WorkerDiagnostic>,
-    extraction_slot: bool,
+    extract: bool,
 ) -> PdfScan {
+    let status = match &observation {
+        None => ClassifyStatus::Error,
+        Some(observed) if observed.has_text() => ClassifyStatus::TextInParseWindow,
+        Some(_) => ClassifyStatus::NoTextInParseWindow,
+    };
     let (page_count, page_audit) =
         observation.map_or((None, None), |obs| (Some(obs.page_count), Some(obs.pages)));
     PdfScan {
@@ -550,7 +554,7 @@ fn cached_pdf(
             diagnostic,
         },
         charged_pages: pages,
-        extraction_slot,
+        extraction_slot: extract && status == ClassifyStatus::TextInParseWindow,
         requests: 0,
         document_opens: 0,
         page_reads: 0,
@@ -565,27 +569,13 @@ pub(super) fn read_cached(
     root: &Path,
     deadline: Instant,
 ) -> Option<Completed> {
-    let value = hits.take(&query.key)?;
+    let value = hits.take_for_scan(query)?;
     if let Err(error) = parse::verify_source(file, root, deadline) {
         return Some(Completed::new(parse::source_error(file, &error)));
     }
     let window = query.pdf_window.as_ref();
-    let (outcome, pdf) = match value {
+    let (outcome, observation, diagnostic) = match value {
         CacheValue::Parsed(mut cached) => {
-            let pdf = window.map(|window| {
-                let ocr = window.selected_pages.is_some();
-                cached_pdf(
-                    window.max_pages,
-                    if ocr {
-                        ClassifyStatus::NoTextInParseWindow
-                    } else {
-                        ClassifyStatus::TextInParseWindow
-                    },
-                    cached.observation.take(),
-                    None,
-                    extract && !ocr,
-                )
-            });
             cached.result.file_path.clone_from(&file.file.path);
             (
                 Outcome::Parsed {
@@ -593,33 +583,26 @@ pub(super) fn read_cached(
                     source_sha256: cached.source_sha256,
                     inspection_only: window.is_some() && !extract,
                 },
-                pdf,
+                cached.observation,
+                None,
             )
         }
         CacheValue::Negative(negative) => {
-            let pages = window.expect("negative has a PDF window").max_pages;
-            let kind = negative.kind();
-            let pdf = match negative {
-                PdfNegative::NoText(observation) => cached_pdf(
-                    pages,
-                    ClassifyStatus::NoTextInParseWindow,
-                    Some(observation),
-                    None,
-                    false,
-                ),
+            let outcome = Outcome::Negative(negative.kind());
+            match negative {
+                PdfNegative::NoText(observation) => (outcome, Some(observation), None),
                 PdfNegative::Damaged(mut diagnostic)
                 | PdfNegative::PasswordProtected(mut diagnostic) => {
                     diagnostic.file_path = Some(file.file.path.clone());
-                    cached_pdf(pages, ClassifyStatus::Error, None, Some(diagnostic), false)
+                    (outcome, None, Some(diagnostic))
                 }
-            };
-            (Outcome::Negative(kind), Some(pdf))
+            }
         }
     };
     Some(Completed {
         query: Some(query.clone()),
         reused: true,
-        pdf,
+        pdf: window.map(|window| cached_pdf(window.max_pages, observation, diagnostic, extract)),
         ..Completed::new(outcome)
     })
 }

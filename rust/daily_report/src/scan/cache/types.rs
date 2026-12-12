@@ -32,6 +32,12 @@ pub struct PdfWindow {
     pub selected_pages: Option<Vec<u64>>,
 }
 
+impl PdfWindow {
+    pub(in crate::scan) fn is_ocr_scan(&self) -> bool {
+        self.selected_pages.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheQuery {
     pub key: CacheKey,
@@ -43,6 +49,13 @@ pub struct CacheQuery {
 pub struct PdfObservation {
     pub page_count: u64,
     pub pages: PdfPageAudit,
+}
+
+impl PdfObservation {
+    pub(in crate::scan) fn has_text(&self) -> bool {
+        let observed = self.pages.observations.as_deref().unwrap_or_default();
+        observed.last().is_some_and(|page| page.has_text)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,8 +150,20 @@ impl CacheHits {
         self.entries.get(key)?.value.as_ref()
     }
 
-    pub(in crate::scan) fn take(&mut self, key: &CacheKey) -> Option<CacheValue> {
-        self.entries.get_mut(key)?.value.take()
+    pub(in crate::scan) fn take_for_scan(&mut self, query: &CacheQuery) -> Option<CacheValue> {
+        let value = self.entries.get_mut(&query.key)?.value.take()?;
+        let window = query.pdf_window.as_ref();
+        if window.is_some_and(PdfWindow::is_ocr_scan) {
+            let observed = match &value {
+                CacheValue::Parsed(parsed) => parsed.observation.as_ref(),
+                CacheValue::Negative(_) => None,
+            };
+            if observed.is_none_or(PdfObservation::has_text) {
+                self.entries.remove(&query.key);
+                return None;
+            }
+        }
+        Some(value)
     }
 
     pub(super) fn proof(&self, reference: &CacheReference) -> Option<&Hit> {

@@ -67,7 +67,6 @@ impl PdfObservation {
     fn classified_text_page(&self, window: &PdfWindow) -> Result<Option<u64>, ()> {
         // Reject incomplete or unrelated cache evidence before hashing pages or building a sample.
         let observations = self.pages.observations.as_deref().ok_or(())?;
-        let last = observations.last().ok_or(())?;
         if self.page_count == 0
             || self.pages.policy_version != window.policy_version
             || observations.len() != self.pages.checked_pages.len()
@@ -78,7 +77,7 @@ impl PdfObservation {
             Some(self.page_count),
             Some(observations.len() as u64),
             window.max_pages,
-            last.has_text,
+            self.has_text(),
         )
         .map_err(|_| ())?;
         self.pages.validate().map_err(|_| ())?;
@@ -91,9 +90,6 @@ impl PdfObservation {
 
 impl PdfNegative {
     fn valid_for(&self, window: &PdfWindow) -> bool {
-        if window.selected_pages.is_some() {
-            return false;
-        }
         match self {
             Self::NoText(observation) => {
                 matches!(observation.classified_text_page(window), Ok(None))
@@ -152,26 +148,23 @@ impl ParsePayload {
         {
             return false;
         }
-        match (&self.window, &self.observation) {
-            (None, None) => result.parser_backend != ParserBackend::RustPdfiumV3,
-            (Some(window), Some(observation)) => {
-                if result.parser_backend != ParserBackend::RustPdfiumV3 {
-                    return false;
-                }
+        let pdf = result.parser_backend == ParserBackend::RustPdfiumV3;
+        match (&self.window, &self.observation, pdf) {
+            (None, None, false) => true,
+            (Some(window), Some(observation), true) => {
                 let Ok(first_text) = observation.classified_text_page(window) else {
                     return false;
                 };
                 let count = observation.page_count;
                 let label = match (&window.selected_pages, first_text) {
-                    (None, Some(_)) => None,
+                    (_, Some(_)) => None,
                     (Some(_), None) if observation.pages.all_pages_are_images(count) => {
                         Some(OCR_RANGE_LABEL)
                     }
                     _ => return false,
                 };
                 let pages = window.extraction_pages(count, first_text);
-                pages.iter().all(|&page| page <= count)
-                    && validate_extraction_ranges(audit, &pages, count, label).is_ok()
+                validate_extraction_ranges(audit, &pages, count, label).is_ok()
             }
             _ => false,
         }

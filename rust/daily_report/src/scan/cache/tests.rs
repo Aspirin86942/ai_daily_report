@@ -654,8 +654,6 @@ fn cached_pdf_extraction_requires_matching_text_or_complete_image_evidence() {
     let mut missing = image();
     let observed = missing.pdf_observation.as_mut().unwrap();
     observed.pages.observations.as_mut().unwrap()[0].has_image = None;
-    let mut text = parsed(dir, query.key.clone(), "Page 2", true);
-    text.query = query.clone();
     let mut native = image();
     native.query.pdf_window.as_mut().unwrap().selected_pages = None;
     let mut partial = image();
@@ -665,7 +663,6 @@ fn cached_pdf_extraction_requires_matching_text_or_complete_image_evidence() {
     outside.query.pdf_window.as_mut().unwrap().selected_pages = Some(vec![2, 3]);
     for (case, item) in [
         ("missing image evidence", missing),
-        ("text in an image request", text),
         ("no text in a native result", native),
         ("incomplete document", partial),
         ("unreported selection past the last page", outside),
@@ -708,14 +705,45 @@ fn cached_pdf_extraction_requires_matching_text_or_complete_image_evidence() {
     assert!(!hit());
     replace(true);
     assert!(hit());
-    let negative = CachedNegative {
-        query: query.clone(),
-        evidence: PdfNegative::NoText(image().pdf_observation.unwrap()),
-    };
-    assert_eq!(
-        EncodedEntry::negative(negative).err().unwrap().code,
-        "SCAN_CACHE_INVALID"
-    );
+    let mut hits = open(dir).lookup([&query]).unwrap();
+    assert!(matches!(
+        hits.take_for_scan(&query),
+        Some(CacheValue::Parsed(_))
+    ));
+    let mut text = parsed(dir, query.key.clone(), "Page 2", true);
+    text.query = query.clone();
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                parsed: vec![text],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let mut hits = open(dir).lookup([&query]).unwrap();
+    assert!(matches!(hits.get(&query.key), Some(CacheValue::Parsed(_))));
+    assert!(hits.take_for_scan(&query).is_none());
+    assert!(hits.entries.is_empty());
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                negatives: vec![CachedNegative {
+                    query: query.clone(),
+                    evidence: PdfNegative::NoText(image().pdf_observation.unwrap()),
+                }],
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let mut hits = open(dir).lookup([&query]).unwrap();
+    assert!(matches!(
+        hits.get(&query.key),
+        Some(CacheValue::Negative(_))
+    ));
+    assert!(hits.take_for_scan(&query).is_none());
+    assert!(hits.entries.is_empty());
 }
 
 #[test]

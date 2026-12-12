@@ -283,22 +283,17 @@ pub fn validate_extraction_ranges(
     label: Option<&str>,
 ) -> Result<(), String> {
     let pages: std::collections::HashSet<_> = pages.iter().copied().collect();
-    if audit
-        .read_ranges
+    let units = audit
+        .content_units
         .iter()
         .flatten()
-        .chain(
-            audit
-                .content_units
-                .iter()
-                .flatten()
-                .flat_map(|unit| &unit.ranges),
-        )
-        .any(|range| {
+        .flat_map(|unit| &unit.ranges);
+    let mut ranges = audit.read_ranges.iter().flatten().chain(units);
+    if pages.iter().any(|&page| !(1..=page_count).contains(&page))
+        || ranges.any(|range| {
             range.unit != SourceRangeUnit::PdfPage
                 || range.label.as_deref() != label
                 || range.start.checked_add(1) != Some(range.end)
-                || range.start > page_count
                 || !pages.contains(&range.start)
         })
     {
@@ -457,6 +452,15 @@ pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_pages_must_exist_even_when_they_emit_no_ranges() {
+        let audit = ParsedContentAudit::default();
+        assert!(validate_extraction_ranges(&audit, &[2], 2, None).is_ok());
+        for pages in [[2, 3], [0, 2]] {
+            assert!(validate_extraction_ranges(&audit, &pages, 2, None).is_err());
+        }
+    }
 
     #[test]
     fn frames_use_a_fixed_little_endian_length_and_handle_large_values() {

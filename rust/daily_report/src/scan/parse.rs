@@ -47,7 +47,7 @@ impl Candidate {
             .copied()
             .unwrap_or(execution.file_timeout_ms);
         match window {
-            Some(window) if window.selected_pages.is_some() => timeout.min(OCR_TIMEOUT_MS),
+            Some(window) if window.is_ocr_scan() => timeout.min(OCR_TIMEOUT_MS),
             _ => timeout,
         }
     }
