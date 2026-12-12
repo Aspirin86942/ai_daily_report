@@ -38,37 +38,29 @@ fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
     index
         .busy_timeout(Duration::from_secs(30))
         .map_err(index_error)?;
-    if index.query_one(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('daily_reports','weekly_reports','monthly_reports','report_runs'))",
-        [], |row| row.get::<_, bool>(0)
-    ).map_err(index_error)? {
-        return Err(index_error("检索索引包含报告业务表"));
-    }
     index
         .execute_batch("PRAGMA mmap_size=134217728; PRAGMA synchronous=NORMAL")
         .map_err(index_error)?;
-    storage::enable_compaction(&index).map_err(index_error)?;
+    storage::enable_compaction(&index)?;
     Ok(index)
 }
 
-fn cached_revision(index: &Connection) -> rusqlite::Result<Option<String>> {
-    if !index.table_exists(Some("main"), "index_meta")? {
+fn cached_revision(index: &Connection) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    if !storage::has_metadata(index)? {
         return Ok(None);
     }
     index
         .query_row(
-            "SELECT r.value FROM index_meta r, index_meta s
+            "SELECT r.value,(SELECT value FROM index_meta WHERE key='checked_revision')
+             FROM index_meta r, index_meta s
              WHERE r.key='source_revision' AND s.key='schema_version' AND s.value=?",
             [INDEX_VERSION],
-            |row| row.get(0),
+            |row| row.try_into(),
         )
         .optional()
 }
 
 fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    index.execute_batch(
-        "CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    )?;
     let mut stmt = index.prepare("SELECT key, value FROM index_meta")?;
     let rows = stmt.query_map([], |row| row.try_into())?;
     rows.collect()
@@ -103,14 +95,36 @@ pub fn execute(
             .execute_batch("PRAGMA busy_timeout=30000; PRAGMA mmap_size=134217728")
             .map_err(index_error)?;
         let reader = index.transaction().map_err(index_error)?;
-        if let Some(cached) = cached_revision(&reader).map_err(index_error)? {
+        let cached = match cached_revision(&reader) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+            {
+                None
+            }
+            other => other.map_err(index_error)?,
+        };
+        if let Some((cached, checked)) = cached {
+            let trusted = checked.as_ref() == Some(&cached)
+                && storage::guarded(&reader).map_err(index_error)?;
             let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
             let snapshot = reports.transaction().map_err(source_error)?;
-            if revision::read(&snapshot).as_ref() == Some(&cached)
-                && storage::intact(&reader).map_err(index_error)?
+            if (trusted
+                || index_path
+                    .metadata()
+                    .map_err(index_error)?
+                    .permissions()
+                    .readonly())
+                && revision::matches(
+                    &snapshot,
+                    revision::source_revision(&snapshot).as_deref(),
+                    Some(&cached),
+                    checked.as_deref(),
+                )
+                && storage::intact(&reader, false).map_err(index_error)?
             {
                 drop(snapshot);
-                return query::search(&reader, &args, query, false, 0).map_err(index_error);
+                return query::search(&reader, &args, query, false, 0, !trusted)
+                    .map_err(index_error);
             }
         }
     }
@@ -118,36 +132,51 @@ pub fn execute(
     let transaction = index
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(index_error)?;
+    storage::prepare_metadata(&transaction)?;
     let metadata = index_metadata(&transaction).map_err(index_error)?;
+    let guarded = storage::guarded(&transaction).map_err(index_error)?;
+    let stored = metadata.get("source_revision");
+    let checked = metadata.get("checked_revision");
     let force = args.reindex
         || metadata.get("schema_version").map(String::as_str) != Some(INDEX_VERSION)
-        || !storage::intact(&transaction).map_err(index_error)?;
+        || !storage::intact(&transaction, !guarded || stored != checked).map_err(index_error)?;
+    if force || !guarded {
+        storage::remove_guards(&transaction).map_err(index_error)?;
+    }
     // Serialize index writers before opening the source. All source reads, including the
     // revision, then see the same committed snapshot (also in WAL mode).
     check_db_path(&report_path, SEARCH_DB_ERROR)?;
     let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
     let snapshot = reports.transaction().map_err(source_error)?;
-    let revision = revision::read(&snapshot);
-    let same_revision = revision.as_ref() == metadata.get("source_revision");
-    let summary = if !force && same_revision && revision.is_some() {
+    let mut revision = revision::source_revision(&snapshot);
+    let summary = if !force
+        && revision::matches(
+            &snapshot,
+            revision.as_deref(),
+            stored.map(String::as_str),
+            checked.map(String::as_str),
+        ) {
+        revision = stored.cloned();
         json!({"index_rebuilt": false, "source_rows_read": 0})
     } else {
-        let summary = refresh(&snapshot, &transaction, &metadata, force)?;
-        if !same_revision {
-            match revision {
-                Some(r) => transaction.execute(
-                    "INSERT OR REPLACE INTO index_meta(key,value) VALUES ('source_revision',?)",
-                    [r],
+        refresh(&snapshot, &transaction, &metadata, force, revision.as_mut())?
+    };
+    drop(snapshot);
+    if force || !guarded {
+        storage::guard_changes(&transaction).map_err(index_error)?;
+    }
+    for key in ["source_revision", "checked_revision"] {
+        if metadata.get(key) != revision.as_ref() {
+            match &revision {
+                Some(value) => transaction.execute(
+                    "INSERT OR REPLACE INTO index_meta(key,value) VALUES (?,?)",
+                    [key, value],
                 ),
-                None => {
-                    transaction.execute("DELETE FROM index_meta WHERE key='source_revision'", [])
-                }
+                None => transaction.execute("DELETE FROM index_meta WHERE key=?", [key]),
             }
             .map_err(index_error)?;
         }
-        summary
-    };
-    drop(snapshot);
+    }
     let result = if args.reindex {
         summary
     } else {
@@ -157,6 +186,7 @@ pub fn execute(
             query,
             summary["index_rebuilt"] == true,
             summary["source_rows_read"].as_u64().unwrap_or_default(),
+            false,
         )
         .map_err(index_error)?
     };
@@ -169,6 +199,7 @@ fn refresh(
     index: &Connection,
     metadata: &BTreeMap<String, String>,
     force: bool,
+    mut revision: Option<&mut String>,
 ) -> Result<Value, ReportError> {
     let mut tables = Vec::new();
     let mut signature = Vec::new();
@@ -185,13 +216,17 @@ fn refresh(
     if force {
         storage::initialize(index)?;
     }
-    let mut previous: BTreeMap<(String, String), String> = index
-        .prepare("SELECT kind, report_key, raw_sha256 FROM indexed_reports")
-        .map_err(index_error)?
-        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
-        .map_err(index_error)?
-        .collect::<Result<_, _>>()
-        .map_err(index_error)?;
+    let mut previous: BTreeMap<(String, String), String> = if force {
+        BTreeMap::new()
+    } else {
+        index
+            .prepare("SELECT kind, report_key, raw_sha256 FROM indexed_reports")
+            .map_err(index_error)?
+            .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
+            .map_err(index_error)?
+            .collect::<Result<_, _>>()
+            .map_err(index_error)?
+    };
     let mut changed = force;
     let mut source_rows_read = 0_u64;
     // SQLite stores BLOB slices in the database encoding. Rust offsets are UTF-8.
@@ -219,8 +254,15 @@ fn refresh(
             let mut hash = digest(raw.as_bytes());
             if table.kind == "daily" && raw.len() >= report_json::LARGE_DAILY_BYTES {
                 hash.push_str(report_json::DAILY_PROJECTION);
+                if let Some(revision) = revision.take() {
+                    revision.push_str(report_json::DAILY_PROJECTION);
+                }
             }
-            let old = previous.remove(&(table.kind.to_owned(), key.clone()));
+            let old = if previous.is_empty() {
+                None
+            } else {
+                previous.remove(&(table.kind.to_owned(), key.clone()))
+            };
             if old.as_ref() == Some(&hash) {
                 continue;
             }

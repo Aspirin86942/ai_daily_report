@@ -833,6 +833,317 @@ fn large_legacy_projection_repairs_v7_without_changing_unrelated_fragments() {
 }
 
 #[test]
+fn checked_revision_is_only_valid_for_the_index_and_source_that_were_checked() {
+    let f = Fixture::managed();
+    let date = "2026-10-14";
+    let db = f.database();
+    Fixture::managed_daily(&db, date, "small");
+    f.execute(&reindex());
+    let index = f.index();
+    let initial = f.meta()["source_revision"].clone();
+    assert_eq!(f.meta()["checked_revision"], initial);
+    let raw = json!({"summary_items":["large-marker"],"extra":"x".repeat(8*1024*1024)}).to_string();
+    db.execute("UPDATE daily_reports SET raw_json=?", [&raw])
+        .unwrap();
+    let now:String=db.query_one(
+        "SELECT d.value||':'||r.value||':'||schema_version FROM report_metadata d, report_metadata r, pragma_schema_version
+         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",[],|r|r.get(0)).unwrap();
+    assert_ne!(initial, now);
+    for attempt in 0..2 {
+        index
+            .execute(
+                "UPDATE index_meta SET value=? WHERE key='source_revision'",
+                [&now],
+            )
+            .unwrap();
+        index
+            .execute(
+                "UPDATE indexed_reports SET raw_sha256=?",
+                [ai_daily_report::infra::json::digest(raw.as_bytes())],
+            )
+            .unwrap();
+        let result = f.execute(&arguments("large-marker"));
+        assert_eq!(result["source_rows_read"], 1, "writer {attempt}");
+        assert_eq!(result["total"], 1);
+        let after = f.meta();
+        assert_eq!(after["source_revision"], format!("{now}:daily2"));
+        assert_eq!(after["checked_revision"], after["source_revision"]);
+        assert_eq!(f.execute(&arguments("large-marker"))["source_rows_read"], 0);
+    }
+    Fixture::managed_daily(&db, date, "small again");
+    assert_eq!(f.execute(&arguments("small"))["total"], 1);
+    assert!(!f.meta()["checked_revision"].ends_with(":daily2"));
+}
+
+#[test]
+fn reindex_preserves_unknown_tables_even_when_names_look_like_search_tables() {
+    for ddl in [
+        "CREATE TABLE fragments(dummy TEXT); INSERT INTO fragments VALUES('keep')",
+        "CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO index_meta VALUES('schema_version','7');
+         CREATE VIRTUAL TABLE report_search USING fts5(customer);
+         INSERT INTO report_search VALUES('keep')",
+        "CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO index_meta VALUES('schema_version','7');
+         CREATE VIRTUAL TABLE report_phrases USING fts5(literals,tokenize='trigram');
+         INSERT INTO report_phrases VALUES('keep')",
+        "CREATE TABLE indexed_reports(kind TEXT,report_key TEXT,raw_sha256 TEXT,fragments INTEGER,
+            PRIMARY KEY(kind,report_key)); INSERT INTO indexed_reports VALUES('custom','keep','ok',0)",
+    ] {
+        let f=Fixture::managed();
+        f.index().execute_batch(ddl).unwrap();
+        let path=f.config.search_db_path();
+        let before=fs::read(&path).unwrap();
+        let result=search::execute(&f.config,&reindex());
+        assert!(fs::read(&path).unwrap()==before,"{ddl}");
+        assert_eq!(result.unwrap_err().code,"SEARCH_INDEX_ERROR");
+    }
+}
+
+#[test]
+fn foreign_or_ambiguous_index_files_are_never_modified() {
+    for ddl in [
+        "CREATE TABLE DAILY_REPORTS(date TEXT,raw_json TEXT)",
+        "CREATE TABLE Weekly_Reports(period TEXT)",
+        "CREATE TABLE customer_orders(key TEXT)",
+        "CREATE TABLE index_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO index_meta VALUES('schema_version','7')",
+        "CREATE TABLE indexed_reports(id INTEGER)",
+    ] {
+        let f = Fixture::managed();
+        let path = f.config.search_db_path();
+        f.index()
+            .execute_batch(&format!(
+                "{ddl};
+            CREATE TABLE fragments(dummy TEXT); INSERT INTO fragments VALUES('keep');"
+            ))
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        for q in [arguments("needle"), reindex()] {
+            let result = search::execute(&f.config, &q);
+            assert!(fs::read(&path).unwrap() == bytes, "{ddl}");
+            assert_eq!(result.unwrap_err().code, "SEARCH_INDEX_ERROR");
+        }
+    }
+}
+
+#[test]
+fn interrupted_index_write_recovers_before_the_first_read() {
+    const CHILD: &str = "DAILY_TEST_SEARCH_HOT_JOURNAL";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(dir).canonicalize().unwrap();
+        assert!(path.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        let index = Connection::open(path.join("report_search.sqlite3")).unwrap();
+        index
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+            PRAGMA cache_size=3; BEGIN IMMEDIATE; UPDATE index_meta SET value='uncommitted';
+            CREATE TABLE interrupted(d BLOB); INSERT INTO interrupted VALUES(zeroblob(2097152))",
+            )
+            .unwrap();
+        process::exit(0);
+    }
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-10", "needle");
+    f.execute(&reindex());
+    let before = f.meta();
+    let child = process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "interrupted_index_write_recovers_before_the_first_read",
+        ])
+        .env(CHILD, &f.config.paths.db_dir)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{:?}", child.stderr);
+    let journal = f.config.paths.db_dir.join("report_search.sqlite3-journal");
+    assert!(fs::metadata(&journal).unwrap().len() > 512);
+    let result = f.execute(&arguments("needle"));
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["source_rows_read"], 0);
+    assert_eq!(f.meta(), before);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn mismatched_registration_and_fragment_keys_cannot_relabel_or_resurrect_text() {
+    for table in ["indexed_reports", "fragments"] {
+        let f = Fixture::managed();
+        let db = f.database();
+        Fixture::managed_daily(&db, "2026-10-10", "original");
+        Fixture::managed_daily(&db, "2026-10-11", "second");
+        f.execute(&reindex());
+        let index = f.index();
+        let damage = |key: &str| {
+            index
+                .execute(
+                    &format!("UPDATE {table} SET report_key=? WHERE report_key='2026-10-10'"),
+                    [key],
+                )
+                .unwrap()
+        };
+        assert_eq!(damage("2026-10-12"), 1);
+        let query = arguments("original");
+        assert_eq!(f.execute(&query)["results"][0]["report_date"], "2026-10-10");
+        assert_eq!(damage("2026-10-12"), 1);
+        db.execute("DELETE FROM daily_reports WHERE date='2026-10-10'", [])
+            .unwrap();
+        Fixture::managed_daily(&db, "2026-10-12", "original");
+        for _ in 0..2 {
+            let hits = f.execute(&query);
+            assert_eq!(hits["total"], 1);
+            assert_eq!(hits["results"][0]["report_date"], "2026-10-12");
+        }
+        index
+            .execute(
+                &format!(
+                    "UPDATE {table} SET report_key='2026-10-13' WHERE report_key='2026-10-12'"
+                ),
+                [],
+            )
+            .unwrap();
+        db.execute("DELETE FROM daily_reports", []).unwrap();
+        assert_eq!(f.execute(&query)["total"], 0);
+    }
+}
+
+#[test]
+fn legacy_writer_refreshing_counts_does_not_certify_a_wrong_report_key() {
+    let f = Fixture::managed();
+    let db = f.database();
+    Fixture::managed_daily(&db, "2026-10-10", "unchanged");
+    f.execute(&reindex());
+    let index = f.index();
+    index
+        .execute("UPDATE indexed_reports SET report_key='2026-10-11'", [])
+        .unwrap();
+    db.execute("DELETE FROM daily_reports", []).unwrap();
+    Fixture::managed_daily(&db, "2026-10-11", "unchanged");
+    let current: String = db
+        .query_one(
+            "SELECT d.value||':'||r.value||':'||schema_version
+         FROM report_metadata d,report_metadata r,pragma_schema_version
+         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    index.execute("INSERT OR REPLACE INTO index_meta VALUES('indexed_fragments','1'),('source_revision',?)",[current]).unwrap();
+    let q = arguments("unchanged");
+    assert_eq!(f.execute(&q)["results"][0]["report_date"], "2026-10-11");
+    assert_eq!(f.execute(&q)["source_rows_read"], 0);
+}
+
+#[test]
+fn legacy_literal_damage_is_repaired_before_accepting_a_revision() {
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-12", "needle");
+    f.execute(&reindex());
+    let index = f.index();
+    let names = index
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'search_v7_guard_*'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for name in names {
+        index
+            .execute_batch(&format!("DROP TRIGGER {name}"))
+            .unwrap();
+    }
+    index
+        .execute_batch(
+            "DELETE FROM index_meta WHERE key='checked_revision';
+        DELETE FROM literal_parts WHERE ordinal=1",
+        )
+        .unwrap();
+    let query = SearchArgs {
+        phrase: true,
+        ..arguments("needle")
+    };
+    let result = f.execute(&query);
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["index_rebuilt"], true);
+    assert_eq!(f.execute(&query)["source_rows_read"], 0);
+}
+
+#[test]
+fn a_read_only_v7_without_guards_checks_the_returned_report_keys() {
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-10", "needle");
+    f.execute(&reindex());
+    let index = f.index();
+    index
+        .execute_batch(
+            "DROP TRIGGER search_v7_guard_fragments_UPDATE;
+         DELETE FROM index_meta WHERE key='checked_revision';",
+        )
+        .unwrap();
+    let query = arguments("needle");
+    let path = f.config.search_db_path();
+    for damaged in [false, true] {
+        if damaged {
+            index
+                .execute("UPDATE fragments SET report_key='2026-10-13'", [])
+                .unwrap();
+        }
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut ro = original.clone();
+        ro.set_readonly(true);
+        fs::set_permissions(&path, ro).unwrap();
+        let result = search::execute(&f.config, &query);
+        fs::set_permissions(&path, original).unwrap();
+        if damaged {
+            assert_eq!(result.unwrap_err().code, "SEARCH_INDEX_ERROR");
+        } else {
+            assert_eq!(result.unwrap()["results"][0]["report_date"], "2026-10-10");
+        }
+    }
+    let repaired = f.execute(&query);
+    assert_eq!(repaired["results"][0]["report_date"], "2026-10-10");
+    assert!(repaired["index_rebuilt"].as_bool().unwrap());
+}
+
+#[test]
+fn repair_invalid_layouts_and_incomplete_literal_parts() {
+    for damage in [
+        "DELETE FROM literal_parts WHERE ordinal=1",
+        "DELETE FROM literal_parts",
+        "UPDATE literal_parts SET literal='broken' WHERE ordinal=1",
+        "UPDATE fragments SET report_key='2026-10-11' WHERE report_key='2026-10-10'",
+        "DROP TABLE indexed_reports; CREATE TABLE indexed_reports(kind TEXT)",
+        "DROP TABLE index_meta; CREATE TABLE index_meta(legacy INTEGER)",
+        "DROP TABLE report_search_data",
+    ] {
+        let f = Fixture::managed();
+        for day in ["2026-10-10", "2026-10-11"] {
+            Fixture::managed_daily(&f.database(), day, "needle");
+        }
+        let q = SearchArgs {
+            phrase: true,
+            ..arguments("needle")
+        };
+        for explicit in [false, true] {
+            f.execute(&reindex());
+            f.index().execute_batch(damage).unwrap();
+            if explicit {
+                f.execute(&reindex());
+            }
+            let result = f.execute(&q);
+            assert_eq!(result["total"], 2, "{damage}");
+            assert_eq!(
+                result["results"][1]["report_date"], "2026-10-10",
+                "{damage}"
+            );
+            assert_eq!(f.execute(&q)["source_rows_read"], 0);
+        }
+    }
+}
+
+#[test]
 fn v7_search_never_writes_through_a_hard_link_to_the_source() {
     let f = Fixture::managed();
     Fixture::managed_daily(&f.database(), "2026-10-01", "needle");
@@ -871,6 +1182,9 @@ fn v7_search_reuses_an_ordinary_read_only_index_in_both_directions() {
          WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",[], |r| r.get(0)).unwrap();
     let created = f.meta()["source_revision"].clone();
     f.index()
+        .execute("DELETE FROM index_meta WHERE key='checked_revision'", [])
+        .unwrap();
+    f.index()
         .execute(
             "UPDATE index_meta SET value=? WHERE key='source_revision'",
             [&revision],
@@ -887,6 +1201,9 @@ fn v7_search_reuses_an_ordinary_read_only_index_in_both_directions() {
     assert_eq!(result["source_rows_read"], 0);
     assert_eq!(result["total"], 1);
     assert_eq!(created, revision);
+    assert!(!f.meta().contains_key("checked_revision"));
+    assert_eq!(f.execute(&arguments("needle"))["source_rows_read"], 0);
+    assert_eq!(f.meta()["checked_revision"], revision);
 }
 
 #[cfg(windows)]
@@ -2046,6 +2363,12 @@ fn ordinary_postings_match_search_content_rebuild_in_all_encodings() {
         );
         let ranked = fixture.execute(&arguments("ABC"));
         assert_eq!(ranked["total"], 3, "{encoding}");
+        for hit in ranked["results"].as_array().unwrap() {
+            assert!(
+                hit["snippet"].as_str().unwrap().contains("[ABC]"),
+                "{encoding} {hit}"
+            );
+        }
         assert_eq!(ranked["results"][0]["report_label"], first, "{encoding}");
         assert_eq!(ranked["results"][0]["title"], "A\0BC");
         for query in ["A\0B", "\x1e0\x1f"] {

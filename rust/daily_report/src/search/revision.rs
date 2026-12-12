@@ -2,12 +2,18 @@ use super::report_json::{DAILY_PROJECTION, LARGE_DAILY_BYTES};
 use crate::store::queries::managed_search_revision;
 use rusqlite::Transaction;
 
-pub(super) fn read(snapshot: &Transaction<'_>) -> Option<String> {
-    let mut revision = source_revision(snapshot)?;
-    if has_large_daily(snapshot).ok()? {
-        revision.push_str(DAILY_PROJECTION);
-    }
-    Some(revision)
+pub(super) fn matches(
+    snapshot: &Transaction<'_>,
+    current: Option<&str>,
+    stored: Option<&str>,
+    checked: Option<&str>,
+) -> bool {
+    let (Some(current), Some(stored)) = (current, stored) else {
+        return false;
+    };
+    let large = stored.strip_suffix(DAILY_PROJECTION);
+    current == large.unwrap_or(stored)
+        && (checked == Some(stored) || has_large_daily(snapshot).ok() == Some(large.is_some()))
 }
 
 fn has_large_daily(snapshot: &Transaction<'_>) -> rusqlite::Result<bool> {
@@ -37,7 +43,7 @@ fn has_large_daily(snapshot: &Transaction<'_>) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-fn source_revision(snapshot: &Transaction<'_>) -> Option<String> {
+pub(super) fn source_revision(snapshot: &Transaction<'_>) -> Option<String> {
     if let Ok(Some(revision)) = managed_search_revision(snapshot) {
         return Some(revision);
     }

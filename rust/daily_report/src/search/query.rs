@@ -39,13 +39,23 @@ impl Query {
             self.snippet_db = Some(db);
         }
         let db = self.snippet_db.as_ref().unwrap();
-        let decoded;
+        let mut decoded;
+        let raw_title;
         let (a, b) = if self.phrase {
             let pieces = row.get_ref(7)?.as_str()?;
             decoded = format!("\x1f{}\x1f", pieces.replace("\x1f\x1e|\x1f", "\x1f\x1f"));
             (decoded.as_str(), "")
         } else if self.original {
             decoded = terms::decode(encoded_body);
+            if decoded.contains('\0') {
+                decoded.retain(|c| c != '\0');
+            }
+            let title = if title.contains('\0') {
+                raw_title = title.replace('\0', "");
+                &raw_title
+            } else {
+                title
+            };
             (title, decoded.as_str())
         } else {
             (encoded_title, encoded_body)
@@ -89,19 +99,34 @@ pub(super) fn search(
     text: &str,
     index_rebuilt: bool,
     source_rows_read: u64,
+    verify_page: bool,
 ) -> rusqlite::Result<Value> {
-    let short = !args.phrase && text.chars().nth(2).is_none();
-    let original =
-        !args.phrase && !short && !text.contains(char::is_whitespace) && !text.contains('\0');
-    let (total, ids) = ranked_page(index, args, text, original)?;
-    let mut query = Query {
-        expression: terms::expression(text, original, args.phrase),
-        short: short.then(|| terms::encode(text)),
-        original,
-        phrase: args.phrase,
-        snippet_db: None,
+    let short = (!args.phrase && text.chars().nth(2).is_none()).then(|| terms::encode(text));
+    let original = !args.phrase
+        && short.is_none()
+        && !text.contains(char::is_whitespace)
+        && !text.contains('\0');
+    let expression = short
+        .as_deref()
+        .map(terms::quote)
+        .unwrap_or_else(|| terms::expression(text, args.phrase));
+    let (total, ids) = ranked_page(index, args, &expression, original)?;
+    let results = if ids.is_empty() {
+        Vec::new()
+    } else {
+        Query {
+            expression: if original {
+                terms::quote(text)
+            } else {
+                expression
+            },
+            short,
+            original,
+            phrase: args.phrase,
+            snippet_db: None,
+        }
+        .results(index, &ids, verify_page)?
     };
-    let results = query.results(index, &ids)?;
     let mut output = json!({
         "query": text, "total": total, "index_rebuilt": index_rebuilt,
         "source_rows_read": source_rows_read
@@ -113,7 +138,7 @@ pub(super) fn search(
 fn ranked_page(
     index: &Connection,
     args: &SearchOptions<'_>,
-    text: &str,
+    expression: &str,
     original: bool,
 ) -> rusqlite::Result<(i64, Vec<i64>)> {
     let (table, ranking) = if args.phrase {
@@ -182,7 +207,7 @@ fn ranked_page(
         };
         format!(" JOIN fragments f {covering} ON f.id={table}.rowid")
     };
-    parameters.push(terms::compact_expression(text, original, args.phrase));
+    parameters.push(terms::compact_expression(expression, original, args.phrase));
     filters.push(format!("{table} MATCH ?{}", parameters.len()));
     let mut stmt = index.prepare(&format!(
         "SELECT {table}.rowid,{ranking} FROM {table}{join} WHERE {}{rowids}",
@@ -220,15 +245,27 @@ fn ranked_page(
 }
 
 impl Query {
-    fn results(&mut self, index: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Value>> {
+    fn results(
+        &mut self,
+        index: &Connection,
+        ids: &[i64],
+        verify_page: bool,
+    ) -> rusqlite::Result<Vec<Value>> {
         let literals = if self.phrase {
             ",(SELECT literals FROM phrase_content WHERE id=f.id)"
         } else {
             ""
         };
+        let ownership = if verify_page {
+            " JOIN indexed_reports r ON r.kind=f.kind AND r.report_key=f.report_key
+              AND r.fragments=(SELECT count(*) FROM fragments x
+                 WHERE x.kind=f.kind AND x.report_key=f.report_key)"
+        } else {
+            ""
+        };
         let mut get = index.prepare(&format!(
             "SELECT f.kind,f.report_key,f.title,f.body,f.sources,f.location,page.key{literals}
-             FROM json_each(?1) page CROSS JOIN fragments f ON f.id=page.value"
+             FROM json_each(?1) page CROSS JOIN fragments f ON f.id=page.value{ownership}"
         ))?;
         let mut rows = get.query([json!(ids).to_string()])?;
         let mut results = vec![Value::Null; ids.len()];

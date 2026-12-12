@@ -33,12 +33,13 @@ pub(super) fn append_literal(encoded: &mut String, text: &str) {
     }
 }
 
-pub(super) fn expression(query: &str, original: bool, phrase: bool) -> String {
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+pub(super) fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+pub(super) fn expression(query: &str, phrase: bool) -> String {
     if phrase {
         quote(&encode(query))
-    } else if original {
-        quote(query)
     } else {
         query
             .split_whitespace()
@@ -48,16 +49,16 @@ pub(super) fn expression(query: &str, original: bool, phrase: bool) -> String {
     }
 }
 
-pub(super) fn compact_expression(query: &str, original: bool, phrase: bool) -> String {
+pub(super) fn compact_expression(expression: &str, original: bool, phrase: bool) -> String {
     if phrase {
-        format!("literals : {}", expression(query, false, true))
+        format!("literals : {expression}")
     } else {
         let columns = if original {
             "title body raw_title raw_body"
         } else {
             "title body nul_title nul_body"
         };
-        format!("{{{columns}}} : ({})", expression(query, false, false))
+        format!("{{{columns}}} : ({expression})")
     }
 }
 
