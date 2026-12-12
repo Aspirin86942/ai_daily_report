@@ -31,6 +31,31 @@ pub(super) fn enable_compaction(index: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(super) fn intact(index: &Connection) -> rusqlite::Result<bool> {
+    let complete: bool = index.query_one(
+        "SELECT count(*)=11 FROM sqlite_schema WHERE name IN (
+         'indexed_reports','fragments','literal_parts','fragment_report','fragment_order',
+         'search_content','phrase_content','report_search','report_phrases',
+         'report_search_docsize','report_phrases_docsize')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !complete {
+        return Ok(false);
+    }
+    index.query_one(
+        "SELECT EXISTS(
+            SELECT 1 FROM index_meta r, index_meta f
+            WHERE r.key='source_count' AND f.key='indexed_fragments'
+              AND r.value=(SELECT count(*) FROM indexed_reports)
+              AND f.value=(SELECT count(*) FROM fragments)
+              AND f.value=(SELECT count(*) FROM report_search_docsize)
+              AND f.value=(SELECT count(*) FROM report_phrases_docsize))",
+        [],
+        |row| row.get(0),
+    )
+}
+
 pub(super) fn initialize(index: &Connection) -> Result<(), ReportError> {
     let available = index
         .query_one("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| {
@@ -54,6 +79,7 @@ pub(super) fn initialize(index: &Connection) -> Result<(), ReportError> {
              kind TEXT NOT NULL, report_key TEXT NOT NULL, raw_sha256 TEXT NOT NULL,
              fragments INTEGER NOT NULL, PRIMARY KEY(kind,report_key)
          ) WITHOUT ROWID;
+         DELETE FROM indexed_reports;
          CREATE TABLE fragments(
              id INTEGER PRIMARY KEY, kind TEXT NOT NULL, report_key TEXT NOT NULL,
              title TEXT NOT NULL, body TEXT NOT NULL, sources TEXT NOT NULL, location TEXT,
@@ -93,25 +119,14 @@ pub(super) fn initialize(index: &Connection) -> Result<(), ReportError> {
     Ok(())
 }
 
-fn command_both(index: &Connection, command: &str) -> rusqlite::Result<()> {
+pub(super) fn optimize(index: &Connection) -> rusqlite::Result<()> {
     for &(table, _, _) in INDEXES {
         index.execute(
-            &format!("INSERT INTO {table}({table}) VALUES(?)"),
-            [command],
+            &format!("INSERT INTO {table}({table}) VALUES('optimize')"),
+            [],
         )?;
     }
     Ok(())
-}
-
-pub(super) fn clear(index: &Connection) -> rusqlite::Result<()> {
-    command_both(index, "delete-all")?;
-    index.execute_batch(
-        "DELETE FROM literal_parts; DELETE FROM fragments; DELETE FROM indexed_reports",
-    )
-}
-
-pub(super) fn optimize(index: &Connection) -> rusqlite::Result<()> {
-    command_both(index, "optimize")
 }
 
 pub(super) fn delete_report(index: &Connection, kind: &str, key: &str) -> rusqlite::Result<()> {
@@ -133,100 +148,94 @@ pub(super) fn delete_report(index: &Connection, kind: &str, key: &str) -> rusqli
 
 // v5 BM25 used the combined trigram lengths of the raw and framed fields.
 // Preserve that exact length with a non-queryable column of repeated tokens.
-fn ordinary_padding(raw: &str, encoded: &str) -> usize {
-    let chars = raw.chars().count();
-    let nulls = raw.bytes().filter(|&b| b == 0).count();
-    let raw_chars = chars - nulls;
-    raw_chars.saturating_sub(2) + encoded.chars().count().saturating_sub(2)
-        - chars
-        - if nulls == 0 { 0 } else { raw_chars }
+fn ordinary_padding(raw: &str, encoded: &str, has_nul: bool) -> usize {
+    let missing = raw.chars().filter(|&c| c != '\0').take(2).count();
+    encoded.chars().count().saturating_sub(2)
+        - missing
+        - if has_nul { raw.chars().count() } else { 0 }
 }
 
-pub(super) fn insert(
+pub(super) fn insert_report(
     index: &Connection,
     kind: &str,
     key: &str,
-    fragment: Fragment,
+    fragments: Vec<Fragment>,
     utf8: bool,
 ) -> rusqlite::Result<()> {
-    let title = terms::encode(&fragment.title);
-    let body = terms::encode(&fragment.body);
-    let range_body = if utf8 { body.as_str() } else { "" };
-    let ordinary_pad =
-        ordinary_padding(&fragment.title, &title) + ordinary_padding(&fragment.body, &body);
-    // The v5 literal stream had a doubled separator between independent fields.
-    // v6 represents each such boundary with one token that no query can produce.
-    let mut parts = Vec::new();
-    let mut tokens = 0;
-    let mut cursor = 0;
-    for part in fragment
-        .literals
-        .trim_matches('\x1f')
-        .split("\x1f\x1f")
-        .filter(|s| !s.is_empty())
-    {
-        tokens += part.bytes().filter(|&b| b == 31).count() + 1;
-        let start = range_body[cursor..]
-            .find(part)
-            .map(|n| cursor + n)
-            .or_else(|| range_body.find(part));
-        if let Some(start) = start {
-            cursor = start + part.len();
-        }
-        parts.push((start, part));
-    }
-    let literal_pad = fragment.literals.chars().count().saturating_sub(2)
-        - tokens
-        - parts.len().saturating_sub(1);
     let mut insert_fragment = index.prepare_cached(
         "INSERT INTO fragments(kind,report_key,title,body,sources,location,ordinary_pad,literal_pad)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
     )?;
-    insert_fragment.execute(params![
-        kind,
-        key,
-        title,
-        body,
-        fragment.sources,
-        fragment.location.map(|v| v.to_string()),
-        ordinary_pad as i64,
-        literal_pad as i64
-    ])?;
-    let id = index.last_insert_rowid();
     // Match the external-content views exactly. On insertion these fields are
     // already in memory, including the literals whose storage is just a BLOB offset.
-    let title_nul = fragment.title.as_bytes().contains(&0);
-    let body_nul = fragment.body.as_bytes().contains(&0);
-    index.prepare_cached(
+    let mut ordinary = index.prepare_cached(
         "INSERT INTO report_search(rowid,title,body,nul_title,nul_body,raw_title,raw_body,padding)
-         VALUES(?,?,?,?,?,?,?,?)"
-    )?.execute(params![
-        id, (!title_nul).then_some(&title), (!body_nul).then_some(&body),
-        title_nul.then_some(&title), body_nul.then_some(&body),
-        title_nul.then(|| title.replace("\x1e0\x1f", "")), body_nul.then(|| body.replace("\x1e0\x1f", "")),
-        "x\x1f".repeat(ordinary_pad),
-    ])?;
-    let literal_text = (!parts.is_empty()).then(|| {
-        parts
-            .iter()
-            .map(|(_, part)| *part)
-            .collect::<Vec<_>>()
-            .join("\x1f\x1e|\x1f")
-    });
-    index
-        .prepare_cached("INSERT INTO report_phrases(rowid,literals,padding) VALUES(?,?,?)")?
-        .execute(params![id, literal_text, "x\x1f".repeat(literal_pad)])?;
-    let mut insert = index.prepare_cached(
+         VALUES(?,?,?,?,?,?,?,?)",
+    )?;
+    let mut phrases =
+        index.prepare_cached("INSERT INTO report_phrases(rowid,literals,padding) VALUES(?,?,?)")?;
+    let mut insert_part = index.prepare_cached(
         "INSERT INTO literal_parts(fragment_id,ordinal,start,size,literal) VALUES(?,?,?,?,?)",
     )?;
-    for (i, (start, part)) in parts.into_iter().enumerate() {
-        insert.execute(params![
-            id,
-            i as i64,
-            start.map(|v| v as i64),
-            start.map(|_| part.len() as i64),
-            start.is_none().then_some(part)
+    for fragment in fragments {
+        let title = terms::encode(&fragment.title);
+        let body = terms::encode(&fragment.body);
+        let title_nul = fragment.title.as_bytes().contains(&0);
+        let body_nul = fragment.body.as_bytes().contains(&0);
+        let ordinary_pad = ordinary_padding(&fragment.title, &title, title_nul)
+            + ordinary_padding(&fragment.body, &body, body_nul);
+        let literals = fragment.literals.trim_matches(terms::BOUNDARY);
+        let separators = literals
+            .bytes()
+            .filter(|&b| b == terms::BOUNDARY as u8)
+            .count();
+        let literal_pad = literals.chars().count().saturating_sub(separators + 1);
+        let id = insert_fragment.insert(params![
+            kind,
+            key,
+            title,
+            body,
+            fragment.sources,
+            fragment.location.map(|v| v.to_string()),
+            ordinary_pad as i64,
+            literal_pad as i64
         ])?;
+        ordinary.execute(params![
+            id,
+            (!title_nul).then_some(&title),
+            (!body_nul).then_some(&body),
+            title_nul.then_some(&title),
+            body_nul.then_some(&body),
+            title_nul.then(|| title.replace("\x1e0\x1f", "")),
+            body_nul.then(|| body.replace("\x1e0\x1f", "")),
+            "x\x1f".repeat(ordinary_pad),
+        ])?;
+        let literal_text =
+            (!literals.is_empty()).then(|| literals.replace("\x1f\x1f", "\x1f\x1e|\x1f"));
+        phrases.execute(params![id, literal_text, "x\x1f".repeat(literal_pad)])?;
+
+        let range_body = if utf8 { body.as_str() } else { "" };
+        let mut cursor = 0;
+        for (i, part) in literals
+            .split("\x1f\x1f")
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            let start = range_body[cursor..]
+                .find(part)
+                .map(|n| cursor + n)
+                .or_else(|| range_body.find(part));
+            if let Some(start) = start {
+                cursor = start + part.len();
+            }
+            insert_part.execute(params![
+                id,
+                i as i64,
+                start.map(|v| v as i64),
+                start.map(|_| part.len() as i64),
+                start.is_none().then_some(part)
+            ])?;
+        }
     }
     Ok(())
 }

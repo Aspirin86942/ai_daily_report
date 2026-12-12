@@ -1,69 +1,52 @@
-use super::{
-    terms,
-    types::{index_error, SearchOptions},
-};
-use crate::{types::SearchKind, ReportError};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use super::{terms, types::SearchOptions};
+use crate::types::SearchKind;
+use rusqlite::{params, params_from_iter, Connection, Row};
 use serde_json::{json, Value};
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::cmp::Reverse;
 
 const SNIPPET_BATCH: usize = 8;
 
-struct Query<'a> {
-    text: &'a str,
-    short: bool,
+struct Query {
+    expression: String,
+    short: Option<String>,
     original: bool,
     phrase: bool,
-    single_batch: bool,
     snippet_db: Option<Connection>,
 }
 
-impl Query<'_> {
+impl Query {
     fn prepare_snippet(
         &mut self,
-        index: &Connection,
-        fragment: i64,
+        row: &Row<'_>,
         position: usize,
         title: &str,
         encoded_title: &str,
         encoded_body: &str,
     ) -> rusqlite::Result<Option<String>> {
-        let body = (self.short || self.original).then(|| terms::decode(encoded_body));
-        if self.short {
-            if let Some(hit) = body
-                .as_deref()
-                .and_then(|b| like_snippet(b, self.text))
-                .or_else(|| like_snippet(title, self.text))
-            {
-                return Ok(Some(hit));
-            }
+        if let Some(hit) = self.short.as_ref().and_then(|needle| {
+            like_snippet(encoded_body, needle).or_else(|| like_snippet(encoded_title, needle))
+        }) {
+            return Ok(Some(hit));
         }
         // Render only the winning rows. Native trigram snippet windows and the
         // original highlight offsets remain byte-compatible with v5.
         if self.snippet_db.is_none() {
             let db = Connection::open_in_memory()?;
-            if self.single_batch {
-                // This private in-memory table is discarded once the batch is rendered.
-                db.execute_batch("PRAGMA journal_mode=OFF; BEGIN")?;
-            }
-            db.execute_batch("CREATE VIRTUAL TABLE excerpt USING fts5(a,b,tokenize='trigram')")?;
-            if !self.single_batch {
-                db.execute_batch("SAVEPOINT snippet")?;
-            }
+            db.execute_batch(
+                "CREATE VIRTUAL TABLE excerpt USING fts5(a,b,tokenize='trigram');
+                 SAVEPOINT snippet",
+            )?;
             self.snippet_db = Some(db);
         }
         let db = self.snippet_db.as_ref().unwrap();
-        let literals;
+        let decoded;
         let (a, b) = if self.phrase {
-            let pieces: String = index.query_one(
-                "SELECT literals FROM phrase_content WHERE id=?",
-                [fragment],
-                |r| r.get(0),
-            )?;
-            literals = format!("\x1f{}\x1f", pieces.replace("\x1f\x1e|\x1f", "\x1f\x1f"));
-            (literals.as_str(), "")
+            let pieces = row.get_ref(7)?.as_str()?;
+            decoded = format!("\x1f{}\x1f", pieces.replace("\x1f\x1e|\x1f", "\x1f\x1f"));
+            (decoded.as_str(), "")
         } else if self.original {
-            (title, body.as_deref().unwrap_or_default())
+            decoded = terms::decode(encoded_body);
+            (title, decoded.as_str())
         } else {
             (encoded_title, encoded_body)
         };
@@ -72,18 +55,16 @@ impl Query<'_> {
         Ok(None)
     }
 
-    fn fill_snippets(&self, hits: &mut [Value]) -> rusqlite::Result<()> {
-        let pending = hits.iter().filter(|hit| hit["snippet"].is_null()).count();
+    fn fill_snippets(&self, hits: &mut [Value], pending: usize) -> rusqlite::Result<()> {
         if pending == 0 {
             return Ok(());
         }
         let db = self.snippet_db.as_ref().unwrap();
         let tokens = if self.original { 40 } else { 64 };
-        let expression = terms::expression(self.text, self.original, self.phrase);
         let mut select = db.prepare_cached(
             "SELECT rowid,snippet(excerpt,-1,'[',']','…',?) FROM excerpt WHERE excerpt MATCH ?",
         )?;
-        let mut rows = select.query(params![tokens, expression])?;
+        let mut rows = select.query(params![tokens, self.expression])?;
         let mut filled = 0;
         while let Some(row) = rows.next()? {
             let position = row.get::<_, u32>(0)? as usize;
@@ -98,10 +79,7 @@ impl Query<'_> {
         if filled != pending {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        if !self.single_batch {
-            db.execute_batch("ROLLBACK TO snippet")?;
-        }
-        Ok(())
+        db.execute_batch("ROLLBACK TO snippet")
     }
 }
 
@@ -111,36 +89,75 @@ pub(super) fn search(
     text: &str,
     index_rebuilt: bool,
     source_rows_read: u64,
-) -> Result<Value, ReportError> {
+) -> rusqlite::Result<Value> {
     let short = !args.phrase && text.chars().nth(2).is_none();
     let original =
         !args.phrase && !short && !text.contains(char::is_whitespace) && !text.contains('\0');
+    let (total, ids) = ranked_page(index, args, text, original)?;
+    let mut query = Query {
+        expression: terms::expression(text, original, args.phrase),
+        short: short.then(|| terms::encode(text)),
+        original,
+        phrase: args.phrase,
+        snippet_db: None,
+    };
+    let results = query.results(index, &ids)?;
+    let mut output = json!({
+        "query": text, "total": total, "index_rebuilt": index_rebuilt,
+        "source_rows_read": source_rows_read
+    });
+    output["results"] = Value::Array(results);
+    Ok(output)
+}
+
+fn ranked_page(
+    index: &Connection,
+    args: &SearchOptions<'_>,
+    text: &str,
+    original: bool,
+) -> rusqlite::Result<(i64, Vec<i64>)> {
     let (table, ranking) = if args.phrase {
         ("report_phrases", "bm25(report_phrases,1,0)")
     } else {
         ("report_search", "bm25(report_search,4,1,4,1,4,1,0)")
     };
-    let mut parameters: Vec<SqlValue> =
-        vec![terms::compact_expression(text, original, args.phrase).into()];
-    let mut filter = format!("{table} MATCH ?1");
-    let mut add_filter = |expression: &str, value: String| {
-        parameters.push(value.into());
-        filter.push_str(&format!(" AND {expression} ?{}", parameters.len()));
-    };
+    let mut parameters = Vec::new();
+    let mut filters = Vec::new();
+    let dated = args.from.is_some() || args.to.is_some();
     match args.kind {
-        SearchKind::Daily => add_filter("f.kind =", "daily".into()),
-        SearchKind::Weekly => add_filter("f.kind =", "weekly".into()),
-        SearchKind::Monthly => add_filter("f.kind =", "monthly".into()),
-        SearchKind::All => {}
+        SearchKind::All if !dated => {}
+        SearchKind::Daily | SearchKind::All => filters.push("f.kind='daily'".to_owned()),
+        _ if dated => return Ok((0, Vec::new())),
+        SearchKind::Weekly => filters.push("f.kind='weekly'".to_owned()),
+        SearchKind::Monthly => filters.push("f.kind='monthly'".to_owned()),
     }
-    if args.from.is_some() || args.to.is_some() {
-        add_filter("f.kind =", "daily".into());
+    for (op, date) in [(">=", args.from), ("<=", args.to)] {
+        if let Some(date) = date {
+            parameters.push(date.to_string());
+            filters.push(format!("f.report_key {op} ?{}", parameters.len()));
+        }
     }
-    if let Some(from) = args.from {
-        add_filter("f.report_key >=", from.to_string());
-    }
-    if let Some(to) = args.to {
-        add_filter("f.report_key <=", to.to_string());
+    let mut rowids = String::new();
+    if args.from.is_some() && args.to.is_some() {
+        const PROBE: i64 = 1024;
+        let range = format!(
+            "SELECT coalesce(min(id),1),coalesce(max(id),0),count(*) FROM (
+                 SELECT id FROM fragments f WHERE {} LIMIT {PROBE}
+             )",
+            filters.join(" AND ")
+        );
+        let (lo, hi, count): (i64, i64, i64) =
+            index.query_one(&range, params_from_iter(&parameters), |r| r.try_into())?;
+        if count == 0 {
+            return Ok((0, Vec::new()));
+        }
+        if count < PROBE {
+            if hi.checked_sub(lo) == Some(count - 1) {
+                filters.clear();
+                parameters.clear();
+            }
+            rowids = format!(" AND {table}.rowid BETWEEN {lo} AND {hi}");
+        }
     }
     if let Some(source) = args.source {
         let escaped = source
@@ -149,143 +166,108 @@ pub(super) fn search(
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
-        add_filter("(' ' || f.sources || ' ') LIKE", format!("% {escaped} %"));
-        filter.push_str(" ESCAPE '\\'");
+        parameters.push(format!("% {escaped} %"));
+        filters.push(format!(
+            "(' ' || f.sources || ' ') LIKE ?{} ESCAPE '\\'",
+            parameters.len()
+        ));
     }
-    let joined;
-    let matching = if parameters.len() == 1 {
-        table
+    let join = if filters.is_empty() {
+        String::new()
     } else {
-        let covering_index = if args.source.is_some() {
+        let covering = if args.source.is_some() {
             ""
         } else {
             "INDEXED BY fragment_order"
         };
-        joined = format!("{table} JOIN fragments f {covering_index} ON f.id={table}.rowid");
-        &joined
+        format!(" JOIN fragments f {covering} ON f.id={table}.rowid")
     };
-    let (total, ids) = ranked_ids(
-        index,
-        &format!("SELECT {table}.rowid,{ranking} FROM {matching} WHERE {filter}"),
-        &parameters,
-        args.limit.clamp(1, 500) as usize,
-    )
-    .map_err(index_error)?;
-    let mut get = index
-        .prepare("SELECT kind,report_key,title,body,sources,location FROM fragments WHERE id=?")
-        .map_err(index_error)?;
-    let mut query = Query {
-        text,
-        short,
-        original,
-        phrase: args.phrase,
-        single_batch: ids.len() <= SNIPPET_BATCH,
-        snippet_db: None,
-    };
-    let mut results = Vec::with_capacity(ids.len());
-    for batch in ids.chunks(SNIPPET_BATCH) {
-        let first = results.len();
-        for (position, id) in batch.iter().copied().enumerate() {
-            results.push(get.query_row([id], |r| {
-            let kind = r.get_ref(0)?.as_str()?;
-            let key = r.get_ref(1)?.as_str()?;
-            let encoded_title = r.get_ref(2)?.as_str()?;
-            let encoded_body = r.get_ref(3)?.as_str()?;
-            let title = terms::decode(encoded_title);
-            let snippet = query.prepare_snippet(index, id, position, &title, encoded_title, encoded_body)?;
-            let sources: Vec<_> = r.get_ref(4)?.as_str()?.split_whitespace().collect();
-            let mut hit = json!({
-                "kind": kind, "report_label": key, "report_date": (kind == "daily").then_some(key),
-                "title": title, "snippet": snippet, "sources": sources
-            });
-            if let Some(location) = r.get::<_, Option<String>>(5)? {
-                hit["location"] = serde_json::from_str(&location).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
-                })?;
-            }
-            Ok(hit)
-            }).map_err(index_error)?);
-        }
-        query
-            .fill_snippets(&mut results[first..])
-            .map_err(index_error)?;
-    }
-    Ok(
-        json!({"query":text,"total":total,"index_rebuilt":index_rebuilt,"source_rows_read":source_rows_read,"results":results}),
-    )
-}
-
-fn ranked_ids(
-    index: &Connection,
-    sql: &str,
-    parameters: &[SqlValue],
-    limit: usize,
-) -> rusqlite::Result<(usize, Vec<i64>)> {
-    let mut statement = index.prepare(sql)?;
-    let mut rows = statement.query(params_from_iter(parameters))?;
-    // SQLite's BINARY collation compares bytes in the database's encoding.
+    parameters.push(terms::compact_expression(text, original, args.phrase));
+    filters.push(format!("{table} MATCH ?{}", parameters.len()));
+    let mut stmt = index.prepare(&format!(
+        "SELECT {table}.rowid,{ranking} FROM {table}{join} WHERE {}{rowids}",
+        filters.join(" AND ")
+    ))?;
     let mut keys = index.prepare(
-        "SELECT kind!='daily',CAST(report_key AS BLOB)
-         FROM fragments INDEXED BY fragment_order WHERE id=?",
+        "SELECT kind!='daily',CAST(report_key AS BLOB) FROM fragments INDEXED BY fragment_order WHERE id=?"
     )?;
+    let mut rows = stmt.query(params_from_iter(&parameters))?;
+    let limit = args.limit.clamp(1, 500) as usize;
+    type Hit = (f64, bool, Reverse<Vec<u8>>, i64);
+    let order = |a: &Hit, b: &Hit| a.partial_cmp(b).expect("SQLite returns NaN as NULL");
+    let mut top = Vec::with_capacity(2 * limit);
+    let mut cutoff = f64::INFINITY;
     let mut total = 0;
-    let mut top = BinaryHeap::<RankedFragment>::with_capacity(limit + 1);
     while let Some(row) = rows.next()? {
         total += 1;
-        let score = row.get::<_, f64>(1)?;
-        // Skip metadata only for strictly worse scores. Ties can still win on report order.
-        if top.len() == limit && top.peek().is_some_and(|last| score > last.score) {
+        let score = row.get_ref(1)?.as_f64()?;
+        if score > cutoff {
             continue;
         }
-        let id = row.get::<_, i64>(0)?;
-        let Some((non_daily, report_key)) = keys
-            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?
-        else {
-            continue;
+        let id: i64 = row.get(0)?;
+        let (period, key) = keys.query_row([id], |r| r.try_into())?;
+        top.push((score, period, Reverse(key), id));
+        if top.len() == 2 * limit {
+            cutoff = top.select_nth_unstable_by(limit - 1, order).1 .0;
+            top.truncate(limit);
+        }
+    }
+    top.sort_unstable_by(order);
+    Ok((
+        total,
+        top.into_iter().take(limit).map(|hit| hit.3).collect(),
+    ))
+}
+
+impl Query {
+    fn results(&mut self, index: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Value>> {
+        let literals = if self.phrase {
+            ",(SELECT literals FROM phrase_content WHERE id=f.id)"
+        } else {
+            ""
         };
-        top.push(RankedFragment {
-            score,
-            non_daily,
-            report_key,
-            id,
-        });
-        if top.len() > limit {
-            top.pop();
+        let mut get = index.prepare(&format!(
+            "SELECT f.kind,f.report_key,f.title,f.body,f.sources,f.location,page.key{literals}
+             FROM json_each(?1) page CROSS JOIN fragments f ON f.id=page.value"
+        ))?;
+        let mut rows = get.query([json!(ids).to_string()])?;
+        let mut results = vec![Value::Null; ids.len()];
+        for batch in ids.chunks(SNIPPET_BATCH) {
+            let mut pending = 0;
+            for _ in batch {
+                let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                let position = row.get::<_, u32>(6)? as usize;
+                let hit = self.hit(row, position)?;
+                pending += usize::from(hit["snippet"].is_null());
+                results[position] = hit;
+            }
+            self.fill_snippets(&mut results, pending)?;
         }
+        Ok(results)
     }
-    let ids = top
-        .into_sorted_vec()
-        .into_iter()
-        .map(|hit| hit.id)
-        .collect();
-    Ok((total, ids))
-}
 
-#[derive(PartialEq)]
-struct RankedFragment {
-    score: f64,
-    non_daily: bool,
-    report_key: Vec<u8>,
-    id: i64,
-}
-
-impl Eq for RankedFragment {}
-
-impl PartialOrd for RankedFragment {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for RankedFragment {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .partial_cmp(&other.score)
-            .expect("SQLite returns NaN as NULL")
-            .then(self.non_daily.cmp(&other.non_daily))
-            .then(other.report_key.cmp(&self.report_key))
-            .then(self.id.cmp(&other.id))
+    fn hit(&mut self, row: &Row<'_>, position: usize) -> rusqlite::Result<Value> {
+        let kind = row.get_ref(0)?.as_str()?;
+        let key = row.get_ref(1)?.as_str()?;
+        let encoded_title = row.get_ref(2)?.as_str()?;
+        let encoded_body = row.get_ref(3)?.as_str()?;
+        let title = terms::decode(encoded_title);
+        let snippet = self.prepare_snippet(row, position, &title, encoded_title, encoded_body)?;
+        let sources: Vec<_> = row.get_ref(4)?.as_str()?.split_whitespace().collect();
+        let mut hit = json!({
+            "kind": kind, "report_label": key, "report_date": (kind == "daily").then_some(key),
+            "title": title, "snippet": snippet, "sources": sources
+        });
+        if let Some(location) = row.get_ref(5)?.as_str_or_null()? {
+            hit["location"] = serde_json::from_str(location).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+        }
+        Ok(hit)
     }
 }
 
@@ -298,21 +280,29 @@ fn like_snippet(text: &str, query: &str) -> Option<String> {
         text.find(query)
     }?;
     let end = start + query.len();
-    let left = text[..start]
-        .char_indices()
-        .rev()
-        .nth(39)
-        .map_or(0, |(i, _)| i);
-    let right = text[end..]
-        .char_indices()
-        .nth(40)
-        .map_or(text.len(), |(i, _)| end + i);
-    Some(format!(
+    const CONTEXT: usize = 40;
+    let left = if start <= 2 * CONTEXT {
+        0
+    } else {
+        text[..start]
+            .rmatch_indices(terms::BOUNDARY)
+            .nth(CONTEXT - 1)
+            .map_or(0, |(i, _)| i)
+    };
+    let right = if text.len() - end <= 2 * CONTEXT {
+        text.len()
+    } else {
+        text[end..]
+            .match_indices(terms::BOUNDARY)
+            .nth(CONTEXT - 1)
+            .map_or(text.len(), |(i, _)| end + i + 1)
+    };
+    Some(terms::decode(&format!(
         "{}{}[{}]{}{}",
         if left > 0 { "…" } else { "" },
         &text[left..start],
         &text[start..end],
         &text[end..right],
         if right < text.len() { "…" } else { "" },
-    ))
+    )))
 }

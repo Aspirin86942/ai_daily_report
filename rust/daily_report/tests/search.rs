@@ -364,6 +364,101 @@ fn snippets_follow_rank_order_across_batches() {
 }
 
 #[test]
+fn date_bounds_still_filter_interleaved_replacements_and_preserve_ranked_pages() {
+    let fixture = Fixture::managed();
+    let db = fixture.database();
+    for day in 1..=4 {
+        Fixture::managed_daily(&db, &format!("2026-10-{day:02}"), "初始记录");
+    }
+    fixture.execute(&reindex());
+    for day in [1, 4, 3] {
+        let items: Vec<_> = (0..13)
+            .map(|i| {
+                json!({
+                    "text":format!("审批 记录 {day}-{i:02}"),
+                    "source_ids":[if i % 2 == 0 { "left" } else { "right" }]
+                })
+            })
+            .collect();
+        let raw = json!({
+            "sources":["left","right"], "content":{"matters":items}
+        });
+        db.execute(
+            "UPDATE daily_reports SET raw_json=? WHERE date=?",
+            params![raw.to_string(), format!("2026-10-{day:02}")],
+        )
+        .unwrap();
+        fixture.execute(&arguments("审批"));
+    }
+    let mut args = SearchArgs {
+        from: Some("2026-10-01".parse().unwrap()),
+        to: Some("2026-10-03".parse().unwrap()),
+        source: Some("s001".into()),
+        limit: 500,
+        ..arguments("审批 记录")
+    };
+    for phrase in [false, true] {
+        args.phrase = phrase;
+        let all = fixture.execute(&args);
+        let hits = all["results"].as_array().unwrap();
+        assert_eq!(all["total"], 14);
+        for (i, hit) in hits.iter().enumerate() {
+            let day = if i < 7 { 3 } else { 1 };
+            assert_eq!(hit["report_date"], format!("2026-10-{day:02}"));
+            assert!(hit["snippet"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{day}-{:02}", i % 7 * 2)));
+        }
+        for limit in [0, 1, 7, 8, 9, 14, 15, 501] {
+            args.limit = limit;
+            let page = fixture.execute(&args);
+            assert_eq!(page["total"], 14);
+            assert_eq!(
+                page["results"].as_array().unwrap(),
+                &hits[..limit.clamp(1, 14) as usize]
+            );
+            assert_eq!(page["source_rows_read"], 0);
+        }
+    }
+    args.from = Some("2026-10-04".parse().unwrap());
+    assert_eq!(fixture.execute(&args)["total"], 0);
+}
+
+#[test]
+fn large_date_filters_count_past_the_page_and_reach_the_last_fragment() {
+    let fixture = Fixture::managed();
+    let date = "2026-10-15";
+    let db = fixture.database();
+    Fixture::managed_daily(&db, date, "seed");
+    let mut items = vec!["共同记录"; 4096];
+    items.push("共同记录尾部唯一");
+    db.execute(
+        "UPDATE daily_reports SET raw_json=? WHERE date=?",
+        params![json!({"overview": items}).to_string(), date],
+    )
+    .unwrap();
+    let mut args = SearchArgs {
+        from: Some(date.parse().unwrap()),
+        to: Some(date.parse().unwrap()),
+        limit: u32::MAX,
+        ..arguments("共同")
+    };
+    let all = fixture.execute(&args);
+    assert_eq!(all["total"], 4097);
+    assert_eq!(all["results"].as_array().unwrap().len(), 500);
+    args.query = Some("尾部唯一".into());
+    args.phrase = true;
+    let tail = fixture.execute(&args);
+    assert_eq!(tail["total"], 1);
+    assert_eq!(tail["source_rows_read"], 0);
+    assert!(tail["results"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("[尾部唯一]"));
+}
+
+#[test]
 fn ranking_keeps_report_order_at_a_tied_cutoff() {
     let fixture = Fixture::new();
     let body = "before ranktoken after";
@@ -621,6 +716,255 @@ fn large_legacy_reports_keep_searchable_sections_and_source_labels() {
     let mut phrase = arguments("quarterly  budget.xlsx");
     phrase.phrase = true;
     assert_eq!(fixture.execute(&phrase)["total"], 1);
+}
+
+#[test]
+fn large_legacy_projection_refreshes_unmanaged_indexes_once() {
+    let date = "2026-10-13";
+    let raw = json!({"overview":["旧包漏项"],"extra":"x".repeat(8 * 1024 * 1024)}).to_string();
+    for mode in ["WAL", "DELETE"] {
+        let fixture = Fixture::new();
+        let db = fixture.database();
+        db.pragma_update(None, "journal_mode", mode).unwrap();
+        fixture.put("daily", date, json!({}));
+        fixture.execute(&reindex());
+        fixture.put_raw("daily", date, &raw, "fixed");
+        fixture
+            .index()
+            .execute(
+                "UPDATE indexed_reports SET raw_sha256=?",
+                [ai_daily_report::infra::json::digest(raw.as_bytes())],
+            )
+            .unwrap();
+        let query = arguments("旧包漏项");
+        assert_eq!(fixture.execute(&query)["total"], 1, "{mode}");
+        let warm = fixture.execute(&query);
+        assert_eq!(warm["index_rebuilt"], false);
+        assert_eq!(
+            warm["source_rows_read"],
+            u64::from(mode == "WAL" || !cfg!(windows))
+        );
+    }
+}
+
+#[test]
+fn large_legacy_projection_repairs_v7_without_changing_unrelated_fragments() {
+    let fixture = Fixture::managed();
+    let db = fixture.database();
+    db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    let big = "2026-10-13";
+    let small = "2026-10-14";
+    let raw = json!({
+        "schema_version":2,
+        "sources":[{"source_id":"src","relative_path":"legacy  source.md"}],
+        "summary_items":[{"text":"oldsummary","source_ids":["src"]}],
+        "verification_items":["oldcheck"],
+        "overview":["oldoverview"],
+        "matters":["oldmatters"],
+        "pending":["oldpending"],
+        "work_summary":"unchanged",
+        "metadata":"x".repeat(8 * 1024 * 1024)
+    })
+    .to_string();
+    Fixture::managed_daily(&db, big, "unchanged");
+    Fixture::managed_daily(&db, small, "stable");
+    fixture.execute(&reindex());
+    let index = fixture.index();
+    let other_id = || {
+        index
+            .query_one(
+                "SELECT id FROM fragments WHERE report_key=?",
+                [small],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let stable_id = other_id();
+    db.execute(
+        "UPDATE daily_reports SET raw_json=? WHERE date=?",
+        params![raw, big],
+    )
+    .unwrap();
+    let revision: String = db
+        .query_one(
+            "SELECT d.value||':'||r.value||':'||schema_version
+         FROM report_metadata d, report_metadata r, pragma_schema_version
+         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    index
+        .execute(
+            "UPDATE index_meta SET value=? WHERE key='source_revision'",
+            [revision],
+        )
+        .unwrap();
+    index
+        .execute(
+            "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments)
+             VALUES ('daily',?2,?1,1)
+             ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256",
+            params![ai_daily_report::infra::json::digest(raw.as_bytes()), big],
+        )
+        .unwrap();
+    let repaired = fixture.execute(&arguments("oldsummary"));
+    assert_eq!(repaired["total"], 1);
+    assert_eq!(repaired["index_rebuilt"], true);
+    assert_eq!(repaired["results"][0]["sources"], json!(["S001"]));
+    assert_eq!(other_id(), stable_id);
+    for term in [
+        "oldsummary",
+        "oldcheck",
+        "oldoverview",
+        "oldmatters",
+        "oldpending",
+        "unchanged",
+    ] {
+        let hit = fixture.execute(&SearchArgs {
+            phrase: true,
+            ..arguments(term)
+        });
+        assert_eq!(hit["total"], 1, "{term}");
+        assert_eq!(hit["index_rebuilt"], false);
+        assert_eq!(hit["source_rows_read"], 0);
+    }
+    assert_eq!(fixture.execute(&reindex())["indexed_fragments"], 7);
+}
+
+#[test]
+fn v7_search_never_writes_through_a_hard_link_to_the_source() {
+    let f = Fixture::managed();
+    Fixture::managed_daily(&f.database(), "2026-10-01", "needle");
+    let source = f.config.reports_db_path();
+    fs::hard_link(&source, f.config.search_db_path()).unwrap();
+    let original = fs::read(&source).unwrap();
+    for args in [arguments("needle"), reindex()] {
+        let result = search::execute(&f.config, &args);
+        assert!(fs::read(&source).unwrap() == original);
+        assert_eq!(result.unwrap_err().code, "SEARCH_INDEX_ERROR");
+    }
+}
+
+#[test]
+fn v7_search_rejects_a_business_database_at_the_index_path_before_compaction() {
+    let f = Fixture::managed();
+    let path = f.config.search_db_path();
+    fs::copy(f.config.reports_db_path(), &path).unwrap();
+    let before = fs::read(&path).unwrap();
+    for args in [arguments("needle"), reindex()] {
+        let err = search::execute(&f.config, &args).unwrap_err();
+        assert_eq!(err.code, "SEARCH_INDEX_ERROR");
+        assert!(fs::read(&path).unwrap() == before);
+    }
+}
+
+#[test]
+fn v7_search_reuses_an_ordinary_read_only_index_in_both_directions() {
+    let f = Fixture::managed();
+    let db = f.database();
+    db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    Fixture::managed_daily(&db, "2026-10-01", "needle");
+    f.execute(&reindex());
+    let revision: String = db.query_one(
+        "SELECT d.value||':'||r.value||':'||schema_version FROM report_metadata d, report_metadata r, pragma_schema_version
+         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",[], |r| r.get(0)).unwrap();
+    let created = f.meta()["source_revision"].clone();
+    f.index()
+        .execute(
+            "UPDATE index_meta SET value=? WHERE key='source_revision'",
+            [&revision],
+        )
+        .unwrap();
+    let path = f.config.search_db_path();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut ro = original.clone();
+    ro.set_readonly(true);
+    fs::set_permissions(&path, ro).unwrap();
+    let result = search::execute(&f.config, &arguments("needle"));
+    fs::set_permissions(&path, original).unwrap();
+    let result = result.unwrap();
+    assert_eq!(result["source_rows_read"], 0);
+    assert_eq!(result["total"], 1);
+    assert_eq!(created, revision);
+}
+
+#[cfg(windows)]
+#[test]
+fn v7_search_weekly_only_index_is_still_reusable() {
+    let f = Fixture::new();
+    f.database()
+        .execute_batch("DROP TABLE daily_reports")
+        .unwrap();
+    f.put("weekly", "2026-W40", json!({"completed_work":"needle"}));
+    let q = arguments("needle");
+    assert_eq!(f.execute(&q)["total"], 1);
+    assert_eq!(f.execute(&q)["source_rows_read"], 0);
+}
+
+#[test]
+fn v7_search_discards_unregistered_text_on_replacement_and_deletion() {
+    let f = Fixture::managed();
+    let db = f.database();
+    let date = "2026-10-01";
+    Fixture::managed_daily(&db, date, "obsolete");
+    f.execute(&reindex());
+    let index = f.index();
+    index.execute("DELETE FROM indexed_reports", []).unwrap();
+    Fixture::managed_daily(&db, date, "corrected");
+    assert_eq!(f.execute(&arguments("obsolete"))["total"], 0);
+    assert_eq!(f.execute(&arguments("corrected"))["total"], 1);
+    index.execute("DELETE FROM indexed_reports", []).unwrap();
+    db.execute("DELETE FROM daily_reports", []).unwrap();
+    assert_eq!(f.execute(&arguments("corrected"))["total"], 0);
+    assert_eq!(
+        f.execute(&SearchArgs {
+            phrase: true,
+            ..arguments("corrected")
+        })["total"],
+        0
+    );
+}
+
+#[test]
+fn v7_search_recovers_missing_search_rows_and_date_indexes() {
+    let f = Fixture::managed();
+    let date = "2026-10-01";
+    Fixture::managed_daily(&f.database(), date, "needle");
+    let q = SearchArgs {
+        from: Some(date.parse().unwrap()),
+        to: Some(date.parse().unwrap()),
+        ..arguments("needle")
+    };
+    f.execute(&reindex());
+    let index = f.index();
+    for name in ["fragment_report", "fragment_order"] {
+        index.execute_batch(&format!("DROP INDEX {name}")).unwrap();
+        assert_eq!(f.execute(&q)["total"], 1);
+        f.execute(&reindex());
+        assert!(index
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?")
+            .unwrap()
+            .exists([name])
+            .unwrap());
+    }
+    for sql in [
+        "DELETE FROM fragments",
+        "INSERT INTO report_search(report_search) VALUES('delete-all')",
+        "INSERT INTO report_phrases(report_phrases) VALUES('delete-all')",
+    ] {
+        index.execute_batch(sql).unwrap();
+        let hit = f.execute(&arguments("needle"));
+        assert_eq!(hit["total"], 1);
+        assert_eq!(hit["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            f.execute(&SearchArgs {
+                phrase: true,
+                ..arguments("needle")
+            })["total"],
+            1
+        );
+    }
 }
 
 #[test]
@@ -929,6 +1273,75 @@ fn like_snippets_use_unicode_context_and_fragments_are_bounded() {
     assert_eq!(body.chars().count(), 4000);
     assert!(body.ends_with("…[已截断]"));
     assert!(!body.contains(['\n', '\t']));
+}
+
+#[test]
+fn short_windows_count_decoded_scalars_and_keep_the_original_case() {
+    let fixture = Fixture::new();
+    let context = "🙂\x1e\x1f\0".repeat(10);
+    for (date, text) in [
+        ("2026-10-01", format!("{context}aB{context}")),
+        ("2026-10-02", format!("前{context}aB{context}后")),
+    ] {
+        fixture.put("daily", date, json!({"work_summary": text}));
+    }
+    let hits = fixture.execute(&arguments("Ab"));
+    assert_eq!(hits["total"], 2);
+    for hit in hits["results"].as_array().unwrap() {
+        let marker = if hit["report_date"] == "2026-10-01" {
+            ""
+        } else {
+            "…"
+        };
+        assert_eq!(
+            hit["snippet"],
+            format!("{marker}{context}[aB]{context}{marker}")
+        );
+    }
+    for text in ["\x1e", "\x1f", "\0", "🙂\x1e", "\x1f\0"] {
+        let hits = fixture.execute(&arguments(text));
+        assert_eq!(hits["total"], 2);
+        assert!(hits["results"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("[{text}]")));
+    }
+}
+
+#[test]
+fn source_validation_precedes_index_write_errors_during_rebuild() {
+    let fixture = Fixture::sample();
+    fixture.execute(&reindex());
+    let meta = fixture.meta();
+    fixture
+        .database()
+        .execute_batch("UPDATE weekly_reports SET updated_at=CAST(x'ff' AS TEXT)")
+        .unwrap();
+    fixture
+        .index()
+        .execute_batch(
+            "CREATE TRIGGER reject_insert BEFORE INSERT ON indexed_reports
+         BEGIN SELECT RAISE(ABORT,'refuse index write'); END",
+        )
+        .unwrap();
+    assert_eq!(
+        search::execute(&fixture.config, &reindex())
+            .unwrap_err()
+            .code,
+        "SEARCH_DB_ERROR"
+    );
+    assert_eq!(fixture.meta(), meta);
+    fixture
+        .database()
+        .execute_batch("UPDATE weekly_reports SET updated_at='2026-10-18'")
+        .unwrap();
+    assert_eq!(
+        search::execute(&fixture.config, &reindex())
+            .unwrap_err()
+            .code,
+        "SEARCH_INDEX_ERROR"
+    );
+    assert_eq!(fixture.meta(), meta);
 }
 
 #[test]

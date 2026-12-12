@@ -1,7 +1,7 @@
 // FTS5's trigram tokenizer needs three Unicode scalars. Framing each scalar with
 // a shared boundary makes even one character a searchable trigram. A quoted word
 // still matches a contiguous substring, with SQLite's original Unicode folding.
-const BOUNDARY: char = '\u{1f}';
+pub(super) const BOUNDARY: char = '\u{1f}';
 const ESCAPE: char = '\u{1e}';
 
 pub(super) fn encode(text: &str) -> String {
@@ -62,7 +62,7 @@ pub(super) fn compact_expression(query: &str, original: bool, phrase: bool) -> S
 }
 
 pub(super) fn decode(snippet: &str) -> String {
-    let mut text = String::new();
+    let mut text = String::with_capacity(snippet.len());
     let mut chars = snippet.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {

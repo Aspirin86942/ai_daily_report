@@ -4,9 +4,19 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::fmt;
 
+pub(super) const LARGE_DAILY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DAILY_PROJECTION: &str = ":daily2";
+pub(super) const DAILY_SECTIONS: &[(&str, &str)] = &[
+    ("overview", "概览"),
+    ("matters", "事项"),
+    ("pending", "待确认"),
+    ("summary_items", "概览"),
+    ("verification_items", "待确认"),
+];
+
 pub(super) fn read(raw: &str, daily: bool) -> Result<Value, ReportError> {
     // Large legacy daily reports need only the displayed sections and source labels.
-    let fields = if daily && raw.len() >= 8 * 1024 * 1024 {
+    let fields = if daily && raw.len() >= LARGE_DAILY_BYTES {
         Fields::Daily
     } else {
         Fields::All
@@ -109,6 +119,9 @@ impl<'de> Visitor<'de> for Fields {
         while let Some(key) = map.next_key::<String>()? {
             let field = match (self, key.as_str()) {
                 (Self::Daily, "sources") => Self::Sources,
+                (Self::Daily, name) if DAILY_SECTIONS.iter().any(|&(field, _)| field == name) => {
+                    Self::All
+                }
                 (
                     Self::Daily,
                     "schema_version" | "content" | "completed_work" | "work_summary" | "next_plan",

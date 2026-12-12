@@ -1,7 +1,43 @@
+use super::report_json::{DAILY_PROJECTION, LARGE_DAILY_BYTES};
 use crate::store::queries::managed_search_revision;
 use rusqlite::Transaction;
 
 pub(super) fn read(snapshot: &Transaction<'_>) -> Option<String> {
+    let mut revision = source_revision(snapshot)?;
+    if has_large_daily(snapshot).ok()? {
+        revision.push_str(DAILY_PROJECTION);
+    }
+    Some(revision)
+}
+
+fn has_large_daily(snapshot: &Transaction<'_>) -> rusqlite::Result<bool> {
+    if !snapshot
+        .prepare("SELECT 1 FROM pragma_table_info('daily_reports') WHERE name='raw_json'")?
+        .exists([])?
+    {
+        return Ok(false);
+    }
+    if snapshot.pragma_query_value(None, "encoding", |row| {
+        Ok(row.get_ref(0)?.as_str()? == "UTF-8")
+    })? {
+        return snapshot.query_one(
+            "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE octet_length(raw_json)>=?)",
+            [LARGE_DAILY_BYTES as i64],
+            |row| row.get(0),
+        );
+    }
+    let mut select =
+        snapshot.prepare("SELECT raw_json FROM daily_reports WHERE octet_length(raw_json)>=?")?;
+    let mut rows = select.query([(LARGE_DAILY_BYTES * 2 / 3) as i64])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(0)?.as_str()?.len() >= LARGE_DAILY_BYTES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn source_revision(snapshot: &Transaction<'_>) -> Option<String> {
     if let Ok(Some(revision)) = managed_search_revision(snapshot) {
         return Some(revision);
     }
@@ -15,19 +51,6 @@ pub(super) fn read(snapshot: &Transaction<'_>) -> Option<String> {
         }
     }
     None
-}
-
-pub(super) fn matches(snapshot: &Transaction<'_>, cached: &str) -> bool {
-    #[cfg(windows)]
-    if cached.starts_with("rollback:") {
-        // Lock the snapshot with the schema cookie. The locked file header below
-        // must still identify rollback mode and match the cached file revision.
-        return snapshot
-            .query_one("PRAGMA main.schema_version", [], |row| row.get::<_, i64>(0))
-            .is_ok()
-            && rollback(snapshot).as_deref() == Some(cached);
-    }
-    managed_search_revision(snapshot).ok().flatten().as_deref() == Some(cached)
 }
 
 // Unmarked Windows databases can still prove a rollback-journal snapshot. Use the

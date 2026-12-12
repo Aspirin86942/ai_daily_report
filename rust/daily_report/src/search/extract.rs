@@ -190,13 +190,7 @@ fn split_fragments(report: &Value, kind: &str, key: &str) -> Vec<Fragment> {
     } else {
         let content = report.get("content").filter(|value| value.is_object());
         let body = content.unwrap_or(report);
-        for (field, title) in [
-            ("overview", "概览"),
-            ("matters", "事项"),
-            ("pending", "待确认"),
-            ("summary_items", "概览"),
-            ("verification_items", "待确认"),
-        ] {
+        for &(field, title) in report_json::DAILY_SECTIONS {
             sources.extract_items(&mut result, &body[field], title);
         }
         if content.is_none() {

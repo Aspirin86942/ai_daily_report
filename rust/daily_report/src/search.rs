@@ -18,44 +18,60 @@ use crate::{
         json::digest,
         sqlite::{check_db_path, open_read_only_nolock, open_read_write_index},
     },
-    store::{ReportTable, REPORT_TABLES},
+    store::REPORT_TABLES,
     ReportError,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-struct SourceState {
-    tables: Vec<&'static ReportTable>,
-    metadata: BTreeMap<String, String>,
-    count: i64,
-}
-
-fn open_reports(path: &Path) -> Result<Connection, ReportError> {
-    check_db_path(path, SEARCH_DB_ERROR)?;
-    open_read_only_nolock(path).map_err(source_error)
+fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
+    let index = open_read_write_index(path, SEARCH_INDEX_ERROR, index_error)?;
+    let identity = |file| {
+        daily_parsers::discovery::file_identity_sha256(&file)
+            .ok_or_else(|| index_error("无法核对数据库文件身份"))
+    };
+    let source = identity(std::fs::File::open(reports).map_err(source_error)?)?;
+    if identity(std::fs::File::open(path).map_err(index_error)?)? == source {
+        return Err(index_error("检索索引与报告库指向同一文件"));
+    }
+    index
+        .busy_timeout(Duration::from_secs(30))
+        .map_err(index_error)?;
+    if index.query_one(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('daily_reports','weekly_reports','monthly_reports','report_runs'))",
+        [], |row| row.get::<_, bool>(0)
+    ).map_err(index_error)? {
+        return Err(index_error("检索索引包含报告业务表"));
+    }
+    index
+        .execute_batch("PRAGMA mmap_size=134217728; PRAGMA synchronous=NORMAL")
+        .map_err(index_error)?;
+    storage::enable_compaction(&index).map_err(index_error)?;
+    Ok(index)
 }
 
 fn cached_revision(index: &Connection) -> rusqlite::Result<Option<String>> {
-    let revision = index
+    if !index.table_exists(Some("main"), "index_meta")? {
+        return Ok(None);
+    }
+    index
         .query_row(
             "SELECT r.value FROM index_meta r, index_meta s
-         WHERE r.key='source_revision' AND s.key='schema_version' AND s.value=?",
+             WHERE r.key='source_revision' AND s.key='schema_version' AND s.value=?",
             [INDEX_VERSION],
             |row| row.get(0),
         )
-        .optional();
-    if revision.is_err() {
-        let initialized: bool = index.query_one(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='index_meta' AND type='table')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !initialized {
-            return Ok(None);
-        }
-    }
-    revision
+        .optional()
+}
+
+fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    index.execute_batch(
+        "CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )?;
+    let mut stmt = index.prepare("SELECT key, value FROM index_meta")?;
+    let rows = stmt.query_map([], |row| row.try_into())?;
+    rows.collect()
 }
 
 pub fn execute(
@@ -79,79 +95,55 @@ pub fn execute(
             "报告库不存在，请先生成报告或检查配置中的数据库目录",
         ));
     }
-    let mut index =
-        open_read_write_index(&config.search_db_path(), SEARCH_INDEX_ERROR, index_error)?;
-    index
-        .busy_timeout(Duration::from_secs(30))
-        .map_err(index_error)?;
-    index
-        .execute_batch("PRAGMA mmap_size=134217728")
-        .map_err(index_error)?;
-    if !args.reindex {
+    let index_path = config.search_db_path();
+    if !args.reindex && index_path.try_exists().map_err(index_error)? {
+        check_db_path(&index_path, SEARCH_INDEX_ERROR)?;
+        let mut index = open_read_only_nolock(&index_path).map_err(index_error)?;
+        index
+            .execute_batch("PRAGMA busy_timeout=30000; PRAGMA mmap_size=134217728")
+            .map_err(index_error)?;
         let reader = index.transaction().map_err(index_error)?;
         if let Some(cached) = cached_revision(&reader).map_err(index_error)? {
-            let mut reports = open_reports(&report_path)?;
+            let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
             let snapshot = reports.transaction().map_err(source_error)?;
-            if revision::matches(&snapshot, &cached) {
+            if revision::read(&snapshot).as_ref() == Some(&cached)
+                && storage::intact(&reader).map_err(index_error)?
+            {
                 drop(snapshot);
-                return query::search(&reader, &args, query, false, 0);
+                return query::search(&reader, &args, query, false, 0).map_err(index_error);
             }
         }
     }
-    index
-        .execute_batch("PRAGMA synchronous=NORMAL")
-        .map_err(index_error)?;
-    storage::enable_compaction(&index).map_err(index_error)?;
+    let mut index = open_writer(&index_path, &report_path)?;
     let transaction = index
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(index_error)?;
-    transaction
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-        )
-        .map_err(index_error)?;
-    let metadata: BTreeMap<String, String> = transaction
-        .prepare("SELECT key, value FROM index_meta")
-        .map_err(index_error)?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(index_error)?
-        .collect::<Result<_, _>>()
-        .map_err(index_error)?;
-    let upgrade = metadata.get("schema_version").map(String::as_str) != Some(INDEX_VERSION);
-    if upgrade {
-        storage::initialize(&transaction)?;
-    }
+    let metadata = index_metadata(&transaction).map_err(index_error)?;
+    let force = args.reindex
+        || metadata.get("schema_version").map(String::as_str) != Some(INDEX_VERSION)
+        || !storage::intact(&transaction).map_err(index_error)?;
     // Serialize index writers before opening the source. All source reads, including the
     // revision, then see the same committed snapshot (also in WAL mode).
-    let mut reports = open_reports(&report_path)?;
+    check_db_path(&report_path, SEARCH_DB_ERROR)?;
+    let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
     let snapshot = reports.transaction().map_err(source_error)?;
     let revision = revision::read(&snapshot);
-    let force = args.reindex || upgrade;
-    let summary = if !force
-        && revision
-            .as_ref()
-            .is_some_and(|v| metadata.get("source_revision") == Some(v))
-    {
+    let same_revision = revision.as_ref() == metadata.get("source_revision");
+    let summary = if !force && same_revision && revision.is_some() {
         json!({"index_rebuilt": false, "source_rows_read": 0})
     } else {
-        let state = source_state(&snapshot)?;
-        let metadata_changed = state
-            .metadata
-            .iter()
-            .any(|(k, v)| metadata.get(k) != Some(v));
-        let summary = refresh(&snapshot, &transaction, &state, force, metadata_changed)?;
-        if revision.as_ref() != metadata.get("source_revision") {
-            transaction
-                .execute("DELETE FROM index_meta WHERE key='source_revision'", [])
-                .map_err(index_error)?;
-            if let Some(revision) = revision {
-                transaction
-                    .execute(
-                        "INSERT INTO index_meta(key,value) VALUES ('source_revision',?)",
-                        [revision],
-                    )
-                    .map_err(index_error)?;
+        let summary = refresh(&snapshot, &transaction, &metadata, force)?;
+        if !same_revision {
+            match revision {
+                Some(r) => transaction.execute(
+                    "INSERT OR REPLACE INTO index_meta(key,value) VALUES ('source_revision',?)",
+                    [r],
+                ),
+                None => {
+                    transaction.execute("DELETE FROM index_meta WHERE key='source_revision'", [])
+                }
             }
+            .map_err(index_error)?;
         }
         summary
     };
@@ -165,47 +157,33 @@ pub fn execute(
             query,
             summary["index_rebuilt"] == true,
             summary["source_rows_read"].as_u64().unwrap_or_default(),
-        )?
+        )
+        .map_err(index_error)?
     };
     transaction.commit().map_err(index_error)?;
     Ok(result)
 }
 
-fn source_state(reports: &Transaction<'_>) -> Result<SourceState, ReportError> {
+fn refresh(
+    reports: &Transaction<'_>,
+    index: &Connection,
+    metadata: &BTreeMap<String, String>,
+    force: bool,
+) -> Result<Value, ReportError> {
     let mut tables = Vec::new();
     let mut signature = Vec::new();
     let mut count = 0;
     let mut latest: Option<String> = None;
     for table in REPORT_TABLES {
-        let Some((rows, updated_at)) = table.search_stats(reports).map_err(source_error)? else {
-            continue;
-        };
-        count += rows;
-        latest = latest.max(updated_at.clone());
-        signature.push((table.name, rows, updated_at));
-        tables.push(table);
+        if let Some((rows, updated_at)) = table.search_stats(reports).map_err(source_error)? {
+            count += rows;
+            latest = latest.max(updated_at.clone());
+            signature.push((table.name, rows, updated_at));
+            tables.push(table);
+        }
     }
-    Ok(SourceState {
-        tables,
-        count,
-        metadata: BTreeMap::from([
-            ("schema_version".into(), INDEX_VERSION.into()),
-            ("source_count".into(), count.to_string()),
-            ("source_max_updated_at".into(), latest.unwrap_or_default()),
-            ("source_tables".into(), json!(signature).to_string()),
-        ]),
-    })
-}
-
-fn refresh(
-    reports: &Transaction<'_>,
-    index: &Connection,
-    state: &SourceState,
-    force: bool,
-    metadata_changed: bool,
-) -> Result<Value, ReportError> {
     if force {
-        storage::clear(index).map_err(index_error)?;
+        storage::initialize(index)?;
     }
     let mut previous: BTreeMap<(String, String), String> = index
         .prepare("SELECT kind, report_key, raw_sha256 FROM indexed_reports")
@@ -214,7 +192,7 @@ fn refresh(
         .map_err(index_error)?
         .collect::<Result<_, _>>()
         .map_err(index_error)?;
-    let mut changed = force || metadata_changed;
+    let mut changed = force;
     let mut source_rows_read = 0_u64;
     // SQLite stores BLOB slices in the database encoding. Rust offsets are UTF-8.
     let utf8 = index
@@ -222,7 +200,11 @@ fn refresh(
             Ok(row.get_ref(0)?.as_str()? == "UTF-8")
         })
         .map_err(index_error)?;
-    for table in &state.tables {
+    let mut update = index.prepare(
+        "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256,fragments=excluded.fragments"
+    ).map_err(index_error)?;
+    for table in tables {
         let mut select = table.select_report_json(reports).map_err(source_error)?;
         let mut rows = select.query([]).map_err(source_error)?;
         while let Some(row) = rows.next().map_err(source_error)? {
@@ -234,9 +216,12 @@ fn refresh(
                 .map_err(source_error)?
                 .unwrap_or("");
             source_rows_read += 1;
-            let sha = digest(raw.as_bytes());
+            let mut hash = digest(raw.as_bytes());
+            if table.kind == "daily" && raw.len() >= report_json::LARGE_DAILY_BYTES {
+                hash.push_str(report_json::DAILY_PROJECTION);
+            }
             let old = previous.remove(&(table.kind.to_owned(), key.clone()));
-            if old.as_ref() == Some(&sha) {
+            if old.as_ref() == Some(&hash) {
                 continue;
             }
             changed = true;
@@ -244,13 +229,12 @@ fn refresh(
                 storage::delete_report(index, table.kind, &key).map_err(index_error)?;
             }
             let fragments = extract::fragments(raw, table.kind, &key);
-            index.execute(
-                "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments) VALUES (?1,?2,?3,?4)
-                 ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256,fragments=excluded.fragments",
-                params![table.kind,key,sha,fragments.len() as i64],
-            ).map_err(index_error)?;
-            for fragment in fragments {
-                storage::insert(index, table.kind, &key, fragment, utf8).map_err(index_error)?;
+            update
+                .execute(params![table.kind, key, hash, fragments.len() as i64])
+                .map_err(index_error)?;
+            if !fragments.is_empty() {
+                storage::insert_report(index, table.kind, &key, fragments, utf8)
+                    .map_err(index_error)?;
             }
         }
     }
@@ -267,25 +251,32 @@ fn refresh(
     if force {
         storage::optimize(index).map_err(index_error)?;
     }
-    let (indexed_fragments,skipped_reports):(i64,i64) = index.query_row(
+    let (indexed_fragments, skipped_reports): (i64, i64) = index.query_one(
         "SELECT coalesce(sum(fragments),0),count(*) FILTER (WHERE fragments=0) FROM indexed_reports",
-        [], |r| Ok((r.get(0)?,r.get(1)?)),
+        [],
+        |row| row.try_into(),
     ).map_err(index_error)?;
+    let current = [
+        ("schema_version", INDEX_VERSION.to_owned()),
+        ("source_count", count.to_string()),
+        ("source_max_updated_at", latest.unwrap_or_default()),
+        ("source_tables", json!(signature).to_string()),
+        ("indexed_fragments", indexed_fragments.to_string()),
+        ("skipped_reports", skipped_reports.to_string()),
+    ];
+    changed |= current.iter().any(|(k, v)| metadata.get(*k) != Some(v));
     if changed {
-        let mut metadata = state.metadata.clone();
-        metadata.insert("indexed_fragments".into(), indexed_fragments.to_string());
-        metadata.insert("skipped_reports".into(), skipped_reports.to_string());
-        for (key, value) in metadata {
-            index.execute(
-                "INSERT INTO index_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            ).map_err(index_error)?;
+        let mut set = index.prepare(
+            "INSERT INTO index_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        ).map_err(index_error)?;
+        for (key, value) in current {
+            set.execute(params![key, value]).map_err(index_error)?;
         }
     }
     Ok(json!({
         "index_rebuilt": changed,
         "source_rows_read": source_rows_read,
-        "source_count": state.count,
+        "source_count": count,
         "indexed_fragments": indexed_fragments,
         "skipped_reports": skipped_reports,
     }))
