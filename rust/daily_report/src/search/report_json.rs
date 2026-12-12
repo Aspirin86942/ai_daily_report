@@ -141,3 +141,41 @@ impl<'de> Visitor<'de> for Fields {
         Ok(Value::Object(fields))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invalid_utf16_escape_in_skipped_metadata_rejects_the_report() {
+        let raw = format!(
+            r#"{{"schema_version":4,"metadata":"{}\udb00","work_summary":"invalid"}}"#,
+            "x".repeat(LARGE_DAILY_BYTES)
+        );
+        assert!(read(&raw, true).is_err());
+    }
+
+    #[test]
+    fn large_legacy_projection_keeps_positions_and_full_personal_reports() {
+        let mut source = json!({
+            "schema_version": 4,
+            "sources": ["first", null, {"source_id":"last","relative_path":"c.xlsx","quote":"x".repeat(LARGE_DAILY_BYTES)}],
+            "completed_work":"审批","next_plan":"复核",
+            "items":[{"text":"限时处理"}],
+            "overview":[{"source_ids":["last"]}]
+        });
+        let selected = read(&source.to_string(), true).unwrap();
+        assert_eq!(
+            selected["sources"],
+            json!(["first",null,{"source_id":"last","relative_path":"c.xlsx"}])
+        );
+        for key in ["completed_work", "next_plan", "overview"] {
+            assert_eq!(selected[key], source[key]);
+        }
+        for version in [5, 6] {
+            source["schema_version"] = json!(version);
+            assert_eq!(read(&source.to_string(), true).unwrap(), source);
+        }
+    }
+}

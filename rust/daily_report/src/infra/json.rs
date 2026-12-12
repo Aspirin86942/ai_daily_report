@@ -48,6 +48,22 @@ fn frozen_number_token(value: &Value) -> Option<(&str, &RawValue)> {
     Some((text, serde_json::from_str(text).ok()?))
 }
 
+fn plain_json(text: &str) -> Option<Value> {
+    if text.contains("\\u00") || text.contains("$serde_json::") {
+        return None;
+    }
+    fn has_float(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.is_f64(),
+            Value::Array(items) => items.iter().any(has_float),
+            Value::Object(fields) => fields.values().any(has_float),
+            _ => false,
+        }
+    }
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    (!has_float(&value) || serde_json::to_string(&value).ok()? == text).then_some(value)
+}
+
 pub(crate) fn decode_frozen_json(raw: &RawValue, depth: usize) -> Result<Value, ReportError> {
     if depth == 128 {
         return Err(ReportError::new(
@@ -56,6 +72,11 @@ pub(crate) fn decode_frozen_json(raw: &RawValue, depth: usize) -> Result<Value, 
         ));
     }
     let text = raw.get();
+    if depth == 0 {
+        if let Some(value) = plain_json(text) {
+            return Ok(value);
+        }
+    }
     match text.as_bytes()[0] {
         b'{' => {
             let fields =
@@ -202,7 +223,38 @@ pub fn fingerprint(value: &Value) -> Result<String, ReportError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{digest, valid_hash, valid_run_id};
+    use super::{
+        canonical_json, decode_frozen_json, digest, frozen_report_json, plain_json,
+        read_frozen_report_json, valid_hash, valid_run_id,
+    };
+
+    #[test]
+    fn ordinary_reports_keep_the_lossless_number_and_key_contract() {
+        for text in [
+            r#"{"name":"原文","price":123,"terms":[0,null,true]}"#,
+            r#"{"temperature":0.2}"#,
+            r#"{"x":-0,"large":18446744073709551616}"#,
+            r#"{"x":1e400,"small":1.20E-004}"#,
+            r#"{"\u0000ai_daily_report::frozen_number":"1e400"}"#,
+            r#"{"$serde_json::private::RawValue":"123"}"#,
+            r#"{"\u0024serde_json::private::RawValue":"true"}"#,
+            r#"{"code":1,"code":1.00}"#,
+        ] {
+            let expected = decode_frozen_json(serde_json::from_str(text).unwrap(), 1).unwrap();
+            let decoded = read_frozen_report_json(text).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(
+                canonical_json(&decoded).unwrap(),
+                canonical_json(&expected).unwrap()
+            );
+            assert_eq!(
+                frozen_report_json(&decoded).unwrap(),
+                frozen_report_json(&expected).unwrap()
+            );
+        }
+        assert!(plain_json(r#"{"temperature":0.2}"#).is_some());
+        assert!(plain_json(r#"{"temperature":0.20}"#).is_none());
+    }
 
     #[test]
     fn hex_validators_require_exact_lowercase_lengths() {
