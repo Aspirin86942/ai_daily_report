@@ -3,7 +3,7 @@ use crate::{
     types::SCAN_CACHE_FILENAME,
     ReportError,
 };
-use rusqlite::{OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
     collections::HashMap,
     fs,
@@ -28,7 +28,7 @@ const LOCK_SCOPE: &str = "scan-cache-v4";
 
 pub struct ScanCache {
     // Close SQLite before releasing the filesystem lock.
-    connection: Option<storage::Database>,
+    connection: Option<Connection>,
     deadline: Instant,
     _lock: ReportLock,
     path: PathBuf,

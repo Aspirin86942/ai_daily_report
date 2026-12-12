@@ -45,6 +45,20 @@ flowchart LR
 
 模板拥有日报的可见版式。仓库中的 `.archify` 保存有日期的架构图，`outputs` 和受版本管理的 `.artifacts` 保存历史资料。当前产品、离线验收工具及历史资料按各自入口核对。[任务池](deentropy-progress.md)记录已核实的重复与治理结果，[决策记录](deentropy-adr.md)说明兼容边界与待确认事项。
 
+### 2026-12-13　隔离分支的性能与恢复检查
+
+本节说明 `codex/perf-20261213` 的代码，线上版本以[运行状态](../current-state.md)为准。[实测记录](deentropy-progress.md)区分完整命令耗时、局部算法和功能回归。
+
+| 入口 | 当前职责 | 可验证的约束 |
+| --- | --- | --- |
+| `discovery::ArchivedPathFilter`、`evidence::EvidencePermissions` | 复用已编译的规则，逐次核对实际路径、格式和当前授权 | 移走目录、目录联接变化、原后缀与识别格式不同、发送或发布前撤权 |
+| `scan::scheduler`、`scan::source_guard` | 首次、缓存和快照走同一预算规则，正文读取失败时不复用 | 预留页数、派发状态、跨进程配对、失效快照重新扫描、字节范围锁 |
+| `office::xlsx::xml`、`office::spreadsheet` | 识别表格正文、真实坐标及可显示的文字，采样时同时核对内容单元和字符数 | 异常、合计、单位、共享文字、重复坐标、读取上限以及未覆盖范围 |
+| `model::personal`、`reports::personal` | 保留完整事项和下一步，用冻结的附件链接校验排版 | 按整块选择，精简失败时复核最终全文。旧计划、提示词与附件可逐字节回放 |
+| `run::personal::LogContext`、`publish` | 用实际运行编号记录恢复结果，只有磁盘上唯一匹配的候选可以自动完成版本切换 | `model_calls` 保留原字段含义，调度成功时 `new_model_calls` 单列新增登记。已有附件被修改时保留用户内容 |
+| `store::queries`、`store::personal`、`personal_recovery` | 核对当日指针与历史执行时间。压缩使用单连接临时表，事务内复核主库版本 | 不增加正式表。已发布版本、可恢复输入、历史诊断和永久计数各有保留规则 |
+| `search::revision`、`search::storage` | 先核对源文件与派生索引身份，再判断复用、同步或重建 | 新旧版本交替查询、来源筛选、摘要顺序、超大日报和不完整索引 |
+
 ### 现役技术方案
 
 | 范围 | 选用技术 | 权威定义 |

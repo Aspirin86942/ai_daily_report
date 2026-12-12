@@ -4,7 +4,6 @@ use daily_parsers::contract::{
     SourceRange, SourceRangeUnit,
 };
 use daily_parsers::contract::{ParseResult, PdfPageAudit, WorkerDiagnostic};
-use rusqlite::Connection;
 use std::time::Duration;
 
 fn parsed_value<'a>(hits: &'a CacheHits, key: &CacheKey) -> &'a ParseValue {
@@ -1190,6 +1189,42 @@ fn expired_holder_and_results_from_released_lock_cannot_commit() {
     );
     assert!(!dir.join(CACHE_FILENAME).exists());
     open(dir).initialize().unwrap();
+}
+
+#[test]
+fn connection_deadline_interrupts_long_queries_and_rolls_back_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("progress.sqlite3");
+    let stop = Instant::now() + Duration::from_millis(400);
+    let opened = storage::open(&path, OpenFlags::default(), stop).unwrap();
+    let mut moved = vec![opened].pop().unwrap();
+    moved
+        .execute("CREATE TABLE marker(id INTEGER)", [])
+        .unwrap();
+    let tx = moved.transaction().unwrap();
+    tx.execute("INSERT INTO marker VALUES(1)", []).unwrap();
+    let query = tx.query_row(
+        "WITH RECURSIVE records(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM records WHERE id<100000000)
+         SELECT sum(id) FROM records", [], |row| row.get::<_, i64>(0)
+    );
+    assert_eq!(
+        query.as_ref().unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(
+        storage::sql(stop, query).unwrap_err().code,
+        "SCAN_CACHE_DEADLINE"
+    );
+    drop(tx);
+    drop(moved);
+    let reader = Connection::open(&path).unwrap();
+    assert_eq!(
+        reader
+            .query_one("SELECT count(*) FROM marker", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

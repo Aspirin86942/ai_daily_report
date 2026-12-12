@@ -4,43 +4,22 @@ use super::types::{
     StoredSnapshot, MAX_BUSY_WAIT, MAX_CONTENT_BYTES, MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
 };
 use crate::ReportError;
-use rusqlite::{config::DbConfig, ffi, params_from_iter, ErrorCode, Row, Transaction};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    config::DbConfig, params, params_from_iter, Connection, ErrorCode, OpenFlags,
+    OptionalExtension, Row, Transaction,
+};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::Instant,
 };
-use std::{ffi::c_void, io::ErrorKind, ops::Deref};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x4144_5343;
 const LOOKUP_COLUMNS: &str =
     "c.file_id, c.source_guard, c.profile_hash, c.payload, c.record_sha256, c.last_access_day";
-
-pub(super) struct Database {
-    connection: Connection,
-    // SQLite closes before the memory registered with its progress handler.
-    deadline: Box<Instant>,
-}
-
-impl Deref for Database {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        &self.connection
-    }
-}
-
-impl Database {
-    pub(super) fn transaction_with_behavior(
-        &mut self,
-        behavior: TransactionBehavior,
-    ) -> rusqlite::Result<Transaction<'_>> {
-        self.connection.transaction_with_behavior(behavior)
-    }
-}
 
 pub(super) fn sql<T>(deadline: Instant, result: rusqlite::Result<T>) -> Result<T, ReportError> {
     match result {
@@ -71,33 +50,19 @@ pub(super) fn open(
     path: &Path,
     flags: OpenFlags,
     deadline: Instant,
-) -> Result<Database, ReportError> {
+) -> Result<Connection, ReportError> {
     check_time(deadline)?;
-    let database = Database {
-        connection: sql(deadline, Connection::open_with_flags(path, flags))?,
-        deadline: Box::new(deadline),
-    };
+    let database = sql(deadline, Connection::open_with_flags(path, flags))?;
     refresh_timeout(&database, deadline)?;
     // A cache read never checkpoints on connection close.
     sql(
         deadline,
         database.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true),
     )?;
-    unsafe extern "C" fn expired(context: *mut c_void) -> std::ffi::c_int {
-        let deadline = unsafe { *context.cast::<Instant>() };
-        i32::from(Instant::now() >= deadline)
-    }
-    // The pointer is stable across moves and its owner outlives the connection.
-    unsafe {
-        ffi::sqlite3_progress_handler(
-            database.handle(),
-            4_096,
-            Some(expired),
-            std::ptr::from_ref(database.deadline.as_ref())
-                .cast_mut()
-                .cast(),
-        );
-    }
+    sql(
+        deadline,
+        database.progress_handler(4_096, Some(move || Instant::now() >= deadline)),
+    )?;
     sql(
         deadline,
         database.execute_batch(
@@ -468,7 +433,7 @@ pub(super) fn evict(
         {
             break;
         }
-        let victim = sql(
+        let victim: Option<(u8, String, String, String)> = sql(
             deadline,
             tx.query_row(
                 "WITH
@@ -482,14 +447,7 @@ pub(super) fn evict(
                  UNION ALL SELECT 2,snapshot_key,'','',last_access_day,written_at_ms FROM s
              ORDER BY 5,6,1,2,3,4 LIMIT 1",
                 [],
-                |row| {
-                    Ok((
-                        row.get::<_, u8>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
+                |row| row.try_into(),
             )
             .optional(),
         )?;
@@ -529,21 +487,14 @@ pub(super) fn read_snapshot(
     snapshot_key: &str,
 ) -> Result<Option<StoredSnapshot>, ReportError> {
     refresh_timeout(connection, deadline)?;
-    let row = sql(
+    let row: Option<(Vec<u8>, String, String, i64)> = sql(
         deadline,
         connection
             .query_row(
                 "SELECT manifest, refs, record_sha256, last_access_day FROM scan_snapshots
                      WHERE snapshot_key=?1 AND length(manifest) + octet_length(refs) <= ?2",
                 params![snapshot_key, MAX_SNAPSHOT_BYTES as i64],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
+                |row| row.try_into(),
             )
             .optional(),
     )?;
