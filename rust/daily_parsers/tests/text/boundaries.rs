@@ -99,6 +99,127 @@ fn csv_blank_rows_do_not_detach_units_or_supply_facts_under_a_tight_budget() {
 }
 
 #[test]
+fn csv_blank_records_keep_positions_without_becoming_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.csv");
+    let input = "项目,金额\r\n单位,万元\r\n ,\"  \"\r\n项目,金额\r\n甲,12\r\n\r\n";
+    std::fs::write(&path, input).unwrap();
+    for limit in [44, 57, 4096] {
+        let parsed = parse_light_text(&path, ".csv", &profile(4096, limit), 4096).unwrap();
+        let audit = &parsed.evidence_audit;
+        audit.validate(&parsed.content).unwrap();
+        let read = audit.read_ranges.as_ref().unwrap();
+        assert_eq!(read[0].unit, SourceRangeUnit::Byte);
+        assert_eq!((read[0].start, read[0].end), (0, input.len() as u64));
+        assert_eq!(read.len(), 7);
+        for (row, range) in (1..=6).zip(&read[1..]) {
+            assert_eq!(range.unit, SourceRangeUnit::CsvRecord);
+            assert_eq!((range.start, range.end), (row, row + 1));
+        }
+        let units = audit.content_units.as_ref().unwrap();
+        let rows = |kind| {
+            units
+                .iter()
+                .filter(|u| u.kind == kind)
+                .map(|u| u.ranges[0].start)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(ContentUnitKind::Unit), [2]);
+        assert_eq!(rows(ContentUnitKind::TableHeader), [4]);
+        assert_eq!(rows(ContentUnitKind::TableRow), [5]);
+        assert_eq!(
+            audit.usable_chars,
+            Some("row 4: 甲 | 12".chars().count() as u64)
+        );
+        let blanks: &[u64] = match limit {
+            44 => &[],
+            57 => &[6],
+            _ => &[1, 3, 6],
+        };
+        assert_eq!(rows(ContentUnitKind::Placeholder), blanks);
+    }
+}
+
+#[test]
+fn csv_empty_header_and_repeated_headers_preserve_real_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.csv");
+    for (input, expected) in [
+        ("\n甲,12\n", vec![]),
+        ("\n项目,金额\n单位,万元\n甲,12\n", vec![2]),
+        ("项目,金额\n甲,12\n\n项目,金额\n乙,20\n", vec![1, 4]),
+        ("项目,金额\n单位,万元\n\n名称,数量\n甲,12\n", vec![1, 4]),
+    ] {
+        std::fs::write(&path, input).unwrap();
+        let parsed = parse_light_text(&path, ".csv", &profile(4096, 4096), 4096).unwrap();
+        parsed.evidence_audit.validate(&parsed.content).unwrap();
+        assert!(parsed.content.contains("甲 | 12"));
+        let units = parsed.evidence_audit.content_units.unwrap();
+        if input.starts_with('\n') {
+            assert!(parsed.content.contains("\nheader:\n"));
+            let blank = units
+                .iter()
+                .find(|u| u.kind == ContentUnitKind::Placeholder)
+                .unwrap();
+            assert_eq!(blank.ranges[0].start, 1);
+        }
+        let headers: Vec<_> = units
+            .iter()
+            .filter(|u| u.kind == ContentUnitKind::TableHeader)
+            .map(|u| u.ranges[0].start)
+            .collect();
+        assert_eq!(headers, expected);
+    }
+}
+
+#[test]
+fn csv_empty_records_preserve_read_audit_but_supply_no_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.csv");
+    for input in [
+        "\n\n\n",
+        ",,\r\n \t,\"  \"\r\n\"\",\r\n",
+        "项目,金额\n单位,万元\n,\n",
+    ] {
+        std::fs::write(&path, input).unwrap();
+        for limit in [12, 44, 57, 4096] {
+            let parsed = parse_light_text(&path, ".csv", &profile(4096, limit), 4096).unwrap();
+            let audit = parsed.evidence_audit;
+            audit.validate(&parsed.content).unwrap();
+            assert!(parsed.content.is_empty() && parsed.warnings.is_empty());
+            assert_eq!(audit.usable_chars, Some(0));
+            assert!(audit.content_units.unwrap().is_empty());
+            let read = audit.read_ranges.unwrap();
+            assert_eq!(read.len(), 4);
+            assert_eq!(read[0].end, input.len() as u64);
+            assert_eq!((read[3].start, read[3].end), (3, 4));
+        }
+    }
+}
+
+#[test]
+fn csv_many_empty_records_leave_room_for_the_last_amount() {
+    use daily_parsers::contract::MAX_CONTENT_UNITS;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse.csv");
+    let blanks = MAX_CONTENT_UNITS;
+    let input = format!("项目,金额\n单位,万元\n{}甲,12\n", "\n".repeat(blanks));
+    std::fs::write(&path, &input).unwrap();
+    let parsed = parse_light_text(&path, ".csv", &profile(4096, 16_384), 4096).unwrap();
+    parsed.evidence_audit.validate(&parsed.content).unwrap();
+    assert!(parsed.truncated && parsed.content.contains("单位 | 万元"));
+    assert!(parsed
+        .content
+        .ends_with(&format!("row {}: 甲 | 12", blanks + 2)));
+    let units = parsed.evidence_audit.content_units.unwrap();
+    let last = units.last().unwrap();
+    assert_eq!(last.kind, ContentUnitKind::TableRow);
+    assert_eq!(last.ranges[0].start, blanks as u64 + 3);
+    let read = parsed.evidence_audit.read_ranges.unwrap();
+    assert_eq!((read[1].start, read[1].end), (1, blanks as u64 + 4));
+}
+
+#[test]
 fn log_tail_never_turns_a_partial_line_into_an_affirmative_fact() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.log");

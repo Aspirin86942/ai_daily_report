@@ -2011,3 +2011,60 @@ fn failed_plan_swap_keeps_the_material_reference_and_both_files_expire() {
     assert!(files.iter().all(|file| !file.exists()));
     assert!(expired.store.get(&id).unwrap().snapshot_path.is_none());
 }
+
+#[test]
+fn csv_blank_tail_cannot_replace_the_amount_in_the_daily_budget() {
+    let expected = "row 1: 单位 | 万元\nheader: 项目 | 金额\nrow 4: 甲 | 12";
+    assert_eq!(expected.chars().count(), 44);
+    for limit in [44, 57, 128, 6_000] {
+        let mut f = Fixture::new();
+        let scanner = &mut f.app.config.scanner;
+        scanner.text_max_chars = Some(limit);
+        scanner.text_excerpt_max_chars = Some(limit);
+        scanner.total_max_chars = Some(44);
+        f.file(
+            "amounts.csv",
+            "项目,金额\r\n单位,万元\r\n\r\n项目,金额\r\n甲,12\r\n\r\n",
+            utc_window(f.day).unwrap().0,
+        );
+        for cached in [false, true] {
+            let mut request = f.request();
+            request.dry_run = true;
+            let outcome = run_daily(request, &f.app).unwrap();
+            assert_eq!(outcome.model_calls, 0);
+            let selection: Selection = serde_json::from_str(&outcome.markdown).unwrap();
+            assert_eq!(selection.summary.selected_chars, 44);
+            assert_eq!(selection.materials.len(), 1);
+            let material = &selection.materials[0];
+            assert_eq!(material.text, expected, "limit={limit}, cached={cached}");
+            let ranges = &material.evidence[0].ranges;
+            assert_eq!(
+                ranges.iter().map(|r| r.start).collect::<Vec<_>>(),
+                [2, 4, 5]
+            );
+        }
+        let replay = f.app.scan(&f.request()).unwrap();
+        assert!(replay.stats.snapshot_hit);
+        assert_eq!(replay.stats.parse_attempt_count, 0);
+        assert_eq!(replay.files[0].benchmark_excerpt().text, expected);
+        assert!(f.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn csv_blank_only_files_do_not_enter_daily_materials() {
+    let f = Fixture::new();
+    let start = utc_window(f.day).unwrap().0;
+    f.file("blank.csv", "\r\n,,\r\n ,\"  \"\r\n", start);
+    f.file("headers.csv", "项目,金额\n单位,万元\n\n,\n", start);
+    let mut request = f.request();
+    request.dry_run = true;
+    let outcome = run_daily(request, &f.app).unwrap();
+    let selection: Selection = serde_json::from_str(&outcome.markdown).unwrap();
+    assert_eq!(selection.summary.inspected_files, 2);
+    assert_eq!(selection.summary.selected_files, 0);
+    assert_eq!(selection.summary.selected_chars, 0);
+    assert!(selection.materials.is_empty());
+    assert_eq!(outcome.model_calls, 0);
+    assert!(f.sent.lock().unwrap().is_empty());
+}

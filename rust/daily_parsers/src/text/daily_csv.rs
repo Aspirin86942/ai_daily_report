@@ -14,7 +14,6 @@ use std::ops::Range;
 use std::time::Instant;
 
 const LEGACY_CSV_FIELD_SIZE_LIMIT: usize = 131_072;
-const BLANK_PRIORITY: u8 = 4;
 
 struct Record {
     text: Range<usize>,
@@ -166,32 +165,48 @@ pub(super) fn audited_csv(
         builder.read(csv_range(0, rows.len()));
     }
 
-    let mut records = Vec::with_capacity(rows.len());
+    let mut records: Vec<Record> = Vec::with_capacity(rows.len());
     let mut costs = vec![0; rows.len()];
     let field_bytes: usize = cells.iter().map(|field| field.len()).sum();
     let mut body = String::with_capacity(field_bytes + rows.len() * 12);
-    let mut header = None;
+    let mut header: Option<usize> = None;
     let mut columns = Vec::new();
     let mut units = None;
     let mut after_fact = false;
-    for (index, range) in rows.into_iter().enumerate() {
+    for (index, range) in rows.iter().enumerate() {
         check_time(deadline)?;
-        let row = &cells[range];
+        let row = &cells[range.clone()];
         let mut fields = row.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
         let label = fields.next().unwrap_or_default();
-        let kind = if is_unit_row(label, fields) {
-            ContentUnitKind::Unit
-        } else if header.is_none() || section_header(row, &columns) {
-            header = Some(index);
+        let unit = is_unit_row(label, fields);
+        let is_header = !unit && (columns.is_empty() || section_header(row, &columns));
+        if is_header {
             columns.clear();
             columns.extend(row.iter().map(|cell| column_label(cell)));
+        }
+        let kind = if label.is_empty() {
+            ContentUnitKind::Placeholder
+        } else if unit {
+            ContentUnitKind::Unit
+        } else if is_header {
+            if let Some(previous) = header.replace(index) {
+                let between = &records[previous + 1..];
+                if between
+                    .iter()
+                    .any(|r| r.kind == ContentUnitKind::Placeholder)
+                    && !between.iter().any(|r| r.kind.is_usable())
+                    && &cells[rows[previous].clone()] == row
+                {
+                    records[previous].kind = ContentUnitKind::Placeholder;
+                }
+            }
             ContentUnitKind::TableHeader
         } else if is_total_row(label) {
             ContentUnitKind::Total
         } else {
             ContentUnitKind::TableRow
         };
-        if !label.is_empty() {
+        if kind != ContentUnitKind::Placeholder {
             if after_fact && !kind.is_usable() {
                 units = None;
             }
@@ -206,7 +221,7 @@ pub(super) fn audited_csv(
             body.push('\n');
         }
         let start = body.len();
-        if kind == ContentUnitKind::TableHeader {
+        if is_header {
             body.push_str("header: ");
         } else {
             write!(body, "row {index}: ").unwrap();
@@ -228,7 +243,6 @@ pub(super) fn audited_csv(
             units,
             priority: match kind {
                 ContentUnitKind::Total => 0,
-                ContentUnitKind::TableRow if label.is_empty() => BLANK_PRIORITY,
                 ContentUnitKind::TableRow if is_attention_fact(text) => 1,
                 _ => 3,
             },
@@ -240,18 +254,19 @@ pub(super) fn audited_csv(
         let mut order: Vec<_> = (0..records.len())
             .filter(|&i| records[i].kind.is_usable())
             .collect();
-        if let Some(&last) = order
-            .iter()
-            .rfind(|&&i| records[i].priority != BLANK_PRIORITY)
-        {
+        if let Some(&last) = order.last() {
             records[last].priority = records[last].priority.min(2);
         }
         order.sort_by_key(|&i| records[i].priority);
-        for i in order {
+        let blanks =
+            (0..records.len()).filter(|&i| records[i].kind == ContentUnitKind::Placeholder);
+        for i in order.into_iter().chain(blanks) {
             check_time(deadline)?;
             let row = &records[i];
             let context = row.header.into_iter().chain(row.units);
-            if row.priority != BLANK_PRIORITY || context.clone().all(|i| selection.kept[i]) {
+            if row.kind != ContentUnitKind::Placeholder
+                || context.clone().all(|i| selection.kept[i])
+            {
                 selection.keep(context.chain([i]), |i| costs[i]);
             }
         }
@@ -262,9 +277,12 @@ pub(super) fn audited_csv(
     if include_meta {
         builder.push(&meta, ContentUnitKind::Heading, vec![]);
     }
-    let kept: Vec<_> = (0..records.len())
+    let mut kept: Vec<_> = (0..records.len())
         .filter(|&i| selection.kept[records[i].slot])
         .collect();
+    if kept.len() + usize::from(include_meta) > MAX_CONTENT_UNITS {
+        kept.retain(|&i| records[i].kind != ContentUnitKind::Placeholder);
+    }
     let omitted = kept.len() != records.len();
     write_records(&mut builder, &body, &records, &kept, include_meta);
     let (content, audit, bounded) = builder.finish();
