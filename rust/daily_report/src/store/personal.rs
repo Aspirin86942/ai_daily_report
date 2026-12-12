@@ -289,18 +289,20 @@ fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
     parse_personal_calls_used(metadata(conn, key)?.as_deref(), "调用计数记录无效")
 }
 
-pub(super) fn record_call(conn: &Connection, run: &Value) -> Result<(), ReportError> {
-    if !is_personal_run(conn, run["run_id"].as_str().unwrap_or(""))? {
+pub(super) fn record_call(
+    conn: &Connection,
+    run_id: &str,
+    scope: &str,
+    target_date: &str,
+) -> Result<(), ReportError> {
+    if !is_personal_run(conn, run_id)? {
         return Ok(());
     }
-    let key = personal_calls_key(
-        run["scope_id"].as_str().unwrap_or(""),
-        run["target_date"].as_str().unwrap_or(""),
-    );
+    let key = personal_calls_key(scope, target_date);
     let count = used(conn, &key)?;
     conn.execute(
         "INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key, json!({"used":count.saturating_add(1),"last_run_id":run["run_id"]}).to_string()],
+        params![key, json!({"used":count.saturating_add(1),"last_run_id":run_id}).to_string()],
     )?;
     Ok(())
 }

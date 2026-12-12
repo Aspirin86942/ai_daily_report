@@ -70,6 +70,89 @@ impl Harness {
     }
 }
 #[test]
+fn reservation_uses_the_stored_generation_and_rolls_back_personal_accounting() {
+    let fixture = Harness::new();
+    let (run, request) = fixture.prepare(1);
+    fixture.store.register_personal_run(&run).unwrap();
+    let connection = fixture.store.connection().unwrap();
+    connection
+        .execute(
+            "UPDATE report_runs SET generation_id='saved-generation' WHERE run_id=?",
+            [&run],
+        )
+        .unwrap();
+    let count = || {
+        fixture
+            .store
+            .personal_calls("personal_work", &now().date_naive().to_string())
+            .unwrap()
+    };
+    for write in [
+        "INSERT ON report_model_calls",
+        "UPDATE OF phase ON report_runs",
+    ] {
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_call BEFORE {write}
+                 BEGIN SELECT RAISE(ABORT,'simulated storage failure'); END"
+            ))
+            .unwrap();
+        assert_eq!(
+            fixture.reserve(&run, &request).unwrap_err().code,
+            "REPORT_DATABASE_FAILED"
+        );
+        assert_eq!(count(), 0);
+        assert!(fixture.store.calls(&run).unwrap().is_empty());
+        connection.execute_batch("DROP TRIGGER fail_call").unwrap();
+    }
+    let call = fixture.reserve(&run, &request).unwrap();
+    assert_eq!(count(), 1);
+    connection
+        .execute(
+            "UPDATE report_model_calls SET usage_json=NULL WHERE call_id=?",
+            [call],
+        )
+        .unwrap();
+    fixture.finish(call, &request, "failed");
+    let calls = fixture.store.calls(&run).unwrap();
+    assert_eq!(calls[0]["generation_id"], "saved-generation");
+    assert_eq!(calls[0]["attempt"], 1);
+    assert_eq!(calls[0]["usage_json"], r#"{"total_tokens":100}"#);
+    fixture.store.fail(&run, "FAILED", false, now()).unwrap();
+    assert_eq!(
+        fixture.reserve(&run, &request).unwrap_err().code,
+        "RUN_NOT_GENERATING"
+    );
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn completion_preserves_legacy_reservation_fields_against_response_overrides() {
+    let fixture = Harness::new();
+    let (run, request) = fixture.prepare(1);
+    let call = fixture.reserve(&run, &request).unwrap();
+    let legacy = json!({"job_id":"coverage_test","request_audit":{"original":true}});
+    let usage = json!({"reserved_budget":legacy,"budget_limits_enforced":false});
+    fixture
+        .store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE report_model_calls SET usage_json=? WHERE call_id=?",
+            rusqlite::params![usage.to_string(), call],
+        )
+        .unwrap();
+    fixture.finish(call, &request, "succeeded");
+    let calls = fixture.store.job_calls("coverage_test").unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(calls[0]["usage_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({"total_tokens":100,"reserved_budget":legacy,"budget_limits_enforced":false})
+    );
+}
+
+#[test]
 fn calls_preserve_audit_and_reported_usage_without_cumulative_limits() {
     let h = Harness::new();
     let (run, request) = h.prepare(1);

@@ -1,7 +1,7 @@
 use super::core::{changed_one, query, timestamp, Store};
 use crate::{snapshots::SnapshotRef, types::shanghai, ReportError};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 pub(super) const INTERRUPT_RESERVED_CALLS: &str = "UPDATE report_model_calls AS r
@@ -40,9 +40,15 @@ impl Store {
     pub fn reserve_call(&self, input: CallReservation<'_>) -> Result<i64, ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = query(&tx, "SELECT * FROM report_runs WHERE run_id=? AND status='running' AND phase IN ('prepared','generating')", [input.run_id])?.into_iter().next()
+        let (generation, scope, target): (String, String, String) = tx
+            .query_row(
+                "SELECT generation_id,scope_id,target_date FROM report_runs
+                 WHERE run_id=? AND status='running' AND phase IN ('prepared','generating')",
+                [input.run_id],
+                |row| row.try_into(),
+            )
+            .optional()?
             .ok_or_else(|| ReportError::new("RUN_NOT_GENERATING", "运行尚未准备好模型输入"))?;
-        let generation = run["generation_id"].as_str().unwrap();
         if let Some(job) = input.job_id {
             if job.is_empty()
                 || job.len() > 128
@@ -84,7 +90,7 @@ impl Store {
             .date_naive()
             .to_string();
         let usage = json!({"job_id":input.job_id,"request_audit":input.audit});
-        super::personal::record_call(&tx, &run)?;
+        super::personal::record_call(&tx, input.run_id, &scope, &target)?;
         tx.execute("INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,request_path,request_sha256,usage_json,started_at) VALUES (?,?,?,?,?,?,'reserved',?,?,?,?)",
             params![input.run_id,generation,input.fingerprint,input.logical_step,attempt+1,day,input.request.path,input.request.sha256,usage.to_string(),timestamp(input.now)])?;
         let id = tx.last_insert_rowid();
@@ -107,15 +113,17 @@ impl Store {
         }
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = query(
-            &tx,
-            "SELECT usage_json FROM report_model_calls WHERE call_id=? AND status='reserved'",
-            [input.call_id],
-        )?
-        .into_iter()
-        .next()
-        .ok_or_else(|| ReportError::new("MODEL_CALL_STATE_INVALID", "模型调用已结束或不存在"))?;
-        let old: Value = serde_json::from_str(row["usage_json"].as_str().unwrap_or("{}"))?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT usage_json FROM report_model_calls WHERE call_id=? AND status='reserved'",
+                [input.call_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ReportError::new("MODEL_CALL_STATE_INVALID", "模型调用已结束或不存在")
+            })?;
+        let old: Value = serde_json::from_str(stored.as_deref().unwrap_or("{}"))?;
         let mut usage = input.usage.as_object().cloned().unwrap_or_default();
         for name in [
             "job_id",
