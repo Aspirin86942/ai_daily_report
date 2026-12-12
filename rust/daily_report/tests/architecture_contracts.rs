@@ -471,6 +471,19 @@ fn assert_owners(
 }
 
 #[test]
+fn daily_entry_points_share_one_function_item() {
+    use ai_daily_report::{
+        run,
+        types::{ReportOutcome, ReportRequest},
+        ReportError,
+    };
+    fn same_entry<Entry>(_: Entry, _: Entry) {}
+    let _: fn(ReportRequest, &run::App) -> Result<ReportOutcome, ReportError> = run::run_report;
+    same_entry(run::run_report, run::run_daily);
+    same_entry(run::run_report, run::personal::run_daily);
+}
+
+#[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
     assert_owners(

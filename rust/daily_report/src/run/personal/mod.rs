@@ -3,6 +3,7 @@ mod input;
 mod legacy;
 mod transport;
 
+pub use self::run_report as run_daily;
 use super::app::{path_text, repair_run, App};
 use crate::{
     config::Recovery,
@@ -333,8 +334,4 @@ pub fn run_report(request: ReportRequest, app: &App) -> Result<ReportOutcome, Re
         ));
     }
     run(request, app, app.started)
-}
-
-pub fn run_daily(request: ReportRequest, app: &App) -> Result<ReportOutcome, ReportError> {
-    run_report(request, app)
 }
