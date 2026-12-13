@@ -3,7 +3,7 @@ pub use crate::reports::data::EvidenceRef;
 use crate::{config::AppConfig, reports::data::ReportSource, ReportError};
 use daily_parsers::{
     contract::{ParserBackend, WorkerLane},
-    discovery::{lower_extension, ArchivedPathFilter, ArchivedPathScope},
+    discovery::{lower_extension, ArchivedPathFilter},
     settings::NormalizedScannerSettings,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,11 +30,12 @@ pub fn permitted(config: &AppConfig, path: &Path) -> bool {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct EvidencePermissions<'a> {
+    root: &'a Path,
     work: Option<PathBuf>,
     model_roots: Vec<PathBuf>,
     local_roots: Vec<PathBuf>,
     profile: NormalizedScannerSettings,
-    filter: ArchivedPathScope<'a>,
+    filter: ArchivedPathFilter,
 }
 
 impl<'a> EvidencePermissions<'a> {
@@ -54,6 +55,7 @@ impl<'a> EvidencePermissions<'a> {
         )
         .ok()?;
         Some(Self {
+            root: &config.paths.work_dir,
             work: config
                 .archive
                 .allow_work_dir_for_model
@@ -61,7 +63,7 @@ impl<'a> EvidencePermissions<'a> {
             model_roots: paths(&config.archive.model_roots),
             local_roots: paths(&config.archive.roots),
             profile,
-            filter: ArchivedPathScope::new(&config.paths.work_dir, filter).ok()?,
+            filter,
         })
     }
 
@@ -71,15 +73,7 @@ impl<'a> EvidencePermissions<'a> {
         // Additional roots stay local until explicitly granted, including nested roots.
         let allowed = self.model_roots.iter().any(within)
             || self.work.as_ref().is_some_and(within) && !self.local_roots.iter().any(within);
-        allowed && self.filter.allows(path).unwrap_or(false)
-    }
-
-    pub fn confirm(&self) -> Result<(), ReportError> {
-        if self.filter.is_current() {
-            Ok(())
-        } else {
-            Err(permission_denied())
-        }
+        allowed && self.filter.allows(path, self.root).unwrap_or(false)
     }
 
     fn permits_source(&self, path: &Path, source: &ReportSource, detected: Option<&str>) -> bool {
@@ -182,10 +176,6 @@ pub(crate) fn denied_sources<'a>(
             denied.insert(source.source_id.clone());
         }
     }
-    policies
-        .iter()
-        .flatten()
-        .try_for_each(EvidencePermissions::confirm)?;
     Ok(denied)
 }
 
@@ -230,6 +220,41 @@ mod tests {
                 assert_eq!(denied, expected);
             }
         }
+    }
+
+    #[test]
+    fn exclusions_are_evaluated_when_each_source_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        let selected = work.join("reports");
+        let excluded = work.join("policy/current");
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::create_dir_all(excluded.parent().unwrap()).unwrap();
+        std::fs::create_dir(root.join("config")).unwrap();
+        let settings = serde_json::json!({
+            "paths":{"work_dir":work},
+            "scanner":{"excluded_dirs":["policy/current"]}
+        });
+        std::fs::write(root.join("config/settings.yaml"), settings.to_string()).unwrap();
+        let config = AppConfig::load_with_env(root, None, &BTreeMap::new()).unwrap();
+        let policy = EvidencePermissions::new(&config).unwrap();
+        let path = selected.join("absent.md");
+        assert!(policy.permits(&path));
+        std::fs::create_dir(&excluded).unwrap();
+        assert!(policy.permits(&path));
+        std::fs::rename(&excluded, work.join("policy/other")).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&selected, &excluded);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&selected, &excluded);
+        if let Err(e) = linked {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            return;
+        }
+        assert!(!policy.permits(&path));
+        std::fs::rename(&excluded, work.join("policy/moved")).unwrap();
+        assert!(policy.permits(&path));
     }
 
     #[test]

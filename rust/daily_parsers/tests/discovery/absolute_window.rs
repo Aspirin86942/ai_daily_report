@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use daily_parsers::discovery::{
     archived_path_allowed, discover_files_until, discover_files_with_diagnostics,
-    ArchivedPathFilter, ArchivedPathScope, DiscoveryIssueKind, DiscoveryRequest,
+    ArchivedPathFilter, DiscoveryIssueKind, DiscoveryRequest,
 };
 use std::{fs, time::SystemTime};
 
@@ -468,9 +468,8 @@ fn archived_filter_owns_rules_and_resolves_exclusions_on_each_call() {
     .unwrap();
     let path = root.join("reports/a.md");
     write_at(root, "reports/a.md", "2026-10-11T10:00:00Z");
-    let original = ArchivedPathScope::new(root, filter.clone()).unwrap();
-    assert!(original.is_current());
-    assert!(original.allows(&path).unwrap());
+    let historical = root.join("reports/removed/a.md");
+    assert!(filter.allows(&historical, root).unwrap());
     assert!(filter.allows(&path, root).unwrap());
     for name in [
         "reports/a.xls",
@@ -479,7 +478,6 @@ fn archived_filter_owns_rules_and_resolves_exclusions_on_each_call() {
         "policy/current/a.md",
     ] {
         assert!(!filter.allows(&root.join(name), root).unwrap(), "{name}");
-        assert!(!original.allows(&root.join(name)).unwrap(), "{name}");
     }
     assert!(filter
         .allows(&root.join("policy/current/a.md"), &root.join("other"))
@@ -495,13 +493,13 @@ fn archived_filter_owns_rules_and_resolves_exclusions_on_each_call() {
         return;
     }
     assert!(!filter.allows(&path, root).unwrap());
-    assert!(!original.is_current());
-    let restricted = ArchivedPathScope::new(root, filter.clone()).unwrap();
-    assert!(restricted.is_current());
-    assert!(!restricted.allows(&path).unwrap());
+    assert!(!filter.allows(&historical, root).unwrap());
     fs::rename(root.join("policy/current"), root.join("policy/previous")).unwrap();
-    assert!(!restricted.is_current());
     assert!(filter.allows(&path, root).unwrap());
+    assert!(filter.allows(&historical, root).unwrap());
+    fs::create_dir(root.join("policy/current")).unwrap();
+    assert!(filter.allows(&path, root).unwrap());
+    assert!(filter.allows(&historical, root).unwrap());
 }
 
 #[test]
