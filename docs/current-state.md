@@ -1,8 +1,19 @@
 # 当前运行与验收状态
 
+## 2026-12-13　Windows 性能与恢复正式版
+
+当前正式版为 [`rust-20261213-performance-02`](https://github.com/Aspirin86942/ai_daily_report/releases/tag/rust-20261213-performance-02)。`main` 从 `321ea94c` 快进至程序提交 `ae2df722`，包含 48 个提交。[程序提交的远端检查](https://github.com/Aspirin86942/ai_daily_report/actions/runs/49058801915)通过。大历史库查询、文件准入、Office 提取和中断恢复的对照结果见[性能与可靠性复核](architecture/performance-20261213.md)。
+
+- **部署**　上海时间 11:07 完成日报与健康任务切换。两项任务均已启用，执行程序和工作目录已与新版核对。触发时间、任务权限、配置目录与数据位置保持不变。下次健康任务为 12 月 13 日 23:00，下次日报任务为 12 月 14 日 09:00。
+- **运行状态**　严格自检通过。12 月 12 日的日报及附件核验一致，扫描索引、缓存和磁盘检查正常。历史缺报和未决调用告警在切换前已经存在，健康检查仍为 `unhealthy`。部署未触发补报、计划任务或外部模型请求。
+- **回退**　回退目标为 `rust-20261213-governance-02`。切换前已备份任务定义、权限与报告库。前后两次回退预演一致，发布指针、调用台账、待恢复材料及报告库校验值未变。发布与回退记录保存在本机 `.artifacts/arch-deentropy-release-perf-20261213/`。
+- **发行验证**　修正了 Windows 使用不同目录别名时对已删除材料的排除判断。Rust 工作区 712 项通过，另跑 9 项专项。Windows 任务替身 260 项和发布包检查 12 项均通过。合成材料的 9 项事实全部进入附件，8 项进入正文。PDF 协议 v1，图片识字保持关闭。
+- **下载校验**　Windows x64 压缩包共 342 个文件，已从 GitHub 下载并逐一对照部署目录。压缩包 SHA-256 为 `8f989f32b072d6078cc8af4700c34c07b33b0ea8cf41a624b7b81bd7fcdc3fe1`。
+- **归档**　本机 `.artifacts/arch-deentropy-perf-20261213/` 已保存 65,870 个验收文件，双端哈希核验一致。16 个合成测试链接另存映射。已移除本轮隔离工作树，保留旧发行包、回滚资料和主工作树。
+
 ## 2026-12-13　Windows 正式版与三项架构决议
 
-正式版为 [`rust-20261213-governance-02`](https://github.com/Aspirin86942/ai_daily_report/releases/tag/rust-20261213-governance-02)。`main` 从 `d81cdaf8` 快进至 `89f7490c`，包含隔离分支的 25 个提交。[该提交的远端检查](https://github.com/Aspirin86942/ai_daily_report/actions/runs/48998031532)通过。按真实格式核对 Office 文件准入、按模型步骤预留磁盘与台账空间、按模块跟踪复杂度的规则见[决策记录](architecture/deentropy-adr.md)。
+本次切换时使用 [`rust-20261213-governance-02`](https://github.com/Aspirin86942/ai_daily_report/releases/tag/rust-20261213-governance-02)，现保留作回退版本。`main` 从 `d81cdaf8` 快进至 `89f7490c`，包含隔离分支的 25 个提交。[该提交的远端检查](https://github.com/Aspirin86942/ai_daily_report/actions/runs/48998031532)通过。按真实格式核对 Office 文件准入、按模型步骤预留磁盘与台账空间、按模块跟踪复杂度的规则见[决策记录](architecture/deentropy-adr.md)。
 
 - **部署与回滚**　上海时间 00:40 完成日报与健康任务切换。两项任务均已启用，动作与正式包一致。触发时间、权限、配置目录与静态任务定义保持不变。回退目标为 `rust-20261206-governance-decisions-02`，切换前后两次回滚预演返回相同的原始动作。备份、哈希及回读证据存于本机 `.artifacts/arch-deentropy-deployment-20261213/`。
 - **运行状态**　正式配置严格自检通过，切换未发起模型请求。发布指针、调用台账、冻结材料和报告库与切换前一致。业务健康检查仍有切换前已存在的缺报及历史调用告警，未触发补报。使用数据库副本和合成输入做本地演练，新旧程序都能完成写入。实际调度结果由日常日志记录。

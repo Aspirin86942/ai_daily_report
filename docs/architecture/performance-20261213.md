@@ -1,5 +1,7 @@
 # 个人日报性能与可靠性复核
 
+> **正式发布**　[`rust-20261213-performance-02`](https://github.com/Aspirin86942/ai_daily_report/releases/tag/rust-20261213-performance-02) 对应 `ae2df722`，补充了 Windows 目录别名与已删除材料的排除检查。正式版工作区 712 项通过，另有 9 项专项通过。新旧正式包在 12 份与 256 份文件下的 10 组流程结果一致。下列耗时、代码量和压缩包校验值保留离线计时版的原始记录。正式包校验值和部署结果见[当前运行状态](../current-state.md)。
+
 2026 年 12 月 13 日，Windows x64。程序提交为 `efba599d`，本机离线包为 `offline-efba599deb90`。源码对照为 `321ea94c`。计时直接运行正式包 `rust-20261213-governance-02`，它的程序源码与对照提交相同。正式部署记录见[当前运行与验收状态](../current-state.md)。
 
 **在 1,095 天的合成报告库上，健康检查从 71.98 秒降至 0.621 秒，约快 116 倍。** 同日额外加入 1,024 次成功和 1,024 次失败的压力样本约快 149 倍。256 份文件的日报发布约快 1.12 至 1.28 倍。12 份文件的发布总体接近原耗时，个别场景变慢。整条日报流程未达到百倍目标。
@@ -90,7 +92,7 @@
 
 ## 本机复核
 
-原始结果保存在隔离工作树的 `.artifacts/arch-deentropy-perf-20261213/`。其中 `qa1/acceptance.json` 汇总 21 个验收步骤和 51 份证据的校验值，`qa1/performance.json` 汇总计时、输入与程序校验值，`qa1/noise.json` 保存正式版自对照。依赖变化见 `qa1/graph-comparison.json`。离线包目录为 `qa1/bundle/`，应将两个程序、PDF 运行库、模板和许可文件一起使用。
+原始结果已转存至主工作树的 `.artifacts/arch-deentropy-perf-20261213/`。其中 `qa1/acceptance.json` 汇总离线版 21 个验收步骤和 51 份证据的校验值，`qa1/performance.json` 汇总计时、输入与程序校验值，`qa1/noise.json` 保存原正式版自对照。正式版的验收记录和依赖变化分别见 `qa2/acceptance.json` 和 `qa2/graph-comparison.json`。应将同一发行目录内的两个程序、PDF 运行库、模板和许可文件一起使用。
 
 测试入口和重建命令见[仓库约定](../../AGENTS.md)、[工作区检查](../../.github/workflows/rust-gates.yml)与[架构图导出方法](deentropy-map.md)。性能实验使用独立生成的配置、文件和数据库，保留的运行证据不放入 Git。
 
