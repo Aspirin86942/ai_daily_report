@@ -1112,6 +1112,240 @@ fn preview_rows(rows: &str, cap: u64, max_rows: u64) -> daily_parsers::contract:
 }
 
 #[test]
+fn workbook_signal_beats_ordinary_rows_in_either_sheet_order() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("signals.xlsx");
+    let ordinary = "<row><c><v>项目</v></c><c><v>数量</v></c></row>
+        <row><c><v>行政耗材</v></c><c><v>3</v></c></row>";
+    for (label, amount) in [
+        ("异常：退款金额超过审批单金额", "3580.75"),
+        ("合计：本月已登记到账的验收款", "12580.75"),
+    ] {
+        let cash = format!(
+            "<row><c><v>项目</v></c><c><v>金额</v></c></row>
+             <row><c><v>日常收款：华东项目第三期进度款</v></c><c><v>128.5</v></c></row>
+             <row><c><v>{label}</v></c><c><v>{amount}</v></c></row>"
+        );
+        let mut sheets = [("收款", cash.as_str()), ("用量", ordinary)];
+        for _ in 0..2 {
+            let mut archive = zip::ZipWriter::new(File::create(&file).unwrap());
+            let mut part = |path: &str, xml: String| {
+                archive
+                    .start_file(path, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                archive.write_all(xml.as_bytes()).unwrap();
+            };
+            part("xl/workbook.xml", format!(
+                "<workbook xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets>
+                 <sheet name='{}' sheetId='1' r:id='s1'/><sheet name='{}' sheetId='2' r:id='s2'/>
+                 </sheets></workbook>",sheets[0].0, sheets[1].0));
+            part(
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships>
+                 <Relationship Id='s1' Type='worksheet' Target='worksheets/sheet1.xml'/>
+                 <Relationship Id='s2' Type='worksheet' Target='worksheets/sheet2.xml'/>
+                 </Relationships>"
+                    .into(),
+            );
+            for (i, (_, rows)) in sheets.iter().enumerate() {
+                part(
+                    &format!("xl/worksheets/sheet{}.xml", i + 1),
+                    format!("<worksheet><sheetData>{rows}</sheetData></worksheet>"),
+                );
+            }
+            archive.finish().unwrap();
+            let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
+            for cap in [100, 250] {
+                req.parser_limits.document_excerpt_max_chars = cap;
+                let parsed = parse(&req).unwrap();
+                parsed.validate().unwrap();
+                assert!(parsed.content.chars().count() <= cap as usize);
+                assert_eq!(parsed.content.contains("行政耗材"), cap == 250);
+                assert_eq!(parsed.content.contains("128.5"), cap == 250);
+                assert!(parsed.content.contains("项目 | 金额"));
+                let (line, refs) = units(&parsed)
+                    .find(|(line, _)| line.contains(label))
+                    .unwrap();
+                assert!(line.contains(amount));
+                assert_eq!(refs[0].label.as_deref(), Some("收款"));
+                assert_eq!(
+                    (refs[0].start, refs[0].column_start, refs[0].column_end),
+                    (3, Some(1), Some(3))
+                );
+            }
+            sheets.reverse();
+        }
+    }
+}
+
+#[test]
+fn sampled_late_header_qualifies_its_total_without_the_previous_unit() {
+    let mut rows = "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>
+        <row><c><v>金额单位：万元</v></c></row>"
+        .to_owned();
+    for n in 3..53 {
+        rows.push_str(&format!(
+            "<row><c><v>合同{n}</v></c><c r='V{n}'><v>{n}</v></c></row>"
+        ));
+    }
+    rows.push_str(
+        "<row><c><v>项目</v></c><c r='V53'><v>数量</v></c></row>
+        <row><c><v>合计</v></c><c r='V54'><v>350</v></c></row>",
+    );
+    for limit in [1, 2, 3, 50, 100] {
+        for cap in [100, 6000] {
+            let parsed = preview_rows(&rows, cap, limit);
+            let (line, refs) = units(&parsed)
+                .find(|(line, _)| line.starts_with("V54 "))
+                .unwrap();
+            assert!(!line.contains("金额") && !line.contains("万元"), "{line}");
+            assert_eq!(line.contains("数量"), limit >= 2);
+            assert!(line.contains("= 350"));
+            assert_eq!((refs[0].start, refs[0].column_start), (54, Some(22)));
+            assert!(refs.iter().all(|r| matches!(r.start, 53 | 54)));
+            assert_eq!(
+                refs.iter()
+                    .any(|r| r.start == 53 && r.column_start == Some(22)),
+                limit >= 2
+            );
+            let read = parsed
+                .evidence_audit
+                .as_ref()
+                .unwrap()
+                .read_ranges
+                .as_ref()
+                .unwrap();
+            assert!(
+                read.iter()
+                    .map(|r| r.start)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    <= limit as usize
+            );
+            assert!(parsed.content.chars().count() <= cap as usize);
+        }
+    }
+}
+
+#[test]
+fn later_headers_cannot_evict_an_exception_without_a_competing_fact() {
+    let rows = "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>
+        <row><c><v>金额单位：万元</v></c></row>
+        <row><c><v>退款异常</v></c><c r='V3'><v>888</v></c></row>
+        <row><c><v>项目</v></c><c r='V4'><v>数量</v></c></row>
+        <row><c><v>数量单位：件</v></c></row>
+        <row><c><v>普通</v></c><c r='V6'><v>4</v></c></row>";
+    for (chars, count) in [(100, 3), (6000, 3), (100, 6), (6000, 6)] {
+        let parsed = preview_rows(rows, chars, count);
+        let (line, refs) = units(&parsed).find(|(s, _)| s.contains("888")).unwrap();
+        assert_eq!(line, "V3 金额 = 888（A3 退款异常）（金额单位：万元）");
+        assert_eq!(
+            refs.iter()
+                .map(|r| (r.start, r.column_start.unwrap()))
+                .collect::<Vec<_>>(),
+            [(3, 22), (1, 22), (3, 1), (2, 1)]
+        );
+        assert_eq!(parsed.content.contains("V6=4"), count == 6 && chars == 6000);
+    }
+}
+
+#[test]
+fn a_new_unit_after_detail_never_reuses_the_old_amount_scope() {
+    let rows = "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>
+        <row><c><v>金额单位：万元</v></c></row>
+        <row><c><v>甲</v></c><c r='V3'><v>12</v></c></row>
+        <row><c><v>数量单位：件</v></c></row>
+        <row><c><v>合计</v></c><c r='V5'><v>350</v></c></row>";
+    for limit in [3, 5] {
+        let parsed = preview_rows(rows, 4096, limit);
+        let (line, refs) = units(&parsed).find(|(s, _)| s.starts_with("V5 ")).unwrap();
+        assert_eq!(line, "V5 = 350（A5 合计）");
+        assert!(refs.iter().all(|r| r.start == 5));
+        let last = parsed.content.rsplit("## Sheet:").next().unwrap();
+        assert!(last.contains("数量单位：件") && !last.contains("万元"));
+    }
+}
+
+#[test]
+fn unidentified_text_is_not_a_column_name_for_a_later_total() {
+    let parsed = preview_rows(
+        "<row><c><v>甲公司</v></c><c r='V1'><v>未确认</v></c></row>
+         <row><c><v>合计</v></c><c r='V2'><v>350</v></c></row>",
+        4096,
+        2,
+    );
+    let (line, refs) = units(&parsed).find(|(s, _)| s.starts_with("V2 ")).unwrap();
+    assert_eq!(line, "V2 = 350（A2 合计）");
+    assert!(refs.iter().all(|r| r.start == 2));
+}
+
+#[test]
+fn a_new_section_does_not_inherit_blank_column_labels_or_person_identity() {
+    for (label, expected) in [("", "列3 = 7"), ("数量", "数量 = 7")] {
+        let rows = format!(
+            "<row><c><v>姓名</v></c><c><v>数量</v></c><c><v>金额（万元）</v></c></row>
+            <row><c><v>甲</v></c><c><v>12</v></c><c><v>860.50</v></c></row>
+            <row><c><v>乙</v></c><c><v>8</v></c><c><v>269.25</v></c></row>
+            <row><c><v>项目</v></c><c><v>负责人</v></c><c><v>{label}</v></c></row>
+            <row><c r='C5'><v>数量单位：件</v></c></row>
+            <row><c><v>丙</v></c><c><v>一组</v></c><c><v>7</v></c></row>
+            <row><c><v>丁</v></c><c><v>二组</v></c><c><v>7</v></c></row>
+            <row><c r='B8'><v>1</v></c><c><v>7</v></c></row>"
+        );
+        let parsed = preview_rows(&rows, 4096, 8);
+        let (summary, ranges) = units(&parsed).find(|(s, _)| s.contains(expected)).unwrap();
+        assert!(!summary.contains("万元"));
+        assert!(ranges.iter().all(|r| r.start >= 6 && r.end <= 9));
+        assert!(!parsed.content.contains("未标姓名"));
+        assert!(!parsed.content.contains("金额（万元） = 7"));
+    }
+}
+
+#[test]
+fn amount_rows_are_not_unit_notes_or_implicit_headers() {
+    use daily_parsers::contract::ContentUnitKind::{TableRow, Total};
+    for (first, label, amount, kind) in [
+        (
+            "<c><v>项目</v></c><c><v>金额</v></c>",
+            "收款单位：甲公司",
+            "1275.82",
+            TableRow,
+        ),
+        (
+            "<c><v>项目</v></c><c><v>金额</v></c>",
+            "付款单位：乙公司",
+            "-250.50",
+            TableRow,
+        ),
+        (
+            "<c><v>金额单位：万元</v></c>",
+            "期末余额",
+            "1275.82",
+            TableRow,
+        ),
+        ("<c><v>单位：万元</v></c>", "合计", "77", Total),
+    ] {
+        let rows =
+            format!("<row>{first}</row><row><c><v>{label}</v></c><c><v>{amount}</v></c></row>");
+        for cap in [100, 4096] {
+            let parsed = preview_rows(&rows, cap, 2);
+            let (index, (line, refs)) = units(&parsed)
+                .enumerate()
+                .find(|(_, (s, _))| s.contains(amount))
+                .unwrap();
+            assert!(line.contains(label));
+            assert_eq!(
+                (refs[0].start, refs[0].column_start, refs[0].column_end),
+                (2, Some(1), Some(3))
+            );
+            let audit = parsed.evidence_audit.unwrap();
+            assert_eq!(audit.content_units.unwrap()[index].kind, kind);
+            assert_eq!(audit.usable_chars, Some(line.chars().count() as u64));
+        }
+    }
+}
+
+#[test]
 fn worksheet_gap_stops_old_labels_until_the_next_header() {
     let result = preview_rows(
         "<row><c><v>项目</v></c><c r='V1'><v>金额</v></c></row>

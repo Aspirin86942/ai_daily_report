@@ -1,6 +1,6 @@
 use super::model::{
-    column_name, exception, is_header_row, render_row, total, unit, unit_columns, CellRef, Field,
-    PreviewSheet, XlsxBudget, XlsxRow,
+    column_name, exception, render_row, total, unit_columns, CellRef, Field, PreviewSheet,
+    XlsxBudget, XlsxRow,
 };
 use super::summary::{xlsx_band_rows, xlsx_unidentified_numeric_rows, xlsx_window_summaries};
 use crate::contract::{AuditTextBuilder, ContentUnitKind, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT};
@@ -17,10 +17,6 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    fn raw(&self) -> bool {
-        !self.source.cells.is_empty() && self.source.kind != ContentUnitKind::Placeholder
-    }
-
     fn structural(&self) -> bool {
         matches!(
             self.source.kind,
@@ -33,7 +29,10 @@ impl Candidate<'_> {
     }
 
     fn priority(&self) -> usize {
-        let signal = match &self.field {
+        if self.source.cells.is_empty() {
+            return 4;
+        }
+        match &self.field {
             Some(f) if exception(f.value.text) => 0,
             Some(f) if f.key_exception => 1,
             None if self.source.cells.iter().any(|cell| exception(cell)) => 0,
@@ -43,11 +42,11 @@ impl Candidate<'_> {
                         || v.eq_ignore_ascii_case("total")
                 }) =>
             {
-                return 5
+                3
             }
-            _ => 2,
-        };
-        3 * usize::from(self.source.kind != ContentUnitKind::Total) + signal
+            _ if self.source.kind == ContentUnitKind::Total => 2,
+            _ => 3,
+        }
     }
 }
 
@@ -58,7 +57,6 @@ fn visit_fields<'a>(
 ) {
     let mut header = None;
     let mut units = None;
-    let mut data_since_unit = false;
     let mut labels = None;
     for row in rows {
         if columns.is_empty() {
@@ -67,18 +65,13 @@ fn visit_fields<'a>(
         }
         match row.kind {
             ContentUnitKind::TableHeader => {
-                if data_since_unit {
-                    units = None;
-                }
                 header = Some(row);
                 labels = None;
             }
             ContentUnitKind::Unit => {
                 units = Some(row);
-                data_since_unit = false;
                 labels = None;
             }
-            ContentUnitKind::TableRow | ContentUnitKind::Total => data_since_unit = true,
             _ => {}
         }
         let split = row.kind == ContentUnitKind::Total
@@ -127,8 +120,6 @@ struct SheetSelection<'a> {
     rows: Vec<Candidate<'a>>,
     covered: usize,
     covered_slots: usize,
-    raw_cost: usize,
-    raw_slots: usize,
 }
 
 impl<'a> SheetSelection<'a> {
@@ -139,8 +130,7 @@ impl<'a> SheetSelection<'a> {
     ) -> Self {
         let mut rows = Vec::with_capacity(input.size_hint().1.unwrap_or_default());
         let mut required = heading.chars().count() + 1;
-        let mut raw_cost = required;
-        let (mut prefix_slots, mut raw_slots) = (1, 1);
+        let mut prefix_slots = 1;
         visit_fields(input, columns, |source, field| {
             let cost = field.as_ref().map_or_else(|| source.chars(), Field::chars);
             let slots = 1 + usize::from(source.separator.is_some());
@@ -158,10 +148,6 @@ impl<'a> SheetSelection<'a> {
                 row.required = required;
                 row.prefix_slots = prefix_slots;
             }
-            if row.raw() {
-                raw_cost += row.cost;
-                raw_slots += slots;
-            }
             rows.push(row);
         });
         Self {
@@ -169,8 +155,6 @@ impl<'a> SheetSelection<'a> {
             rows,
             covered: 0,
             covered_slots: 0,
-            raw_cost,
-            raw_slots,
         }
     }
 
@@ -233,17 +217,16 @@ fn prepare_sheets(
                 *truncated = true;
                 return prepared;
             }
-            let first_part = !rows[0].gap_before;
             let heading = format!("## Sheet: {}", escape_markdown_cell(sheet.name.clone()));
             let col_count = sheet.columns.len();
             let positioned = sheet.columns.last().is_some_and(|col| *col > 12)
                 || !sheet.columns.iter().copied().eq(1..=col_count);
-            let header_index = rows.iter().position(|row| is_header_row(&row.cells));
-            let implicit_header = (first_part && rows.len() > 1)
-                .then(|| usize::from(rows[0].cells.iter().any(|cell| unit(cell))));
-            let labels = &rows[header_index.unwrap_or(0)].cells;
-            let identity_columns: Vec<_> = labels
+            let header_index = rows
                 .iter()
+                .position(|row| row.kind == ContentUnitKind::TableHeader);
+            let identity_columns: Vec<_> = header_index
+                .into_iter()
+                .flat_map(|index| &rows[index].cells)
                 .enumerate()
                 .filter_map(|(index, label)| {
                     matches!(label.trim(), "姓名" | "月份" | "Name" | "Date").then_some(index)
@@ -265,7 +248,7 @@ fn prepare_sheets(
                     break;
                 }
                 let mut cells = std::mem::take(&mut row.cells);
-                let metadata = first_part && header_index.is_some_and(|header| index < header);
+                let metadata = header_index.is_some_and(|header| index < header);
                 let (line, ranges) = render_row(
                     &sheet.name,
                     row.number,
@@ -277,7 +260,6 @@ fn prepare_sheets(
                 for range in &ranges {
                     builder.read(range.clone());
                 }
-                let unit_line = cells.iter().any(|c| unit(c));
                 let formula_padding = row.formula
                     && !identity_columns.is_empty()
                     && identity_columns.iter().all(|column| {
@@ -291,14 +273,8 @@ fn prepare_sheets(
                         .all(|value| value.parse::<f64>().is_ok_and(|number| number == 0.0));
                 let kind = if formula_padding {
                     ContentUnitKind::Placeholder
-                } else if unit_line {
-                    ContentUnitKind::Unit
-                } else if is_header_row(&cells) || metadata || implicit_header == Some(index) {
-                    ContentUnitKind::TableHeader
-                } else if row.total || cells.iter().any(|c| total(c)) {
-                    ContentUnitKind::Total
                 } else {
-                    ContentUnitKind::TableRow
+                    row.kind
                 };
                 rendered.push(XlsxRow {
                     text: line,
@@ -339,8 +315,6 @@ fn select_rows<'a>(
     select_until: Instant,
     truncated: &mut bool,
 ) -> Vec<SheetSelection<'a>> {
-    // All rows are already read within the physical limits. Share the rendering
-    // budget across sheets before giving any sheet its remaining bulk rows.
     let mut choices: Vec<_> = prepared
         .iter()
         .map(|(h, rows, columns)| {
@@ -352,81 +326,27 @@ fn select_rows<'a>(
             SheetSelection::new(h, ready, columns)
         })
         .collect();
-    let raw_cost: usize = choices.iter().map(|sheet| sheet.raw_cost).sum();
-    let raw_slots: usize = choices.iter().map(|sheet| sheet.raw_slots).sum();
+    // Across the whole workbook take raw signals before ordinary rows, then summaries.
+    // Within a priority give each sheet one turn before its next row.
+    let mut order = Vec::new();
+    for (sheet, choice) in choices.iter().enumerate() {
+        let mut turns = [0; 5];
+        for (index, row) in choice.rows.iter().enumerate() {
+            if row.source.kind.is_usable() && row.cost <= remaining {
+                let rank = row.priority();
+                order.push((rank, turns[rank], sheet, index));
+                turns[rank] += 1;
+            }
+        }
+    }
+    order.sort_unstable();
     let mut slots = MAX_CONTENT_UNITS - 1;
-    let all_raw_fit = raw_cost <= remaining && raw_slots <= slots;
-    for choice in &mut choices {
-        if all_raw_fit {
-            for row in choice.rows.iter_mut().filter(|r| r.raw()) {
-                row.selected = true;
-                choice.covered = row.required;
-                choice.covered_slots = row.prefix_slots;
-            }
-        } else if let Some(i) = choice
-            .rows
-            .iter()
-            .position(|r| r.raw() && r.source.kind.is_usable())
-        {
-            let first = &choice.rows[i];
-            let displaces_signal = first.priority() == 5
-                && choice.rows[i + 1..].iter().any(|r| {
-                    let cost = r.cost + r.required;
-                    cost <= remaining
-                        && r.prefix_slots < slots
-                        && (cost + first.cost > remaining || r.prefix_slots + 1 == slots)
-                        && r.raw()
-                        && r.source.kind.is_usable()
-                        && r.priority() < 5
-                });
-            if !displaces_signal {
-                choice.admit(i, &mut remaining, &mut slots);
-            }
-        }
-    }
-    if all_raw_fit {
-        remaining -= raw_cost;
-        slots -= raw_slots;
-    }
-    let mut orders = Vec::new();
-    let mut cheapest = usize::MAX;
-    for choice in &choices {
-        let mut order: [Vec<usize>; 7] = Default::default();
-        if slots > 0 && remaining > 0 && Instant::now() < select_until {
-            for (i, row) in choice.rows.iter().enumerate() {
-                if row.source.kind.is_usable() && !row.selected && row.cost <= remaining {
-                    cheapest = cheapest.min(row.cost);
-                    let priority = if !row.raw() && raw_slots >= MAX_CONTENT_UNITS {
-                        6
-                    } else {
-                        row.priority()
-                    };
-                    order[priority].push(i);
-                }
-            }
-        }
-        orders.push(order.into_iter().flatten());
-    }
-    while slots > 0 && remaining >= cheapest && Instant::now() < select_until {
-        let mut progress = false;
-        for (choice, order) in choices.iter_mut().zip(&mut orders) {
-            if let Some(row) = order.next() {
-                choice.admit(row, &mut remaining, &mut slots);
-                progress = true;
-                if remaining < cheapest {
-                    break;
-                }
-            }
-        }
-        if !progress {
+    for (_, _, sheet, index) in order {
+        if slots == 0 || Instant::now() >= select_until {
+            *truncated = true;
             break;
         }
-    }
-    if slots == 0 && all_raw_fit {
-        *truncated |= choices
-            .iter()
-            .flat_map(|c| &c.rows)
-            .any(|r| !r.selected && r.source.cells.is_empty() && r.cost <= remaining);
+        choices[sheet].admit(index, &mut remaining, &mut slots);
     }
     choices
 }

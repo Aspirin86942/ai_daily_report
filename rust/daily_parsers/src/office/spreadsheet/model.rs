@@ -3,7 +3,7 @@ use crate::contract::{
     MAX_RANGE_LABEL_CHARS,
 };
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 pub(in crate::office) const DIRECTORY_LIMIT: usize = 1024;
@@ -208,6 +208,9 @@ fn unit_scope(value: &str) -> Option<&str> {
         return (!note.trim().is_empty()).then_some("");
     }
     let (scope, tail) = value.split_once("单位")?;
+    if matches!(scope.trim(), "收款" | "付款") {
+        return None;
+    }
     let note = tail
         .strip_prefix(['：', ':'])
         .or_else(|| tail.strip_prefix(' '))?;
@@ -313,18 +316,20 @@ pub(super) struct SampleRow<T> {
     pub number: u64,
     pub cells: Vec<T>,
     pub formula: bool,
-    pub total: bool,
+    pub kind: ContentUnitKind,
     pub gap_before: bool,
 }
 
-// Keep the first structural rows, then source-marked totals/exceptions, then ordinary rows.
-// Ties between ordinary rows preserve the original prefix and stable window statistics.
+type SourceRow = SampleRow<(usize, String)>;
+
+// A header cannot evict an observed exception until a better fact needs it.
 pub(in crate::office) struct SheetSample {
     name: String,
     limit: usize,
-    rows: BTreeMap<(u8, u64), SampleRow<(usize, String)>>,
+    rows: BTreeMap<(u8, u64), SourceRow>,
+    pending: VecDeque<SourceRow>,
     gaps: Vec<u64>,
-    seen: usize,
+    last_fact: Option<u64>,
     priority: u8,
     pub truncated: bool,
 }
@@ -335,8 +340,9 @@ impl SheetSample {
             name: name.chars().take(MAX_RANGE_LABEL_CHARS).collect(),
             limit: limit.min(MAX_CONTENT_UNITS),
             rows: BTreeMap::new(),
+            pending: VecDeque::new(),
             gaps: Vec::new(),
-            seen: 0,
+            last_fact: None,
             priority: 0,
             truncated: false,
         }
@@ -345,15 +351,16 @@ impl SheetSample {
     fn row_key(priority: u8, number: u64) -> (u8, u64) {
         (
             priority,
-            if matches!(priority, 3 | 4) {
-                number
-            } else {
+            if priority == 1 {
                 u64::MAX - number
+            } else {
+                number
             },
         )
     }
 
     pub fn gap(&mut self, number: u64) {
+        self.pending.retain(|row| row.number != number);
         for priority in [1, 3, 4, 5] {
             if self.rows.remove(&Self::row_key(priority, number)).is_some() {
                 break;
@@ -370,61 +377,83 @@ impl SheetSample {
         formula: bool,
         sum: bool,
     ) {
-        if cells.is_empty() {
+        if cells.is_empty() || self.limit == 0 {
             return;
         }
-        let values = || cells.iter().map(|(_, v)| v.as_ref());
-        let (mut has_unit, mut has_total, mut special) = (false, sum, false);
-        for value in values().filter(|s| may_contain_label(s)) {
-            has_unit = has_unit || unit(value);
-            has_total = has_total || total(value);
-            special = special || exception(value);
+        let values = || cells.iter().map(|(_, v)| v.as_ref().trim());
+        let kind = if sum {
+            ContentUnitKind::Total
+        } else if values().all(unit) {
+            ContentUnitKind::Unit
+        } else if cells.len() >= 2 && is_header_row_values(values()) {
+            ContentUnitKind::TableHeader
+        } else if values().any(total) {
+            ContentUnitKind::Total
+        } else {
+            ContentUnitKind::TableRow
+        };
+        let special = kind.is_usable() && values().any(exception);
+        let row = || SampleRow {
+            number,
+            cells: cells.into_iter().map(|(col, v)| (col, v.into())).collect(),
+            formula,
+            kind,
+            gap_before: false,
+        };
+        if !kind.is_usable() {
+            // Only consecutive headers and notes share a scope. Remember the break
+            // even if sampling later discards every intervening detail row.
+            if let Some(previous) = self.last_fact.take() {
+                self.pending.clear();
+                self.gaps.push(previous);
+            }
+            self.pending.push_back(row());
+            if self.pending.len() >= self.limit {
+                self.truncated = true;
+                self.gaps.push(self.pending.pop_front().unwrap().number);
+            }
+            return;
         }
-        let header = self.seen < 8 && is_header_row_values(values());
-        let priority = if self.seen == 0 || header || has_unit {
-            5
-        } else if has_total {
+        self.last_fact = Some(number);
+        let priority = if special {
             4
-        } else if special {
+        } else if kind == ContentUnitKind::Total {
             3
         } else {
             1
         };
-        self.seen += 1;
-        self.priority = self.priority.max(if special || has_total {
+        self.priority = self.priority.max(if priority > 1 {
             4
-        } else if header {
-            2
-        } else {
+        } else if self.pending.is_empty() {
             1
+        } else {
+            2
         });
         let key = Self::row_key(priority, number);
-        if self.rows.len() == self.limit {
-            self.truncated = true;
-            if self
-                .rows
-                .first_key_value()
-                .is_some_and(|(first, _)| *first >= key)
-            {
-                return;
-            }
-            self.rows.pop_first();
+        let excess = (self.rows.len() + self.pending.len() + 1).saturating_sub(self.limit);
+        self.truncated |= excess != 0;
+        if self.rows.keys().take(excess).any(|k| k.0 != 5 && *k >= key) {
+            return;
         }
-        self.rows.insert(
-            key,
-            SampleRow {
-                number,
-                cells: cells.into_iter().map(|(col, v)| (col, v.into())).collect(),
-                formula,
-                total: sum,
-                gap_before: false,
-            },
-        );
+        for _ in 0..excess {
+            let (_, old) = self.rows.pop_first().unwrap();
+            if !old.kind.is_usable() {
+                self.gaps.push(old.number);
+            }
+        }
+        for note in self.pending.drain(..) {
+            self.rows.insert(Self::row_key(5, note.number), note);
+        }
+        self.rows.insert(key, row());
     }
 
     pub fn finish(mut self, max_columns: usize, cell_limit: usize) -> PreviewSheet {
+        let spare = self.limit - self.rows.len();
+        self.truncated |= self.pending.len() > spare;
+        for note in self.pending.into_iter().take(spare) {
+            self.rows.insert(Self::row_key(5, note.number), note);
+        }
         let mut rows: Vec<_> = self.rows.into_values().collect();
-        self.gaps.sort_unstable();
         let limit = max_columns.min(MAX_RANGES_PER_UNIT);
         let mut columns: Vec<_> = rows
             .iter()
@@ -447,7 +476,11 @@ impl SheetSample {
         let max_rows = cell_limit / columns.len().max(1);
         if rows.len() > max_rows {
             // Preserve the higher-priority samples under the dense allocation limit.
-            rows.drain(..rows.len() - max_rows);
+            for row in rows.drain(..rows.len() - max_rows) {
+                if !row.kind.is_usable() {
+                    self.gaps.push(row.number);
+                }
+            }
             truncated = true;
         }
         rows.sort_by_key(|row| row.number);
@@ -462,7 +495,9 @@ impl SheetSample {
             columns,
             rows: Vec::with_capacity(rows.len()),
         };
+        self.gaps.sort_unstable();
         let mut gaps = self.gaps.into_iter().peekable();
+        let mut gap_before = false;
         for row in rows {
             let mut values = vec![String::new(); sheet.columns.len()];
             for (col, value) in row.cells {
@@ -472,9 +507,9 @@ impl SheetSample {
             }
             if values.iter().all(String::is_empty) {
                 sheet.truncated = true;
+                gap_before |= !row.kind.is_usable();
                 continue;
             }
-            let mut gap_before = false;
             while gaps.next_if(|&n| n < row.number).is_some() {
                 gap_before = true;
             }
@@ -482,8 +517,8 @@ impl SheetSample {
                 number: row.number,
                 cells: values,
                 formula: row.formula,
-                total: row.total,
-                gap_before,
+                kind: row.kind,
+                gap_before: std::mem::take(&mut gap_before),
             });
         }
         sheet
@@ -514,6 +549,7 @@ pub(in crate::office) fn probe_order(names: &[String], max_sheets: usize) -> Vec
     indexes
 }
 
+#[cfg(test)]
 pub(super) fn is_header_row(cells: &[String]) -> bool {
     is_header_row_values(cells.iter().map(String::as_str))
 }
@@ -532,6 +568,9 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         "交易日期",
         "交易币种",
         "交易金额",
+        "摘要",
+        "收款单位",
+        "付款单位",
         "收款方名称",
         "总计",
         "所属公司",
@@ -568,7 +607,7 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
             return false;
         }
         let label = cell.split(['(', '（']).next().unwrap_or(cell).trim();
-        labels += usize::from(LABELS.contains(&label));
+        labels += usize::from(LABELS.contains(&label) || label.ends_with("金额"));
     }
     labels >= 2
 }
