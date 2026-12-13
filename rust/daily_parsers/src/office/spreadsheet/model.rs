@@ -217,7 +217,7 @@ fn unit_scope(value: &str) -> Option<&str> {
     (!note.trim().is_empty()).then_some(scope.trim())
 }
 
-pub(super) fn unit(value: &str) -> bool {
+fn unit(value: &str) -> bool {
     unit_scope(value).is_some()
 }
 
@@ -321,6 +321,7 @@ pub(super) struct SampleRow<T> {
 }
 
 type SourceRow = SampleRow<(usize, String)>;
+const STRUCTURE: u8 = 5;
 
 // A header cannot evict an observed exception until a better fact needs it.
 pub(in crate::office) struct SheetSample {
@@ -361,7 +362,7 @@ impl SheetSample {
 
     pub fn gap(&mut self, number: u64) {
         self.pending.retain(|row| row.number != number);
-        for priority in [1, 3, 4, 5] {
+        for priority in [1, 3, 4, STRUCTURE] {
             if self.rows.remove(&Self::row_key(priority, number)).is_some() {
                 break;
             }
@@ -432,7 +433,12 @@ impl SheetSample {
         let key = Self::row_key(priority, number);
         let excess = (self.rows.len() + self.pending.len() + 1).saturating_sub(self.limit);
         self.truncated |= excess != 0;
-        if self.rows.keys().take(excess).any(|k| k.0 != 5 && *k >= key) {
+        if self
+            .rows
+            .keys()
+            .take(excess)
+            .any(|k| k.0 != STRUCTURE && *k >= key)
+        {
             return;
         }
         for _ in 0..excess {
@@ -442,7 +448,8 @@ impl SheetSample {
             }
         }
         for note in self.pending.drain(..) {
-            self.rows.insert(Self::row_key(5, note.number), note);
+            self.rows
+                .insert(Self::row_key(STRUCTURE, note.number), note);
         }
         self.rows.insert(key, row());
     }
@@ -451,7 +458,8 @@ impl SheetSample {
         let spare = self.limit - self.rows.len();
         self.truncated |= self.pending.len() > spare;
         for note in self.pending.into_iter().take(spare) {
-            self.rows.insert(Self::row_key(5, note.number), note);
+            self.rows
+                .insert(Self::row_key(STRUCTURE, note.number), note);
         }
         let mut rows: Vec<_> = self.rows.into_values().collect();
         let limit = max_columns.min(MAX_RANGES_PER_UNIT);
@@ -567,7 +575,6 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         "序号",
         "交易日期",
         "交易币种",
-        "交易金额",
         "摘要",
         "收款单位",
         "付款单位",
@@ -580,11 +587,9 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         "项目名称",
         "名称",
         "数量",
-        "金额",
         "单位",
         "余额",
         "差异",
-        "差异金额",
         "异常说明",
         "状态",
         "结果",
@@ -592,7 +597,6 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         "预算额",
         "实付额",
         "实收额",
-        "实际金额",
         "Name",
         "Amount",
         "Date",

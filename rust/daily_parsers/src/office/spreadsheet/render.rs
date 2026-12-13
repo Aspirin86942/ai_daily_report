@@ -329,24 +329,33 @@ fn select_rows<'a>(
     // Across the whole workbook take raw signals before ordinary rows, then summaries.
     // Within a priority give each sheet one turn before its next row.
     let mut order = Vec::new();
-    for (sheet, choice) in choices.iter().enumerate() {
-        let mut turns = [0; 5];
+    let mut turns = [0; 5];
+    let mut heading = "";
+    for (section, choice) in choices.iter().enumerate() {
+        if heading != choice.heading {
+            turns.fill(0);
+            heading = choice.heading;
+        }
         for (index, row) in choice.rows.iter().enumerate() {
+            if index % 256 == 0 && Instant::now() >= select_until {
+                *truncated = true;
+                return choices;
+            }
             if row.source.kind.is_usable() && row.cost <= remaining {
                 let rank = row.priority();
-                order.push((rank, turns[rank], sheet, index));
+                order.push((rank, turns[rank], section, index));
                 turns[rank] += 1;
             }
         }
     }
     order.sort_unstable();
     let mut slots = MAX_CONTENT_UNITS - 1;
-    for (_, _, sheet, index) in order {
+    for (_, _, section, index) in order {
         if slots == 0 || Instant::now() >= select_until {
             *truncated = true;
             break;
         }
-        choices[sheet].admit(index, &mut remaining, &mut slots);
+        choices[section].admit(index, &mut remaining, &mut slots);
     }
     choices
 }
@@ -387,6 +396,34 @@ fn write_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_section_is_not_a_second_turn_for_the_same_sheet() {
+        let section = |name: &str, value: &str| {
+            let row = XlsxRow {
+                text: value.into(),
+                kind: ContentUnitKind::TableRow,
+                cells: vec![value.into()],
+                ranges: vec![],
+                separator: None,
+            };
+            (name.to_owned(), vec![row], vec![])
+        };
+        let input = [
+            section("A", "101"),
+            section("A", "102"),
+            section("B", "303"),
+        ];
+        let budget = "A\n101\nB\n303\n".len();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let choices = select_rows(&input, budget, deadline, &mut false);
+        let kept: Vec<_> = choices
+            .iter()
+            .filter(|s| s.covered != 0)
+            .map(|s| s.heading)
+            .collect();
+        assert_eq!(kept, ["A", "B"]);
+    }
 
     #[test]
     fn gaps_do_not_shift_physical_rows_or_promote_the_first_survivor() {
