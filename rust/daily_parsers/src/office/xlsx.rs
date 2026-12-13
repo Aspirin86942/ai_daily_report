@@ -47,6 +47,7 @@ pub(super) fn parse<R: Read + Seek>(
         std::str::from_utf8(&rels).map_err(|e| e.to_string())?,
         deadline,
     )?;
+    let paths = xml::sheet_paths(&refs, &relationships);
     let names: Vec<_> = refs.iter().map(|s| s.name.clone()).collect();
     let (strings, strings_partial) = if parts.contains("xl/sharedStrings.xml") {
         let (xml, partial) = parts.read("xl/sharedStrings.xml", PART_LIMIT)?;
@@ -72,7 +73,7 @@ pub(super) fn parse<R: Read + Seek>(
             break;
         }
         let sheet = &refs[index];
-        let Some(Some(path)) = relationships.get(&sheet.rel_id) else {
+        let Some(path) = paths[index] else {
             truncated = true;
             continue;
         };

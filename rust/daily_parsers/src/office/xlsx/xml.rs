@@ -1,8 +1,10 @@
 use crate::office::parts::{
-    attr_value, attributes, unescape_text, MAX_CELL_BYTES, MAX_ROW_BYTES, MAX_XML_DEPTH,
+    attributes, unescape_text, MAX_CELL_BYTES, MAX_ROW_BYTES, MAX_XML_DEPTH,
 };
+use office_oxide::core::xml::ns;
 use quick_xml::errors::SyntaxError;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::ResolveResult;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -13,7 +15,8 @@ mod tests;
 #[derive(Debug, Clone)]
 pub(super) struct SheetRef {
     pub(super) name: String,
-    pub(super) rel_id: String,
+    rel_id: String,
+    sheet_id: Option<u32>,
 }
 
 pub(super) struct Cell<'a> {
@@ -23,13 +26,6 @@ pub(super) struct Cell<'a> {
     pub(super) shared: bool,
     pub(super) text: Cow<'a, str>,
     pub(super) formula: Cow<'a, str>,
-    field: CellField,
-}
-
-enum CellField {
-    Ignore,
-    Text,
-    Formula,
 }
 
 const MAX_TEXT_BYTES: usize = 128 * 1024;
@@ -69,18 +65,35 @@ pub(super) fn parse_workbook_sheets(
     deadline: Instant,
 ) -> Result<(Vec<SheetRef>, bool), String> {
     let mut sheets = Vec::new();
-    let finished = visit_directory(xml, b"sheet", deadline, |e| {
-        let name = attr_value(&e, b"name")?.unwrap_or_else(|| "Sheet".to_string());
-        let rel_id = attr_value(&e, b"id")?.unwrap_or_default();
-        if !rel_id.is_empty() {
+    let mut limited = false;
+    let finished = visit_directory(
+        xml,
+        &[b"workbook", b"sheets", b"sheet"],
+        deadline,
+        |xml, e| {
             if sheets.len() >= max_sheets {
                 return Ok(false);
             }
-            sheets.push(SheetRef { name, rel_id });
-        }
-        Ok(true)
-    })?;
-    Ok((sheets, !finished))
+            let [name, id, number] = xml.directory_attributes(e, [b"name", b"id", b"sheetId"])?;
+            let sheet_id = number
+                .as_deref()
+                .and_then(|s| s.parse().ok())
+                .filter(|&id| id > 0);
+            let Some((name, rel_id)) = name.zip(id).filter(|(name, id)| {
+                !name.is_empty() && !id.is_empty() && (number.is_none() || sheet_id.is_some())
+            }) else {
+                limited = true;
+                return Ok(true);
+            };
+            sheets.push(SheetRef {
+                name,
+                rel_id,
+                sheet_id,
+            });
+            Ok(true)
+        },
+    )?;
+    Ok((sheets, limited || !finished))
 }
 
 pub(super) fn parse_workbook_relationships(
@@ -88,45 +101,97 @@ pub(super) fn parse_workbook_relationships(
     deadline: Instant,
 ) -> Result<HashMap<String, Option<String>>, String> {
     let mut relationships = HashMap::new();
-    let finished = visit_directory(xml, b"Relationship", deadline, |e| {
-        let [id, target, mode, kind] =
-            attributes(&e, [b"Id", b"Target", b"TargetMode", b"Type"], false)?;
-        if let Some(id) = id {
-            let path = target.filter(|t| {
-                mode.is_none_or(|m| m.eq_ignore_ascii_case("Internal"))
-                    && !t.is_empty()
-                    && !t.contains([':', '\\'])
-                    && !t.starts_with("//")
-                    && kind.is_none_or(|k| k.rsplit('/').next() == Some("worksheet"))
-            });
-            relationships
-                .entry(id.into_owned())
-                .and_modify(|v| *v = None)
-                .or_insert_with(|| path.map(|t| normalize_sheet_target(&t)));
-        }
-        Ok(true)
-    })?;
+    let finished = visit_directory(
+        xml,
+        &[b"Relationships", b"Relationship"],
+        deadline,
+        |xml, e| {
+            let [id, target, mode, kind] =
+                xml.directory_attributes(e, [b"Id", b"Target", b"TargetMode", b"Type"])?;
+            if let Some(id) = id {
+                let path = target.filter(|t| {
+                    mode.is_none_or(|m| m.eq_ignore_ascii_case("Internal"))
+                        && !t.is_empty()
+                        && !t.contains([':', '\\'])
+                        && !t.starts_with("//")
+                        && kind.as_deref().is_none_or(|k| {
+                            k == "worksheet"
+                                || k.as_bytes()
+                                    .strip_suffix(b"/worksheet")
+                                    .is_some_and(|uri| matches!(uri, ns::R | ns::STRICT_R))
+                        })
+                });
+                relationships
+                    .entry(id)
+                    .and_modify(|v| *v = None)
+                    .or_insert_with(|| path.map(|t| normalize_sheet_target(&t)));
+            }
+            Ok(true)
+        },
+    )?;
     if !finished {
         return Err("XLSX relationship parsing reached its deadline".into());
     }
     Ok(relationships)
 }
 
+pub(super) fn sheet_paths<'a>(
+    sheets: &[SheetRef],
+    links: &'a HashMap<String, Option<String>>,
+) -> Vec<Option<&'a str>> {
+    let mut paths = Vec::with_capacity(sheets.len());
+    let mut names = HashMap::new();
+    let mut numbers = HashMap::new();
+    let mut targets = HashMap::new();
+    for (index, sheet) in sheets.iter().enumerate() {
+        let path = links.get(&sheet.rel_id).and_then(Option::as_deref);
+        paths.push(path);
+        for previous in [
+            names.insert(sheet.name.to_lowercase(), index),
+            sheet.sheet_id.and_then(|id| numbers.insert(id, index)),
+            path.and_then(|p| targets.insert(p.to_ascii_lowercase(), index)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths[previous] = None;
+            paths[index] = None;
+        }
+    }
+    paths
+}
+
 fn visit_directory(
     xml: &str,
-    tag: &[u8],
+    path: &[&[u8]],
     deadline: Instant,
-    mut visit: impl FnMut(BytesStart<'_>) -> Result<bool, String>,
+    mut visit: impl FnMut(&WorksheetXml<'_>, &BytesStart<'_>) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let mut xml = WorksheetXml::new(xml.as_bytes(), Some(deadline), None);
     xml.reader.config_mut().trim_text(true);
+    let mut parent = 0;
     while let Some(event) = xml.next(|_| false)? {
         match event {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == tag => {
-                if !visit(e)? {
-                    return Ok(false);
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let level = xml.depth + usize::from(matches!(event, Event::Empty(_)));
+                if level == 1 && !xml.bind_root(e, path[0]) {
+                    return Err("invalid XLSX directory root".into());
+                }
+                if level != parent + 1
+                    || e.local_name().as_ref() != path[parent]
+                    || !xml.spreadsheet_tag(e)
+                {
+                    continue;
+                }
+                if level == path.len() {
+                    if !visit(&xml, e)? {
+                        return Ok(false);
+                    }
+                } else if matches!(event, Event::Start(_)) {
+                    parent = level;
                 }
             }
+            Event::End(_) => parent = parent.min(xml.depth),
             Event::Eof => return Ok(true),
             _ => {}
         }
@@ -146,24 +211,80 @@ fn normalize_sheet_target(target: &str) -> String {
 struct WorksheetXml<'a> {
     reader: quick_xml::Reader<&'a [u8]>,
     namespaces: quick_xml::name::NamespaceResolver,
+    root_ns: Option<&'static [u8]>,
     default_sheet: bool,
     clock: XmlDeadline,
     partial_at: Option<u64>,
     depth: usize,
     text_parent: usize,
+    value_depth: usize,
 }
 
 impl<'a> WorksheetXml<'a> {
+    fn directory_attributes<const N: usize>(
+        &self,
+        tag: &BytesStart<'_>,
+        names: [&[u8]; N],
+    ) -> Result<[Option<String>; N], String> {
+        let mut fields = [const { None }; N];
+        for attr in tag.attributes().with_checks(false) {
+            let attr = attr.map_err(|e| e.to_string())?;
+            let key = if attr.key.local_name().as_ref() == b"id" {
+                match self.namespaces.resolve_attribute(attr.key).0 {
+                    ResolveResult::Bound(uri) if matches!(uri.0, ns::R | ns::STRICT_R) => b"id",
+                    ResolveResult::Unbound if self.root_ns == Some(b"") => b"id",
+                    _ => continue,
+                }
+            } else {
+                attr.key.as_ref()
+            };
+            if let Some(i) = names.iter().position(|&name| name == key) {
+                if fields[i].is_some() {
+                    return Err("ambiguous XLSX directory attribute".into());
+                }
+                fields[i] = Some(
+                    attr.decoded_and_normalized_value(
+                        quick_xml::XmlVersion::Implicit1_0,
+                        tag.decoder(),
+                    )
+                    .map_err(|e| e.to_string())?
+                    .into_owned(),
+                );
+            }
+        }
+        Ok(fields)
+    }
+
     fn new(input: &'a [u8], deadline: Option<Instant>, partial_at: Option<u64>) -> Self {
         Self {
             reader: quick_xml::Reader::from_reader(input),
             namespaces: Default::default(),
-            default_sheet: true,
+            root_ns: None,
+            default_sheet: false,
             clock: XmlDeadline::new(deadline),
             partial_at,
             depth: 0,
             text_parent: 0,
+            value_depth: 0,
         }
+    }
+
+    fn bind_root(&mut self, tag: &BytesStart<'_>, expected: &[u8]) -> bool {
+        if self.root_ns.is_some() || tag.local_name().as_ref() != expected {
+            return false;
+        }
+        self.root_ns = match self.namespaces.resolve_element(tag.name()).0 {
+            ResolveResult::Unbound => Some(b""),
+            ResolveResult::Bound(uri) if expected == b"Relationships" => {
+                (uri.0 == ns::RELATIONSHIPS).then_some(ns::RELATIONSHIPS)
+            }
+            ResolveResult::Bound(uri) => [ns::SML, ns::STRICT_SML]
+                .into_iter()
+                .find(|&valid| uri.0 == valid),
+            ResolveResult::Unknown(_) => None,
+        };
+        self.default_sheet = self.sheet_namespace(quick_xml::name::QName(b"c"));
+        self.root_ns.is_some()
     }
 
     fn spreadsheet_tag(&self, tag: &BytesStart<'_>) -> bool {
@@ -182,14 +303,9 @@ impl<'a> WorksheetXml<'a> {
     }
 
     fn sheet_namespace(&self, name: quick_xml::name::QName<'_>) -> bool {
-        use quick_xml::name::ResolveResult;
         match self.namespaces.resolve_element(name).0 {
-            ResolveResult::Unbound => true,
-            ResolveResult::Bound(ns) => matches!(
-                ns.as_ref(),
-                b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-                    | b"http://purl.oclc.org/ooxml/spreadsheetml/main"
-            ),
+            ResolveResult::Unbound => self.root_ns == Some(b""),
+            ResolveResult::Bound(ns) => self.root_ns == Some(ns.0),
             ResolveResult::Unknown(_) => false,
         }
     }
@@ -271,6 +387,9 @@ impl<'a> WorksheetXml<'a> {
                         return Err("spreadsheet XML document type is unsupported".into())
                     }
                     Event::End(_) => {
+                        if self.depth == self.value_depth {
+                            self.value_depth = 0;
+                        }
                         if self.depth == self.text_parent {
                             self.text_parent = match self.depth {
                                 3 | 6 => self.depth - 1,
@@ -308,6 +427,7 @@ pub(super) fn visit_sheet_rows(
     let mut row_start = None;
     let mut skip_row = false;
     let mut current_cell: Option<Cell<'_>> = None;
+    let mut formula = false;
     let mut truncated = false;
     let mut in_data = false;
     let mut seen_rows = Vec::<u64>::new();
@@ -338,10 +458,7 @@ pub(super) fn visit_sheet_rows(
         let level = xml.depth + usize::from(empty);
         let mut closed = false;
         match event {
-            Event::Start(e) | Event::Empty(e)
-                if level == 1
-                    && (e.local_name().as_ref() != b"worksheet" || !xml.spreadsheet_tag(&e)) =>
-            {
+            Event::Start(e) | Event::Empty(e) if level == 1 && !xml.bind_root(&e, b"worksheet") => {
                 return Ok(true);
             }
             Event::Start(e) if level == 2 && e.local_name().as_ref() == b"sheetData" => {
@@ -352,8 +469,7 @@ pub(super) fn visit_sheet_rows(
             }
             Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"row" => {
                 if !in_data || level != 3 || !xml.spreadsheet_tag(&e) {
-                    truncated = true;
-                    skip_row = true;
+                    truncated |= row_start.is_none();
                     continue;
                 }
                 if read_count >= row_limit {
@@ -383,12 +499,11 @@ pub(super) fn visit_sheet_rows(
                 closed = true
             }
             Event::Start(e) | Event::Empty(e)
-                if row_start.is_some() && e.local_name().as_ref() == b"c" =>
+                if level == 4
+                    && row_start.is_some()
+                    && e.local_name().as_ref() == b"c"
+                    && xml.spreadsheet_tag(&e) =>
             {
-                if level != 4 || !xml.spreadsheet_tag(&e) {
-                    skip_row = true;
-                    continue;
-                }
                 let [address, kind] = attributes(&e, [b"r", b"t"], false)?;
                 let column_index = if let Some(address) = address {
                     let (column, row) =
@@ -421,7 +536,6 @@ pub(super) fn visit_sheet_rows(
                         shared: kind.as_deref() == Some("s"),
                         text: Cow::default(),
                         formula: Cow::default(),
-                        field: CellField::Ignore,
                     });
                 }
             }
@@ -432,31 +546,23 @@ pub(super) fn visit_sheet_rows(
                     row.push(cell);
                 }
             }
-            Event::Start(tag) => {
-                if let Some(cell) = current_cell.as_mut() {
-                    match tag.local_name().as_ref() {
-                        b"v" if level == 5 && xml.spreadsheet_tag(&tag) => {
-                            cell.field = CellField::Text
-                        }
-                        b"t" if xml.visible_text(&tag) => cell.field = CellField::Text,
-                        b"f" if level == 5 && xml.spreadsheet_tag(&tag) => {
-                            cell.field = CellField::Formula
-                        }
-                        _ => {}
-                    }
-                }
+            Event::Start(tag) if current_cell.is_some() => {
+                formula = match tag.local_name().as_ref() {
+                    b"v" if level == 5 && xml.spreadsheet_tag(&tag) => false,
+                    b"f" if level == 5 && xml.spreadsheet_tag(&tag) => true,
+                    b"t" if xml.visible_text(&tag) => false,
+                    _ => continue,
+                };
+                xml.value_depth = level;
             }
-            Event::End(tag) if matches!(tag.local_name().as_ref(), b"v" | b"t" | b"f") => {
-                if let Some(cell) = current_cell.as_mut() {
-                    cell.field = CellField::Ignore;
-                }
-            }
-            event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) if !skip_row => {
+            event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
+                if !skip_row && xml.depth == xml.value_depth =>
+            {
                 if let Some(cell) = current_cell.as_mut().filter(|cell| cell.capture) {
-                    let out = match cell.field {
-                        CellField::Ignore => continue,
-                        CellField::Text => &mut cell.text,
-                        CellField::Formula => &mut cell.formula,
+                    let out = if formula {
+                        &mut cell.formula
+                    } else {
+                        &mut cell.text
                     };
                     skip_row = !append_text(out, event)?;
                 }
@@ -555,7 +661,6 @@ pub(super) fn read_string_table(
 ) -> Result<(Vec<Option<String>>, bool), String> {
     let mut xml = WorksheetXml::new(input, deadline, partial_at);
     let mut result = Vec::new();
-    let mut in_text = false;
     let mut current_text: Cow<'_, str> = Cow::default();
     let mut string_start = None;
     let mut skip_string = false;
@@ -582,7 +687,7 @@ pub(super) fn read_string_table(
         let level = xml.depth + usize::from(matches!(event, Event::Empty(_)));
         match event {
             Event::Start(ref e) | Event::Empty(ref e)
-                if level == 1 && (e.local_name().as_ref() != b"sst" || !xml.spreadsheet_tag(e)) =>
+                if level == 1 && !xml.bind_root(e, b"sst") =>
             {
                 return Err("invalid XLSX shared string table".into());
             }
@@ -591,7 +696,7 @@ pub(super) fn read_string_table(
                     limited = true;
                     continue;
                 }
-                if string_start.is_some() {
+                if string_start.is_some() && level == 3 {
                     return Err("nested XLSX shared string".into());
                 }
                 if level != 2 {
@@ -617,13 +722,10 @@ pub(super) fn read_string_table(
                 string_start = None;
             }
             Event::Start(e) if string_start.is_some() && xml.visible_text(&e) => {
-                in_text = true;
-            }
-            Event::End(e) if e.local_name().as_ref() == b"t" => {
-                in_text = false;
+                xml.value_depth = xml.depth;
             }
             event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
-                if string_start.is_some() && in_text && !skip_string =>
+                if string_start.is_some() && xml.depth == xml.value_depth && !skip_string =>
             {
                 skip_string = !append_text(&mut current_text, event)?;
             }
