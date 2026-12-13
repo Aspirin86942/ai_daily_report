@@ -1,10 +1,11 @@
 use super::model::{
-    column_name, exception, render_row, total, unit_columns, CellRef, Field, PreviewSheet,
-    XlsxBudget, XlsxRow,
+    amount_header, column_name, exception, numeric, render_row, total, unit_columns, CellRef,
+    Field, PreviewSheet, XlsxBudget, XlsxRow,
 };
 use super::summary::{xlsx_band_rows, xlsx_unidentified_numeric_rows, xlsx_window_summaries};
 use crate::contract::{AuditTextBuilder, ContentUnitKind, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT};
 use crate::office::common::{escape_markdown_cell, OfficeContent};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 struct Candidate<'a> {
@@ -34,7 +35,7 @@ impl Candidate<'_> {
         }
         match &self.field {
             Some(f) if exception(f.value.text) => 0,
-            Some(f) if f.key_exception => 1,
+            Some(f) if f.exception_detail => 1,
             None if self.source.cells.iter().any(|cell| exception(cell)) => 0,
             None if self.source.kind == ContentUnitKind::Total
                 && self.source.cells.iter().all(|v| {
@@ -74,17 +75,16 @@ fn visit_fields<'a>(
             }
             _ => {}
         }
-        let split = row.kind == ContentUnitKind::Total
-            || (row.kind == ContentUnitKind::TableRow && row.cells.iter().any(|s| exception(s)));
-        if !split {
+        let alert = matches!(row.kind, ContentUnitKind::TableRow | ContentUnitKind::Total)
+            && row.cells.iter().any(|s| exception(s));
+        if row.kind != ContentUnitKind::Total && !alert {
             push(row, None);
             continue;
         }
         let first = CellRef::new(row, columns, 0);
         let key_exception = first.is_some_and(|v| exception(v.text));
-        let key = first.filter(|v| {
-            total(v.text) || key_exception || (columns[0].0 == 1 && v.text.parse::<f64>().is_err())
-        });
+        let key = first
+            .filter(|v| total(v.text) || key_exception || (columns[0].0 == 1 && !numeric(v.text)));
         let start = usize::from(key.is_some());
         if row.cells[start..].iter().all(String::is_empty) {
             push(row, None);
@@ -102,10 +102,13 @@ fn visit_fields<'a>(
         });
         for (i, &name) in names.iter().enumerate().skip(start) {
             if let Some(value) = CellRef::new(row, columns, i) {
+                let exception_detail = key_exception
+                    || (alert
+                        && name.map_or_else(|| numeric(value.text), |h| amount_header(h.text)));
                 let field = Field {
                     value,
                     key,
-                    key_exception,
+                    exception_detail,
                     header: name,
                     unit: notes.get(i).copied().flatten(),
                 };
@@ -261,6 +264,7 @@ fn prepare_sheets(
                     builder.read(range.clone());
                 }
                 let formula_padding = row.formula
+                    && row.kind != ContentUnitKind::Total
                     && !identity_columns.is_empty()
                     && identity_columns.iter().all(|column| {
                         cells
@@ -328,34 +332,39 @@ fn select_rows<'a>(
         .collect();
     // Across the whole workbook take raw signals before ordinary rows, then summaries.
     // Within a priority give each sheet one turn before its next row.
-    let mut order = Vec::new();
-    let mut turns = [0; 5];
-    let mut heading = "";
-    for (section, choice) in choices.iter().enumerate() {
-        if heading != choice.heading {
-            turns.fill(0);
-            heading = choice.heading;
+    let mut ranks: [VecDeque<_>; 5] = Default::default();
+    let mut section = 0;
+    for sheet in choices.chunk_by(|left, right| left.heading == right.heading) {
+        let mut candidates: [Vec<_>; 5] = Default::default();
+        for choice in sheet {
+            for (index, row) in choice.rows.iter().enumerate() {
+                if index % 256 == 0 && Instant::now() >= select_until {
+                    *truncated = true;
+                    return choices;
+                }
+                if row.source.kind.is_usable() && row.cost <= remaining {
+                    candidates[row.priority()].push((section, index));
+                }
+            }
+            section += 1;
         }
-        for (index, row) in choice.rows.iter().enumerate() {
-            if index % 256 == 0 && Instant::now() >= select_until {
+        for (queue, entries) in ranks.iter_mut().zip(candidates) {
+            queue.push_back(entries.into_iter());
+        }
+    }
+    let mut slots = MAX_CONTENT_UNITS - 1;
+    for mut queue in ranks {
+        while let Some(mut sheet) = queue.pop_front() {
+            let Some((section, index)) = sheet.next() else {
+                continue;
+            };
+            if slots == 0 || Instant::now() >= select_until {
                 *truncated = true;
                 return choices;
             }
-            if row.source.kind.is_usable() && row.cost <= remaining {
-                let rank = row.priority();
-                order.push((rank, turns[rank], section, index));
-                turns[rank] += 1;
-            }
+            choices[section].admit(index, &mut remaining, &mut slots);
+            queue.push_back(sheet);
         }
-    }
-    order.sort_unstable();
-    let mut slots = MAX_CONTENT_UNITS - 1;
-    for (_, _, section, index) in order {
-        if slots == 0 || Instant::now() >= select_until {
-            *truncated = true;
-            break;
-        }
-        choices[section].admit(index, &mut remaining, &mut slots);
     }
     choices
 }

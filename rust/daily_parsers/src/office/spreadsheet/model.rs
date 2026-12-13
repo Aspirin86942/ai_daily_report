@@ -129,7 +129,7 @@ pub(super) struct Field<'a> {
     pub value: CellRef<'a>,
     pub header: Option<CellRef<'a>>,
     pub key: Option<CellRef<'a>>,
-    pub key_exception: bool,
+    pub exception_detail: bool,
     pub unit: Option<CellRef<'a>>,
 }
 
@@ -221,19 +221,44 @@ fn unit(value: &str) -> bool {
     unit_scope(value).is_some()
 }
 
+pub(super) fn numeric(value: &str) -> bool {
+    let value = value.strip_suffix('元').map_or(value, |s| {
+        s.strip_suffix(['万', '亿']).unwrap_or(s).trim_end()
+    });
+    let value = value.strip_prefix(['¥', '￥']).unwrap_or(value);
+    if value.parse::<f64>().is_ok() {
+        return true;
+    }
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let Some((first, rest)) = unsigned.split_once(',') else {
+        return false;
+    };
+    let (groups, fraction) = rest.split_once('.').unwrap_or((rest, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    (1..=3).contains(&first.len())
+        && digits(first)
+        && digits(fraction)
+        && groups.split(',').all(|s| s.len() == 3 && digits(s))
+}
+
+pub(super) fn amount_header(title: &str) -> bool {
+    let name = column_label(title);
+    name.ends_with("金额")
+        || matches!(name, "实付" | "实收" | "预算")
+        || name.eq_ignore_ascii_case("Amount")
+        || ["预算额", "实付额", "实收额", "单价", "总价", "价款", "余额"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
 // A sheet-wide note can qualify a matching field. A column with its own unit is already explicit.
 pub(super) fn unit_columns<'a>(
     header: &'a XlsxRow,
     units: &'a XlsxRow,
     columns: &'a [(usize, String)],
 ) -> Vec<Option<CellRef<'a>>> {
-    let matches = |name: &str, scope: &str| {
-        name.ends_with(scope)
-            || (scope == "金额"
-                && ["预算额", "实付额", "实收额", "单价", "总价", "价款", "余额"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix)))
-    };
+    let matches =
+        |name: &str, scope: &str| name.ends_with(scope) || (scope == "金额" && amount_header(name));
     let mut aligned = vec![None; columns.len()];
     let mut scoped = Vec::new();
     let mut count = 0;
@@ -329,6 +354,7 @@ pub(in crate::office) struct SheetSample {
     limit: usize,
     rows: BTreeMap<(u8, u64), SourceRow>,
     pending: VecDeque<SourceRow>,
+    possible_header: Option<SourceRow>,
     gaps: Vec<u64>,
     last_fact: Option<u64>,
     priority: u8,
@@ -342,6 +368,7 @@ impl SheetSample {
             limit: limit.min(MAX_CONTENT_UNITS),
             rows: BTreeMap::new(),
             pending: VecDeque::new(),
+            possible_header: None,
             gaps: Vec::new(),
             last_fact: None,
             priority: 0,
@@ -361,6 +388,7 @@ impl SheetSample {
     }
 
     pub fn gap(&mut self, number: u64) {
+        self.resolve_header(|_| false);
         self.pending.retain(|row| row.number != number);
         for priority in [1, 3, 4, STRUCTURE] {
             if self.rows.remove(&Self::row_key(priority, number)).is_some() {
@@ -381,6 +409,11 @@ impl SheetSample {
         if cells.is_empty() || self.limit == 0 {
             return;
         }
+        self.resolve_header(|col| {
+            cells
+                .iter()
+                .any(|(i, v)| *i == col && numeric(v.as_ref().trim()))
+        });
         let values = || cells.iter().map(|(_, v)| v.as_ref().trim());
         let kind = if sum {
             ContentUnitKind::Total
@@ -394,6 +427,8 @@ impl SheetSample {
             ContentUnitKind::TableRow
         };
         let special = kind.is_usable() && values().any(exception);
+        let confirm =
+            kind == ContentUnitKind::TableRow && !formula && !special && possible_header(&cells);
         let row = || SampleRow {
             number,
             cells: cells.into_iter().map(|(col, v)| (col, v.into())).collect(),
@@ -401,6 +436,29 @@ impl SheetSample {
             kind,
             gap_before: false,
         };
+        if confirm {
+            self.possible_header = Some(row());
+        } else {
+            self.keep(number, kind, special, row);
+        }
+    }
+
+    fn resolve_header(&mut self, numeric_at: impl FnOnce(usize) -> bool) {
+        if let Some(mut row) = self.possible_header.take() {
+            if row.cells.last().is_some_and(|(col, _)| numeric_at(*col)) {
+                row.kind = ContentUnitKind::TableHeader;
+            }
+            self.keep(row.number, row.kind, false, || row);
+        }
+    }
+
+    fn keep(
+        &mut self,
+        number: u64,
+        kind: ContentUnitKind,
+        special: bool,
+        row: impl FnOnce() -> SourceRow,
+    ) {
         if !kind.is_usable() {
             // Only consecutive headers and notes share a scope. Remember the break
             // even if sampling later discards every intervening detail row.
@@ -455,6 +513,7 @@ impl SheetSample {
     }
 
     pub fn finish(mut self, max_columns: usize, cell_limit: usize) -> PreviewSheet {
+        self.resolve_header(|_| false);
         let spare = self.limit - self.rows.len();
         self.truncated |= self.pending.len() > spare;
         for note in self.pending.into_iter().take(spare) {
@@ -562,6 +621,32 @@ pub(super) fn is_header_row(cells: &[String]) -> bool {
     is_header_row_values(cells.iter().map(String::as_str))
 }
 
+fn column_label(value: &str) -> &str {
+    value.split(['(', '（']).next().unwrap_or(value).trim()
+}
+
+fn possible_header<T: AsRef<str>>(cells: &[(usize, T)]) -> bool {
+    const KEYS: &[&str] = &[
+        "项目",
+        "项目名称",
+        "商品",
+        "产品",
+        "客户",
+        "规格",
+        "科目",
+        "摘要",
+        "名称",
+        "部门",
+        "姓名",
+    ];
+    let title = match cells {
+        [(col, value)] if *col > 1 => value,
+        [(_, key), (_, value)] if KEYS.contains(&key.as_ref().trim()) => value,
+        _ => return false,
+    };
+    column_label(title.as_ref()) == "数量" || amount_header(title.as_ref())
+}
+
 fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
     const LABELS: &[&str] = &[
         "姓名",
@@ -607,10 +692,10 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         if cell.is_empty() {
             continue;
         }
-        if cell.parse::<f64>().is_ok() {
+        if numeric(cell) {
             return false;
         }
-        let label = cell.split(['(', '（']).next().unwrap_or(cell).trim();
+        let label = column_label(cell);
         labels += usize::from(LABELS.contains(&label) || label.ends_with("金额"));
     }
     labels >= 2

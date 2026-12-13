@@ -1,4 +1,4 @@
-use super::model::XlsxRow;
+use super::model::{numeric, XlsxRow};
 use crate::contract::{ContentUnitKind, SourceRange};
 use std::collections::HashMap;
 
@@ -60,7 +60,7 @@ pub(super) fn xlsx_unidentified_numeric_rows(rows: &[XlsxRow]) -> Vec<XlsxRow> {
             || row
                 .cells
                 .iter()
-                .filter(|value| value.parse::<f64>().is_ok())
+                .filter(|value| numeric(value))
                 .nth(1)
                 .is_none()
         {
@@ -70,7 +70,7 @@ pub(super) fn xlsx_unidentified_numeric_rows(rows: &[XlsxRow]) -> Vec<XlsxRow> {
         let prefix = format!("原表数值行（第 {number} 行，未标姓名）：");
         let mut text = prefix.clone();
         for (column, value) in row.cells.iter().enumerate() {
-            if value.parse::<f64>().is_err() {
+            if !numeric(value) {
                 continue;
             }
             let label = column_label(&labels, column);

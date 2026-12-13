@@ -1111,6 +1111,39 @@ fn preview_rows(rows: &str, cap: u64, max_rows: u64) -> daily_parsers::contract:
     result
 }
 
+fn write_two_sheets(file: &std::path::Path, sheets: [(&str, &str); 2]) {
+    let mut archive = zip::ZipWriter::new(File::create(file).unwrap());
+    let mut part = |path: &str, xml: String| {
+        archive
+            .start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(xml.as_bytes()).unwrap();
+    };
+    part(
+        "xl/workbook.xml",
+        format!(
+            "<workbook xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets>
+             <sheet name='{}' sheetId='1' r:id='s1'/><sheet name='{}' sheetId='2' r:id='s2'/>
+             </sheets></workbook>", sheets[0].0, sheets[1].0
+        ),
+    );
+    part(
+        "xl/_rels/workbook.xml.rels",
+        "<Relationships>
+         <Relationship Id='s1' Type='worksheet' Target='worksheets/sheet1.xml'/>
+         <Relationship Id='s2' Type='worksheet' Target='worksheets/sheet2.xml'/>
+         </Relationships>"
+            .into(),
+    );
+    for (i, (_, rows)) in sheets.iter().enumerate() {
+        part(
+            &format!("xl/worksheets/sheet{}.xml", i + 1),
+            format!("<worksheet><sheetData>{rows}</sheetData></worksheet>"),
+        );
+    }
+    archive.finish().unwrap();
+}
+
 #[test]
 fn workbook_signal_beats_ordinary_rows_in_either_sheet_order() {
     let dir = tempdir().unwrap();
@@ -1128,32 +1161,7 @@ fn workbook_signal_beats_ordinary_rows_in_either_sheet_order() {
         );
         let mut sheets = [("收款", cash.as_str()), ("用量", ordinary)];
         for _ in 0..2 {
-            let mut archive = zip::ZipWriter::new(File::create(&file).unwrap());
-            let mut part = |path: &str, xml: String| {
-                archive
-                    .start_file(path, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                archive.write_all(xml.as_bytes()).unwrap();
-            };
-            part("xl/workbook.xml", format!(
-                "<workbook xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><sheets>
-                 <sheet name='{}' sheetId='1' r:id='s1'/><sheet name='{}' sheetId='2' r:id='s2'/>
-                 </sheets></workbook>",sheets[0].0, sheets[1].0));
-            part(
-                "xl/_rels/workbook.xml.rels",
-                "<Relationships>
-                 <Relationship Id='s1' Type='worksheet' Target='worksheets/sheet1.xml'/>
-                 <Relationship Id='s2' Type='worksheet' Target='worksheets/sheet2.xml'/>
-                 </Relationships>"
-                    .into(),
-            );
-            for (i, (_, rows)) in sheets.iter().enumerate() {
-                part(
-                    &format!("xl/worksheets/sheet{}.xml", i + 1),
-                    format!("<worksheet><sheetData>{rows}</sheetData></worksheet>"),
-                );
-            }
-            archive.finish().unwrap();
+            write_two_sheets(&file, sheets);
             let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
             for cap in [100, 250] {
                 req.parser_limits.document_excerpt_max_chars = cap;
@@ -1172,6 +1180,266 @@ fn workbook_signal_beats_ordinary_rows_in_either_sheet_order() {
                     (refs[0].start, refs[0].column_start, refs[0].column_end),
                     (3, Some(1), Some(3))
                 );
+            }
+            sheets.reverse();
+        }
+    }
+}
+
+fn assert_sheet_unit(
+    result: &daily_parsers::contract::ParseResult,
+    sheet: &str,
+    expected: &str,
+    kind: daily_parsers::contract::ContentUnitKind,
+    cells: &[(u64, u64, u64)],
+) {
+    let (index, (_, ranges)) = units(result)
+        .enumerate()
+        .find(|(_, (text, _))| text == expected)
+        .unwrap_or_else(|| panic!("missing {expected:?} in {:?}", result.content));
+    let audit = result.evidence_audit.as_ref().unwrap();
+    assert_eq!(audit.content_units.as_ref().unwrap()[index].kind, kind);
+    assert_eq!(ranges.len(), cells.len());
+    for (r, &(row, start, end)) in ranges.iter().zip(cells) {
+        assert_eq!(r.label.as_deref(), Some(sheet));
+        assert_eq!(r.unit, daily_parsers::contract::SourceRangeUnit::SheetRow);
+        assert_eq!((r.start, r.end), (row, row + 1));
+        assert_eq!((r.column_start, r.column_end), (Some(start), Some(end)));
+    }
+}
+
+#[test]
+fn sheet_scope_settlement_retains_the_table_and_exact_summary_window() {
+    use daily_parsers::contract::ContentUnitKind::{TableHeader, Total};
+    use std::fmt::Write;
+
+    let mut rows = "<row><c><v>项目</v></c><c><v>实付（元）</v></c></row>".to_owned();
+    let mut expected =
+        "# XLSX preview\n## Sheet: Data\n| 项目 | 实付（元） |\n| --- | --- |".to_owned();
+    for n in 1..=30 {
+        let amount = (n + 1) * 100;
+        write!(
+            rows,
+            "<row><c><v>项目{n:02}</v></c><c><v>{amount}.25</v></c></row>"
+        )
+        .unwrap();
+        write!(expected, "\n| 项目{n:02} | {amount}.25 |").unwrap();
+    }
+    rows.push_str("<row><c><v>合计</v></c><c><v>498765.43</v></c></row>");
+    let summary = "读取窗口统计：本表头对应的已读数据行 30 条。统计仅指本次读取范围。";
+    write!(expected, "\n| 合计 | 498765.43 |\n{summary}").unwrap();
+    let parsed = preview_rows(&rows, expected.chars().count() as u64, 50);
+    assert_eq!(parsed.content, expected);
+    assert!(!parsed.truncated);
+    assert_sheet_unit(
+        &parsed,
+        "Data",
+        "| 项目 | 实付（元） |",
+        TableHeader,
+        &[(1, 1, 3)],
+    );
+    assert_sheet_unit(&parsed, "Data", "| --- | --- |", TableHeader, &[(1, 1, 3)]);
+    assert_sheet_unit(
+        &parsed,
+        "Data",
+        "| 合计 | 498765.43 |",
+        Total,
+        &[(32, 1, 3)],
+    );
+    let (text, ranges) = units(&parsed).last().unwrap();
+    assert_eq!(text, summary);
+    let [range] = ranges else {
+        panic!("unexpected summary ranges {ranges:?}")
+    };
+    assert_eq!(range.label.as_deref(), Some("Data"));
+    assert_eq!(
+        (range.start, range.end, range.column_start, range.column_end),
+        (2, 32, Some(1), Some(3))
+    );
+}
+
+#[test]
+fn sheet_scope_unconfirmed_first_row_is_not_a_header() {
+    for (key, title, next) in [
+        ("项目", "实付（元）", "未确认"),
+        ("项目", "实付（元）", "2026年第3期"),
+        ("项目", "实付（元）", "-3,58.00"),
+        ("甲公司", "未确认", "20"),
+    ] {
+        let rows = format!(
+            "<row><c><v>{key}</v></c><c><v>{title}</v></c></row>
+             <row><c><v>乙公司</v></c><c><v>{next}</v></c></row>"
+        );
+        let parsed = preview_rows(&rows, 6000, 50);
+        assert_sheet_unit(
+            &parsed,
+            "Data",
+            &format!("| {key} | {title} |"),
+            daily_parsers::contract::ContentUnitKind::TableRow,
+            &[(1, 1, 3)],
+        );
+        assert!(!parsed.content.contains("---"));
+    }
+}
+
+#[test]
+fn sheet_scope_confirmed_payment_uses_only_the_applicable_unit() {
+    for (title, note) in [("实付", "（金额单位：万元）"), ("实付（元）", "")] {
+        let rows = format!(
+            "<row><c><v>金额单位：万元</v></c></row>
+             <row><c><v>项目</v></c><c r='V2'><v>{title}</v></c></row>
+             <row><c><v>合计</v></c><c r='V3'><v>-3,580.00</v></c></row>"
+        );
+        let parsed = preview_rows(&rows, 100, 3);
+        let mut refs = vec![(3, 22, 23), (2, 22, 23), (3, 1, 2)];
+        if !note.is_empty() {
+            refs.push((1, 1, 2));
+        }
+        assert_sheet_unit(
+            &parsed,
+            "Data",
+            &format!("V3 {title} = -3,580.00（A3 合计）{note}"),
+            daily_parsers::contract::ContentUnitKind::Total,
+            &refs,
+        );
+    }
+}
+
+#[test]
+fn sheet_scope_sparse_quantity_breaks_the_previous_amount_unit() {
+    for key in ["", "<c><v>商品</v></c>", "<c><v>产品</v></c>"] {
+        let rows = format!(
+            "<row><c><v>清单</v></c></row>
+             <row><c><v>摘要</v></c><c r='V2'><v>收款金额（万元）</v></c></row>
+             <row><c><v>甲</v></c><c r='V3'><v>2</v></c></row>
+             <row>{key}<c r='V4'><v>数量</v></c></row>
+             <row><c><v>乙</v></c><c r='V5'><v>46</v></c></row>
+             <row><c><v>合计</v></c><c r='V6'><v>46</v></c></row>"
+        );
+        for (cap, limit) in [(100, 2), (6000, 50)] {
+            let parsed = preview_rows(&rows, cap, limit);
+            assert_sheet_unit(
+                &parsed,
+                "Data",
+                "V6 数量 = 46（A6 合计）",
+                daily_parsers::contract::ContentUnitKind::Total,
+                &[(6, 22, 23), (4, 22, 23), (6, 1, 2)],
+            );
+            assert_eq!(parsed.truncated, limit == 2);
+        }
+    }
+}
+
+#[test]
+fn sheet_scope_digits_in_titles_and_single_name_records_stay_distinct() {
+    use daily_parsers::contract::ContentUnitKind::{TableRow, Total};
+    let rows = "<row><c><v>项目</v></c><c r='V1'><v>2026年收款金额（元）</v></c></row>
+        <row><c><v>甲</v></c><c r='V2'><v>10</v></c></row>
+        <row><c><v>名称</v></c></row>
+        <row><c r='V4'><v>姓名</v></c></row>
+        <row><c><v>合计</v></c><c r='V5'><v>10</v></c></row>";
+    let parsed = preview_rows(rows, 6000, 50);
+    assert_sheet_unit(&parsed, "Data", "A3=名称", TableRow, &[(3, 1, 2)]);
+    assert_sheet_unit(&parsed, "Data", "V4=姓名", TableRow, &[(4, 22, 23)]);
+    assert_sheet_unit(
+        &parsed,
+        "Data",
+        "V5 2026年收款金额（元） = 10（A5 合计）",
+        Total,
+        &[(5, 22, 23), (1, 22, 23), (5, 1, 2)],
+    );
+}
+
+#[test]
+fn sheet_scope_zero_sum_survives_without_accepting_formula_padding() {
+    let rows = "<row><c><v>业绩表</v></c></row>
+        <row><c><v>姓名</v></c><c r='V2'><v>收款金额</v></c></row>
+        <row><c><v>甲</v></c><c r='V3'><v>150</v></c></row>
+        <row><c><v>乙</v></c><c r='V4'><v>-150</v></c></row>
+        <row><c r='V5'><f>SUM(V3:V4)</f><v>0</v></c></row>
+        <row><c r='V6'><f>IF(A6=0,0,1)</f><v>0</v></c></row>";
+    for limit in [2, 50] {
+        let parsed = preview_rows(rows, 6000, limit);
+        assert_sheet_unit(
+            &parsed,
+            "Data",
+            "V5 收款金额 = 0",
+            daily_parsers::contract::ContentUnitKind::Total,
+            &[(5, 22, 23), (2, 22, 23)],
+        );
+        assert!(!parsed.content.contains("V6"));
+    }
+}
+
+#[test]
+fn sheet_scope_text_amounts_remain_verbatim_totals_at_the_exact_budget() {
+    for value in ["3,580.00", "-3,580.00", "3580元", "-3,580.00万元"] {
+        let rows = format!(
+            "<row><c><v>项目</v></c><c><v>摘要</v></c><c><v>金额</v></c></row>
+             <row><c><v>甲</v></c><c><v>货款</v></c><c><v>1123</v></c></row>
+             <row><c><v>乙</v></c><c><v>货款</v></c><c><v>2457</v></c></row>
+             <row><c><v>总计</v></c><c><v>收款金额</v></c><c t='inlineStr'><is><t>{value}</t></is></c></row>"
+        );
+        let line = format!("| 总计 | 收款金额 | {value} |");
+        let expected = format!(
+            "# XLSX preview\n## Sheet: Data\n| 项目 | 摘要 | 金额 |\n| --- | --- | --- |\n{line}"
+        );
+        let cap = expected.chars().count() as u64;
+        for (chars, limit) in [(cap, 2), (6000, 50)] {
+            let parsed = preview_rows(&rows, chars, limit);
+            assert_sheet_unit(
+                &parsed,
+                "Data",
+                &line,
+                daily_parsers::contract::ContentUnitKind::Total,
+                &[(4, 1, 4)],
+            );
+            if limit == 2 {
+                assert_eq!(parsed.content, expected);
+            }
+        }
+        let short = preview_rows(&rows, cap - 1, 2);
+        assert!(short.truncated && !short.content.contains(value));
+    }
+}
+
+#[test]
+fn sheet_scope_split_alert_amount_precedes_other_sheets_ordinary_rows() {
+    use daily_parsers::contract::ContentUnitKind::TableRow;
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("split.xlsx");
+    let stock = "<row><c><v>项目</v></c><c><v>数量</v></c></row>
+        <row><c><v>库存</v></c><c><v>63215</v></c></row>";
+    for (title, value, full) in [("金额", "98765", 158), ("实付（元）", "-3,580.00", 168)] {
+        let cash = format!(
+            "<row><c><v>项目</v></c><c r='V1'><v>{title}</v></c><c><v>状态</v></c></row>
+        <row><c><v>甲</v></c><c r='V2'><v>{value}</v></c><c><v>异常</v></c></row>"
+        );
+        let mut sheets = [("B", stock), ("A", cash.as_str())];
+        for _ in 0..2 {
+            write_two_sheets(&file, sheets);
+            let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
+            for cap in [132, 140, full - 1, full] {
+                req.parser_limits.document_excerpt_max_chars = cap;
+                let parsed = parse(&req).unwrap();
+                parsed.validate().unwrap();
+                assert_sheet_unit(
+                    &parsed,
+                    "A",
+                    &format!("V2 {title} = {value}（A2 甲）"),
+                    TableRow,
+                    &[(2, 22, 23), (1, 22, 23), (2, 1, 2)],
+                );
+                assert_sheet_unit(
+                    &parsed,
+                    "A",
+                    "W2 状态 = 异常（A2 甲）",
+                    TableRow,
+                    &[(2, 23, 24), (1, 23, 24), (2, 1, 2)],
+                );
+                assert!(parsed.content.chars().count() <= cap as usize);
+                assert_eq!(parsed.content.contains("63215"), cap == full);
+                assert_eq!(parsed.truncated, cap < full);
             }
             sheets.reverse();
         }

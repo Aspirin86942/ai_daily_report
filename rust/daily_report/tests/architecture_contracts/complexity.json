@@ -2,7 +2,7 @@
   "daily_parsers/src/lib.rs::<crate root>": {"statements":12,"branches":9,"nesting":2},
   "daily_parsers/src/lib.rs::contract": {"statements":152,"branches":114,"nesting":2},
   "daily_parsers/src/lib.rs::discovery": {"statements":377,"branches":196,"nesting":5},
-  "daily_parsers/src/lib.rs::office": {"statements":2057,"branches":1151,"nesting":8},
+  "daily_parsers/src/lib.rs::office": {"statements":2087,"branches":1179,"nesting":8},
   "daily_parsers/src/lib.rs::pdf_wire": {"statements":100,"branches":88,"nesting":2},
   "daily_parsers/src/lib.rs::settings": {"statements":156,"branches":108,"nesting":3},
   "daily_parsers/src/lib.rs::text": {"statements":686,"branches":358,"nesting":6},
