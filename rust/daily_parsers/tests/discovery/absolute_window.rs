@@ -326,6 +326,33 @@ fn missing_nested_exclusions_match_only_the_configured_windows_path() {
 }
 
 #[test]
+fn missing_exclusions_match_both_spellings_of_an_aliased_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&real, &alias);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&real, &alias);
+    if let Err(error) = linked {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
+    for (root, other) in [(&alias, &real), (&real, &alias)] {
+        let rules =
+            ArchivedPathFilter::new(&[".md".into()], &[], &[other.join("old/secrets")]).unwrap();
+        assert!(!rules
+            .allows(&root.join("old/secrets/lost/a.md"), root)
+            .unwrap());
+        assert!(rules.allows(&root.join("old/secrets2/a.md"), root).unwrap());
+        fs::create_dir_all(real.join("old/secrets")).unwrap();
+        assert!(!rules.allows(&root.join("old/secrets/a.md"), root).unwrap());
+        fs::remove_dir(real.join("old/secrets")).unwrap();
+    }
+}
+
+#[test]
 fn excluded_names_match_unicode_case_in_discovery_and_archive() {
     let dir = tempfile::tempdir().unwrap();
     let mut input = request(dir.path());

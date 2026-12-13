@@ -495,16 +495,24 @@ fn excluded_path(path: &Path, root: &Path, key: &Path, excluded: &[PathBuf]) -> 
     if let Ok(resolved) = fs::canonicalize(path) {
         return Ok(is_excluded_dir(&resolved, &dirs));
     }
+    let resolved = missing_path_key(path)?;
     for dir in &dirs {
-        if key.starts_with(directory_key(dir)?) {
+        if key.starts_with(directory_key(dir)?) || resolved.starts_with(missing_path_key(dir)?) {
             return Ok(true);
         }
     }
-    Ok(path
-        .ancestors()
-        .skip(1)
-        .find_map(|parent| fs::canonicalize(parent).ok())
-        .is_some_and(|parent| is_excluded_dir(&parent, &dirs)))
+    Ok(false)
+}
+
+// A deleted path may use a short name or a junction for any surviving ancestor.
+// Compare the missing suffix under the same resolved prefix on both sides.
+fn missing_path_key(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        if let Ok(prefix) = fs::canonicalize(ancestor) {
+            return directory_key(&prefix.join(path.strip_prefix(ancestor).unwrap()));
+        }
+    }
+    directory_key(path)
 }
 
 pub fn lower_extension(path: &Path) -> String {
