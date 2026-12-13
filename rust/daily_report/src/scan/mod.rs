@@ -22,7 +22,7 @@ use self::{
 use crate::ReportError;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use daily_parsers::{
-    contract::{ParserBackend, WorkerLane},
+    contract::ParserBackend,
     discovery::{self, file_identity_sha256, DiscoveryIssueKind, DiscoveryRequest},
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
@@ -204,8 +204,9 @@ impl Scanner {
                 }
             };
         let discovery_ms = parse::elapsed_ms(discovery_started);
-        let mut files = ordered_files(found, root, &resolved_root, profile, dispatch_deadline);
         let pdf_path = &self.pdf_worker_path;
+        let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
+        let mut files = ordered_files(found, root, &mut scheduler);
         let mut pending_pdfs = files
             .iter_mut()
             .filter(|file| file.backend == Some(PDF) && file.completed.is_none())
@@ -232,7 +233,6 @@ impl Scanner {
         let snapshot_key = (warnings.is_empty() && Instant::now() < dispatch_deadline)
             .then(|| snapshot_key(&discovery_request, profile, &files, pdf_identity.as_deref()))
             .transpose()?;
-        let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
         let snapshot_started = Instant::now();
         let snapshot_source = if let Some(key) = snapshot_key
             .as_deref()
@@ -424,10 +424,9 @@ fn discovery_request(
 fn ordered_files(
     found: Vec<discovery::DiscoveredFileOut>,
     root: &Path,
-    resolved_root: &Path,
-    profile: &NormalizedScannerSettings,
-    deadline: Instant,
+    scheduler: &mut Scheduler<'_>,
 ) -> Vec<Candidate> {
+    let profile = scheduler.profile;
     let mut ordered: Vec<_> = found
         .into_iter()
         .map(|file| {
@@ -448,9 +447,7 @@ fn ordered_files(
         a.cmp(b)
             .then_with(|| left.file_identity.cmp(&right.file_identity))
     });
-    let mut slots = profile.max_candidate_files;
-    let office = std::cell::LazyCell::new(|| parse::OfficeRoutes::new(profile));
-    ordered
+    let mut files: Vec<_> = ordered
         .into_iter()
         .map(|((priority, _, relative_path), source)| {
             let backend = parse::backend(&source.extension, profile);
@@ -477,31 +474,15 @@ fn ordered_files(
                         false,
                     )
                 }
-            } else if slots == 0 {
-                Outcome::Omitted("semantic_file_quota_exhausted")
             } else {
-                match source_guard::observe(
-                    &file.file,
-                    resolved_root,
-                    deadline,
-                    source_guard::Access::Metadata,
-                ) {
-                    Ok(guard) => {
-                        slots -= 1;
-                        file.guard = Some(guard);
-                        if backend.map(ParserBackend::lane) == Some(WorkerLane::RustOfficeInProcess)
-                        {
-                            office.plan(&mut file);
-                        }
-                        return file;
-                    }
-                    Err(error) => parse::source_error(&file, &error),
-                }
+                return file;
             };
             file.completed = Some(Completed::new(outcome));
             file
         })
-        .collect()
+        .collect();
+    scheduler.admit(&mut files);
+    files
 }
 
 fn priority(folded: &str, extension: &str) -> u64 {

@@ -564,15 +564,69 @@ fn timeout_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate
     fs::write(request.work_dir.join(name), content).unwrap();
     let found = discovery::discover_files_with_diagnostics(&request).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    ordered_files(
-        found.files,
-        &request.work_dir,
-        &request.work_dir.canonicalize().unwrap(),
-        profile,
-        deadline,
-    )
-    .pop()
-    .unwrap()
+    let root = request.work_dir.canonicalize().unwrap();
+    let mut scheduler = Scheduler::new(&root, profile, deadline, &scanner.pdf_worker_path);
+    ordered_files(found.files, &request.work_dir, &mut scheduler)
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn source_checks_fill_only_free_slots_in_order_after_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({"max_candidate_files":8}), None);
+    let conditions =
+        discovery_request(&request(), &scanner.daily_profile, &scanner.work_dir).unwrap();
+    let work = &conditions.work_dir;
+    for n in 0..16 {
+        fs::write(work.join(format!("note{n:02}.md")), "abc").unwrap();
+    }
+    let mut found = discovery::discover_files_with_diagnostics(&conditions)
+        .unwrap()
+        .files;
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(found.len(), 16);
+    found[0].size_bytes = u64::MAX;
+    for i in [2, 5, 11, 14] {
+        found[i].file_identity.clear();
+    }
+    found.reverse();
+    let root = work.canonicalize().unwrap();
+    for workers in [1, 2, 4] {
+        let mut profile = scanner.daily_profile.clone();
+        profile.execution.max_workers = workers;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut scheduler = Scheduler::new(&root, &profile, deadline, &scanner.pdf_worker_path);
+        let records = ordered_files(found.clone(), work, &mut scheduler);
+        let positions: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.guard.is_some().then_some(i))
+            .collect();
+        assert_eq!(positions, [1, 3, 4, 6, 7, 8, 9, 10]);
+        assert_eq!(
+            records[0].result().outcome.reason(),
+            Some("file_size_policy")
+        );
+        for index in [2, 5] {
+            assert!(matches!(
+                records[index].result().outcome,
+                Outcome::Failed { .. }
+            ));
+        }
+        for file in &records[11..] {
+            assert_eq!(
+                file.result().outcome.reason(),
+                Some("semantic_file_quota_exhausted")
+            );
+        }
+        let mut expired = Scheduler::new(&root, &profile, Instant::now(), &scanner.pdf_worker_path);
+        let records = ordered_files(found.clone(), work, &mut expired);
+        assert!(records.iter().all(|f| f.guard.is_none()));
+        assert!(records[1..]
+            .iter()
+            .all(|f| matches!(f.result().outcome, Outcome::Failed { .. })));
+    }
 }
 
 #[test]
@@ -645,13 +699,10 @@ fn office_route_planning_matches_the_per_file_filter_and_v4_key() {
         fs::write(request.work_dir.join(name), WORD_SAMPLE).unwrap();
     }
     let found = discovery::discover_files_with_diagnostics(&request).unwrap();
-    let files = ordered_files(
-        found.files,
-        &request.work_dir,
-        &request.work_dir.canonicalize().unwrap(),
-        profile,
-        Instant::now() + Duration::from_secs(10),
-    );
+    let root = request.work_dir.canonicalize().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut scheduler = Scheduler::new(&root, profile, deadline, &scanner.pdf_worker_path);
+    let files = ordered_files(found.files, &request.work_dir, &mut scheduler);
     assert_eq!(files.len(), 4);
     for mut file in files {
         let backend = file.backend.unwrap();
@@ -891,7 +942,8 @@ fn incomplete_snapshot_keeps_only_verified_rows_and_rechecks_replaced_files() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let found = discovery::discover_files_with_diagnostics(&discovery).unwrap();
     let resolved = root.canonicalize().unwrap();
-    let mut files = ordered_files(found.files, root, &resolved, profile, deadline);
+    let mut scheduler = Scheduler::new(&resolved, profile, deadline, &scanner.pdf_worker_path);
+    let mut files = ordered_files(found.files, root, &mut scheduler);
     let key = snapshot_key(&discovery, profile, &files, None).unwrap();
     let sql = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
     assert_eq!(
@@ -903,7 +955,6 @@ fn incomplete_snapshot_keeps_only_verified_rows_and_rechecks_replaced_files() {
         1
     );
     drop(sql);
-    let mut scheduler = Scheduler::new(&resolved, profile, deadline, &scanner.pdf_worker_path);
     let mut cache = ScanCache::open(&scanner.cache_dir, deadline).unwrap();
     assert!(scheduler
         .restore_snapshot(&mut files, &mut cache, &key, None)
@@ -1082,7 +1133,8 @@ fn undispatched_pdfs_return_their_window_with_and_without_cached_results() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let found = discovery::discover_files_with_diagnostics(&request).unwrap();
         let resolved = root.canonicalize().unwrap();
-        let mut files = ordered_files(found.files, root, &resolved, profile, deadline);
+        let mut scheduler = Scheduler::new(&resolved, profile, deadline, &scanner.pdf_worker_path);
+        let mut files = ordered_files(found.files, root, &mut scheduler);
         let mut batch = CacheBatch::default();
         for file in files[..2].iter().skip(usize::from(!warm)) {
             let query = parse::query(file, PDF, profile, 2, Some("synthetic"));
@@ -1111,7 +1163,6 @@ fn undispatched_pdfs_return_their_window_with_and_without_cached_results() {
             fs::write(root.join("01.pdf"), "changed before dispatch").unwrap();
         }
         let mut cache = ScanCache::open(&scanner.cache_dir, deadline).unwrap();
-        let mut scheduler = Scheduler::new(&resolved, profile, deadline, &scanner.pdf_worker_path);
         scheduler
             .scan(&mut files, &mut cache, Some("synthetic"))
             .unwrap();

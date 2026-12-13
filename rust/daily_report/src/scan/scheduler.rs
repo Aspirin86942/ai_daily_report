@@ -6,19 +6,20 @@ use super::{
     config::{char_budget, MIB},
     parse::{self, Candidate, Completed, Outcome, PdfScan, PDF},
     pdf::{PdfActivity, PdfClient},
-    source_guard::Access,
+    source_guard::{self, Access},
 };
 use crate::{infra::json::digest, ReportError};
 use daily_parsers::{
-    contract::{ClassifyResult, ClassifyStatus, ParserBackend, OCR_PAGES_PER_FILE},
+    contract::{ClassifyResult, ClassifyStatus, ParserBackend, WorkerLane, OCR_PAGES_PER_FILE},
     pdf_wire::PdfNegativeKind,
     settings::{ErrorCode, NormalizedScannerSettings, ParseStatus, RefillRoundAudit},
 };
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::{
     collections::{HashSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::{mpsc, Arc, Mutex, MutexGuard},
+    sync::{mpsc, Arc, LazyLock, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -82,6 +83,64 @@ impl<'a> Scheduler<'a> {
         }
     }
 
+    fn prepare_pool(&mut self, count: usize) -> Result<(), ReportError> {
+        let workers = count.min(self.profile.execution.max_workers as usize);
+        if workers > 1 && self.pool.is_none() {
+            self.pool = Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .map_err(|error| ReportError::new("SCAN_POOL_FAILED", error.to_string()))?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit(&mut self, files: &mut [Candidate]) {
+        let (profile, root, deadline) = (self.profile, self.root, self.deadline);
+        let mut slots = files.len().min(profile.max_candidate_files as usize);
+        let office = LazyLock::new(|| parse::OfficeRoutes::new(profile));
+        let inspect = |file: &mut Candidate| match source_guard::observe(
+            &file.file,
+            root,
+            deadline,
+            Access::Metadata,
+        ) {
+            Ok(guard) => {
+                file.guard = Some(guard);
+                if file.backend.map(ParserBackend::lane) == Some(WorkerLane::RustOfficeInProcess) {
+                    office.plan(file);
+                }
+                1usize
+            }
+            Err(error) => {
+                file.completed = Some(Completed::new(parse::source_error(file, &error)));
+                0
+            }
+        };
+        let mut pending = files.iter_mut().filter(|file| file.completed.is_none());
+        while slots != 0 {
+            // Even if all checks succeed, no path beyond the quota may be opened.
+            let batch: Vec<_> = pending.by_ref().take(slots).collect();
+            if batch.is_empty() {
+                return;
+            }
+            if batch.len() >= 8 && Instant::now() < deadline {
+                // Verification can run serially even if the optional pool cannot start.
+                let _ = self.prepare_pool(batch.len());
+            }
+            slots -= match &self.pool {
+                Some(pool) => pool.install(|| batch.into_par_iter().map(inspect).sum::<usize>()),
+                None => batch.into_iter().map(inspect).sum::<usize>(),
+            };
+        }
+        for file in pending {
+            file.completed = Some(Completed::new(Outcome::Omitted(
+                "semantic_file_quota_exhausted",
+            )));
+        }
+    }
+
     pub fn scan(
         &mut self,
         files: &mut [Candidate],
@@ -96,6 +155,7 @@ impl<'a> Scheduler<'a> {
 
     pub(super) fn discard_replay(&mut self, untouched: bool) {
         let mut fresh = Self::new(self.root, self.profile, self.deadline, self.pdf_path);
+        fresh.pool = self.pool.take();
         if untouched && self.pdf_lookup_count == 0 {
             fresh.hits = std::mem::take(&mut self.hits);
         }
@@ -388,22 +448,14 @@ impl<'a> Scheduler<'a> {
         files: &mut [Candidate],
         close_pdf: bool,
     ) -> Result<(), ReportError> {
-        let workers = self.profile.execution.max_workers as usize;
-        if workers > 1
-            && self.pool.is_none()
+        if self.pool.is_none()
             && work
                 .iter()
                 .filter(|item| self.hits.get(&item.body.key).is_none())
-                .take(2)
-                .count()
-                == 2
+                .nth(1)
+                .is_some()
         {
-            self.pool = Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers.min(work.len()))
-                    .build()
-                    .map_err(|error| ReportError::new("SCAN_POOL_FAILED", error.to_string()))?,
-            );
+            self.prepare_pool(work.len())?;
         }
         let mut hits = std::mem::take(&mut self.hits);
         let (results, budget) = if let Some(pool) = &self.pool {
