@@ -427,7 +427,7 @@ fn directory_key(path: &Path) -> io::Result<PathBuf> {
     Ok(key)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedPathFilter {
     extensions: Vec<String>,
     patterns: Vec<Pattern>,
@@ -450,6 +450,10 @@ impl ArchivedPathFilter {
     }
 
     pub fn allows(&self, path: &Path, root: &Path) -> io::Result<bool> {
+        self.check(path, root, None)
+    }
+
+    fn check(&self, path: &Path, root: &Path, resolved: Option<&[PathBuf]>) -> io::Result<bool> {
         if !self.extensions.contains(&lower_extension(path)) {
             return Ok(false);
         }
@@ -475,7 +479,39 @@ impl ArchivedPathFilter {
         }) {
             return Ok(false);
         }
-        Ok(!excluded_path(path, root, &key, &self.excluded)?)
+        let current;
+        let dirs = match resolved {
+            Some(dirs) => dirs,
+            None => {
+                current = resolve_excluded_dirs(&self.excluded, root, &|_| Ok(()))?;
+                &current
+            }
+        };
+        Ok(!excluded_path(path, &key, dirs)?)
+    }
+}
+
+/// One permission check across a set of paths. Confirm the exclusions again before use.
+#[derive(PartialEq, Eq)]
+pub struct ArchivedPathScope<'a> {
+    root: &'a Path,
+    rules: ArchivedPathFilter,
+    dirs: Vec<PathBuf>,
+}
+
+impl<'a> ArchivedPathScope<'a> {
+    pub fn new(root: &'a Path, rules: ArchivedPathFilter) -> io::Result<Self> {
+        let dirs = resolve_excluded_dirs(&rules.excluded, root, &|_| Ok(()))?;
+        Ok(Self { root, rules, dirs })
+    }
+
+    pub fn allows(&self, path: &Path) -> io::Result<bool> {
+        self.rules.check(path, self.root, Some(&self.dirs))
+    }
+
+    pub fn is_current(&self) -> bool {
+        resolve_excluded_dirs(&self.rules.excluded, self.root, &|_| Ok(()))
+            .is_ok_and(|dirs| dirs == self.dirs)
     }
 }
 
@@ -490,12 +526,11 @@ pub fn archived_path_allowed(
     ArchivedPathFilter::new(extensions, patterns, excluded)?.allows(path, root)
 }
 
-fn excluded_path(path: &Path, root: &Path, key: &Path, excluded: &[PathBuf]) -> io::Result<bool> {
-    let dirs = resolve_excluded_dirs(excluded, root, &|_| Ok(()))?;
+fn excluded_path(path: &Path, key: &Path, dirs: &[PathBuf]) -> io::Result<bool> {
     if let Ok(resolved) = fs::canonicalize(path) {
-        return Ok(is_excluded_dir(&resolved, &dirs));
+        return Ok(is_excluded_dir(&resolved, dirs));
     }
-    for dir in &dirs {
+    for dir in dirs {
         if key.starts_with(directory_key(dir)?) {
             return Ok(true);
         }
@@ -504,7 +539,7 @@ fn excluded_path(path: &Path, root: &Path, key: &Path, excluded: &[PathBuf]) -> 
         .ancestors()
         .skip(1)
         .find_map(|parent| fs::canonicalize(parent).ok())
-        .is_some_and(|parent| is_excluded_dir(&parent, &dirs)))
+        .is_some_and(|parent| is_excluded_dir(&parent, dirs)))
 }
 
 pub fn lower_extension(path: &Path) -> String {

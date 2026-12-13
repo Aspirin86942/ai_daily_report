@@ -312,6 +312,9 @@ fn select_files(
         selection.summary.selected_chars += chars;
         file_chars += chars;
     }
+    if let Some(permissions) = permissions {
+        permissions.confirm()?;
+    }
     input::sort_gaps(&mut selection.gaps);
     selection.gaps.extend(selection_gaps);
     selection.validate_admission()?;

@@ -3,7 +3,7 @@ pub use crate::reports::data::EvidenceRef;
 use crate::{config::AppConfig, reports::data::ReportSource, ReportError};
 use daily_parsers::{
     contract::{ParserBackend, WorkerLane},
-    discovery::{lower_extension, ArchivedPathFilter},
+    discovery::{lower_extension, ArchivedPathFilter, ArchivedPathScope},
     settings::NormalizedScannerSettings,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,13 +28,13 @@ pub fn permitted(config: &AppConfig, path: &Path) -> bool {
     EvidencePermissions::new(config).is_some_and(|policy| policy.permits(path))
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct EvidencePermissions<'a> {
-    root: &'a Path,
     work: Option<PathBuf>,
     model_roots: Vec<PathBuf>,
     local_roots: Vec<PathBuf>,
     profile: NormalizedScannerSettings,
-    filter: ArchivedPathFilter,
+    filter: ArchivedPathScope<'a>,
 }
 
 impl<'a> EvidencePermissions<'a> {
@@ -54,7 +54,6 @@ impl<'a> EvidencePermissions<'a> {
         )
         .ok()?;
         Some(Self {
-            root: &config.paths.work_dir,
             work: config
                 .archive
                 .allow_work_dir_for_model
@@ -62,7 +61,7 @@ impl<'a> EvidencePermissions<'a> {
             model_roots: paths(&config.archive.model_roots),
             local_roots: paths(&config.archive.roots),
             profile,
-            filter,
+            filter: ArchivedPathScope::new(&config.paths.work_dir, filter).ok()?,
         })
     }
 
@@ -72,7 +71,15 @@ impl<'a> EvidencePermissions<'a> {
         // Additional roots stay local until explicitly granted, including nested roots.
         let allowed = self.model_roots.iter().any(within)
             || self.work.as_ref().is_some_and(within) && !self.local_roots.iter().any(within);
-        allowed && self.filter.allows(path, self.root).unwrap_or(false)
+        allowed && self.filter.allows(path).unwrap_or(false)
+    }
+
+    pub fn confirm(&self) -> Result<(), ReportError> {
+        if self.filter.is_current() {
+            Ok(())
+        } else {
+            Err(permission_denied())
+        }
     }
 
     fn permits_source(&self, path: &Path, source: &ReportSource, detected: Option<&str>) -> bool {
@@ -143,8 +150,11 @@ pub(crate) fn denied_sources<'a>(
     }
     let config = config.ok_or_else(permission_denied)?;
     let current = AppConfig::load(&config.program_dir, Some(&config.config_dir))?;
-    let initial = EvidencePermissions::new(config);
-    let active = EvidencePermissions::new(&current);
+    let mut policies = vec![
+        EvidencePermissions::new(config),
+        EvidencePermissions::new(&current),
+    ];
+    policies.dedup();
     let mut checked = BTreeMap::new();
     for source in files {
         let path = source.coverage_limits["personal"]["absolute_path"]
@@ -162,7 +172,7 @@ pub(crate) fn denied_sources<'a>(
             source.size_bytes,
         );
         let allowed = checked.entry(identity).or_insert_with(|| {
-            [&initial, &active].into_iter().all(|policy| {
+            policies.iter().all(|policy| {
                 policy
                     .as_ref()
                     .is_some_and(|policy| policy.permits_source(Path::new(path), source, detected))
@@ -172,12 +182,55 @@ pub(crate) fn denied_sources<'a>(
             denied.insert(source.source_id.clone());
         }
     }
+    policies
+        .iter()
+        .flatten()
+        .try_for_each(EvidencePermissions::confirm)?;
     Ok(denied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_path_requires_both_initial_and_current_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("local")).unwrap();
+        std::fs::create_dir(root.join("config")).unwrap();
+        let load = |deny: bool| {
+            let settings = serde_json::json!({
+                "paths": {"work_dir":work},
+                "scanner": {"excluded_dirs": if deny {vec!["local"]} else {vec![]}}
+            });
+            std::fs::write(root.join("config/settings.yaml"), settings.to_string()).unwrap();
+            AppConfig::load_with_env(root, None, &BTreeMap::new()).unwrap()
+        };
+        let mut sources = ["local/a.md", "local/a.md", "b.md"].map(|name| {
+            let mut item = ReportSource::user("sample", chrono::Utc::now());
+            item.source_kind = "file".into();
+            item.source_id = name.into();
+            item.coverage_limits =
+                serde_json::json!({"personal":{"absolute_path":work.join(name)}});
+            item
+        });
+        sources[1].source_id = "other-block".into();
+        for first in [true, false] {
+            let initial = load(first);
+            for second in [false, true, false] {
+                load(second);
+                let denied = denied_sources(Some(&initial), sources.iter()).unwrap();
+                let expected = if first || second {
+                    BTreeSet::from(["local/a.md".to_string(), "other-block".to_string()])
+                } else {
+                    BTreeSet::new()
+                };
+                assert_eq!(denied, expected);
+            }
+        }
+    }
 
     #[test]
     fn office_admission_preserves_historical_lanes_and_checks_each_frozen_route() {
