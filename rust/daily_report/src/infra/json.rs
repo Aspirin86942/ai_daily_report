@@ -208,6 +208,13 @@ pub(crate) fn read_frozen_report_json(text: &str) -> Result<Value, ReportError> 
     decode_frozen_json(serde_json::from_str::<&RawValue>(text)?, 0)
 }
 
+pub(crate) fn canonical_fragment(value: &Value) -> Result<Box<RawValue>, ReportError> {
+    Ok(serde_json::value::to_raw_value(&EncodedJson {
+        value,
+        canonical: true,
+    })?)
+}
+
 /// Match the existing Python canonical JSON contract. Existing snapshots are
 /// always hashed as original bytes and are never rewritten through this function.
 pub fn canonical_json(value: &Value) -> Result<Vec<u8>, ReportError> {

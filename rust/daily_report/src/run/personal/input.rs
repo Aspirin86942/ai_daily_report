@@ -1,7 +1,10 @@
 use super::legacy::render_legacy_output;
 use crate::{
     config::Llm,
-    infra::{fs::reject_redirects, json::fingerprint},
+    infra::{
+        fs::reject_redirects,
+        json::{canonical_fragment, digest, fingerprint},
+    },
     model::{
         personal::{self as model, PersonalPrompts, PublicationRules},
         plan::{PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION, LEGACY_PLAN_VERSION},
@@ -22,7 +25,7 @@ use crate::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map};
+use serde_json::{json, value::to_raw_value, Map, Value};
 use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path, time::Instant};
 
 const BOUNDED_INPUT_VERSION: u32 = 7;
@@ -75,17 +78,19 @@ impl PersonalInput {
         }
     }
 
-    fn fingerprint_fields(&self) -> serde_json::Value {
-        let mut value = json!({
-            "context": self.context, "selection": self.selection,
-            "plan": self.plan, "template": self.template,
-        });
+    fn fingerprint_fields(&self) -> Map<String, Value> {
+        let mut value = Map::from_iter([
+            ("context".into(), json!(self.context)),
+            ("selection".into(), json!(self.selection)),
+            ("plan".into(), json!(self.plan)),
+            ("template".into(), json!(self.template)),
+        ]);
         // Historical v5 snapshots used these four fields without a version tag.
         if self.version >= 6 {
-            value["version"] = json!(self.version);
+            value.insert("version".into(), json!(self.version));
         }
         if let Some(prompts) = &self.prompts {
-            value["prompts"] = json!(prompts);
+            value.insert("prompts".into(), json!(prompts));
         }
         value
     }
@@ -95,12 +100,31 @@ impl PersonalInput {
         snapshots: &SnapshotStore,
         kind: &str,
     ) -> Result<SnapshotRef, ReportError> {
-        let mut value = self.fingerprint_fields();
-        self.input_fingerprint = fingerprint(&value)?;
-        value["version"] = json!(self.version);
-        value["input_fingerprint"] = json!(self.input_fingerprint);
-        value["recovery_fingerprint"] = json!(self.recovery_fingerprint);
-        snapshots.put(&self.context.run_id, kind, &value)
+        let bytes = self.snapshot_bytes()?;
+        snapshots.put_bytes(&self.context.run_id, kind, &bytes)
+    }
+
+    fn snapshot_bytes(&mut self) -> Result<Vec<u8>, ReportError> {
+        let mut fields = BTreeMap::new();
+        for (name, value) in self.fingerprint_fields() {
+            fields.insert(name, canonical_fragment(&value)?);
+        }
+        let mut bytes = serde_json::to_vec(&fields)?;
+        self.input_fingerprint = digest(&bytes);
+        if self.version < 6 {
+            fields.insert("version".into(), to_raw_value(&self.version)?);
+        }
+        fields.insert(
+            "input_fingerprint".into(),
+            to_raw_value(&self.input_fingerprint)?,
+        );
+        fields.insert(
+            "recovery_fingerprint".into(),
+            to_raw_value(&self.recovery_fingerprint)?,
+        );
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &fields)?;
+        Ok(bytes)
     }
 
     /// Rebuild the published report shape from a frozen input and its model outcome.
@@ -346,7 +370,9 @@ impl FrozenPersonalInput {
                 let input: PersonalInput = serde_json::from_value(value)?;
                 input.context.validate()?;
                 input.selection.validate()?;
-                if input.input_fingerprint != fingerprint(&input.fingerprint_fields())? {
+                if input.input_fingerprint
+                    != fingerprint(&Value::Object(input.fingerprint_fields()))?
+                {
                     return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
                 }
                 input
@@ -448,6 +474,52 @@ mod tests {
     use super::*;
     use crate::{config::AppConfig, snapshots::canonical_json, types::new_run_id};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn snapshot_bytes_match_the_original_envelope_before_and_after_planning() {
+        let mut input: PersonalInput = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/retired/input-v5.json"
+        ))
+        .unwrap();
+        let plan = input.plan.take().unwrap();
+        let special = crate::infra::json::read_frozen_report_json(
+            r#"{"z":1e-7,"a":[-0.0,1.2000,1e400,18446744073709551616],"\u0000key":{"\u0000ai_daily_report::frozen_number":"1.00"},"$serde_json::private::RawValue":"123"}"#,
+        ).unwrap();
+        input.selection.materials[0].source.coverage_limits = special.clone();
+        input.template.push_str("\n文\\\"🙂\0");
+        for version in 5..=7 {
+            input.version = version;
+            input.prompts = (version == 7).then(|| PersonalPrompts {
+                summary: "summary\n".into(),
+                compaction: "compact".into(),
+            });
+            input.plan = None;
+            for planned in [false, true] {
+                if planned {
+                    let mut step = plan.clone();
+                    step.version = version + 1;
+                    step.facts.push(special.clone());
+                    input.plan = Some(step);
+                    input.selection.gaps.push(CoverageGap::new(
+                        "TEST",
+                        "selection",
+                        None,
+                        "changed",
+                    ));
+                }
+                let mut expected = json!(&input);
+                let fields = expected.as_object_mut().unwrap();
+                fields.remove("recovery_fingerprint");
+                fields.remove("input_fingerprint");
+                if version == 5 {
+                    fields.remove("version");
+                }
+                let bytes = input.snapshot_bytes().unwrap();
+                assert_eq!(input.input_fingerprint, fingerprint(&expected).unwrap());
+                assert_eq!(bytes, canonical_json(&json!(&input)).unwrap());
+            }
+        }
+    }
 
     #[test]
     fn frozen_input_preserves_version_pairs_fingerprints_and_error_order() {
