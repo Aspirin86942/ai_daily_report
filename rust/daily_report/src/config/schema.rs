@@ -24,6 +24,9 @@ pub struct Llm {
     pub provider: String,
     pub model_id: String,
     pub base_url: String,
+    // 默认不序列化，保持普通网关和历史冻结计划的指纹。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_magpie: bool,
     pub temperature: f64,
     pub max_tokens: u64,
     pub facts_max_tokens: u64,

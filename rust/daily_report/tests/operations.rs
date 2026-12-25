@@ -43,6 +43,65 @@ fn fixture() -> (tempfile::TempDir, AppConfig) {
     (dir, config)
 }
 struct Network(bool);
+
+#[test]
+fn magpie_is_opt_in_local_only_and_never_inherits_provider_credentials() {
+    let (dir, original) = fixture();
+    let env = BTreeMap::from([
+        ("DAILY_REPORT_LLM__LOCAL_MAGPIE".into(), "true".into()),
+        ("DAILY_REPORT_LLM__PROVIDER".into(), "deepseek".into()),
+        (
+            "DAILY_REPORT_LLM__MODEL_ID".into(),
+            "bochu/deepseek-flash".into(),
+        ),
+        (
+            "DAILY_REPORT_LLM__BASE_URL".into(),
+            "http://127.0.0.1:3425/v1".into(),
+        ),
+        ("DEEPSEEK_API_KEY".into(), "synthetic-company-key".into()),
+    ]);
+    let load = |vars: &BTreeMap<String, String>| AppConfig::load_with_env(dir.path(), None, vars);
+    let mut config = load(&env).unwrap();
+    config.pdf_worker_path = worker_path::pdf_worker();
+    assert!(config.api_key().is_empty());
+    let plan = operations::task_plan_kind(&config, "S-1-5-21-123", now(), "daily").unwrap();
+    assert_eq!(plan["llm"]["local_magpie"], true);
+    assert_eq!(plan["credential_present"], false);
+    assert_eq!(plan["model_check_verified"], false);
+    assert!(!plan.to_string().contains("synthetic-company-key"));
+    let app = App::open(config, now()).unwrap();
+    assert_eq!(
+        operations::doctor(&app, false, now()).unwrap()["model"]["calls"],
+        0
+    );
+    let mut regular = env.clone();
+    regular.remove("DAILY_REPORT_LLM__LOCAL_MAGPIE");
+    assert!(load(&regular).is_err());
+    regular.insert(
+        "DAILY_REPORT_LLM__BASE_URL".into(),
+        "https://gateway.example.org/v1".into(),
+    );
+    let regular = load(&regular).unwrap();
+    assert_eq!(regular.api_key(), "synthetic-company-key");
+    assert_ne!(
+        regular.fingerprint(false).unwrap(),
+        app.config.fingerprint(false).unwrap()
+    );
+    assert!(!original.api_key().is_empty());
+    for (field, value) in [
+        ("BASE_URL", "http://127.0.0.1:3425.example.org/v1"),
+        ("BASE_URL", "https://example.org/v1"),
+        ("BASE_URL", "http://127.0.0.1:3425/v1?test"),
+        ("PROVIDER", "openai"),
+        ("MODEL_ID", "other/deepseek-flash"),
+    ] {
+        let key = format!("DAILY_REPORT_LLM__{field}");
+        let mut changed = env.clone();
+        changed.insert(key, value.into());
+        assert!(load(&changed).is_err());
+    }
+}
+
 impl ModelTransport for Network {
     fn send(&self, request: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
         if !self.0 {

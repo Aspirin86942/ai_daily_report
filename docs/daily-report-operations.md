@@ -23,13 +23,17 @@ ai-daily-report.exe --config-dir <配置目录> daily --target-date 2026-10-30 -
 
 解析内容在分配最终摘录之前还受 `scanner.context_max_chars` 限制。扩大单文件提取时，示例配置同步将这一容量设为 5,000,000 字，避免文件因前置容量不足而未被解析。未指定时保留原来的 500,000 字；该参数参与扫描上下文身份校验，旧冻结输入和历史请求按原内容恢复。
 
-## 选择公司网关或 OpenAI
+## 选择公司网关、Magpie 或 OpenAI
 
-在项目目录运行下面的命令。`company` 使用公司网关，`openai` 使用 OpenAI 兼容接口，当前连接本机 Magpie；切换后，手工命令和定时任务都读取同一份生效配置。
+在项目目录运行下面的命令。`company` 使用公司网关，`magpie` 使用本机 Magpie 的 BOCHU DeepSeek，`openai` 使用原有 OpenAI 兼容接口。手工命令和定时任务都读取生效配置。
 
 ```powershell
 # 查看目标接口、模型及密钥是否已配置，零模型调用。
 .\scripts\set_model_service.ps1 -Service openai
+
+# 预览本机 DeepSeek 配置。第二条命令经授权后才运行，会使用虚构材料并可能计费。
+.\scripts\set_model_service.ps1 -Service magpie
+.\scripts\set_model_service.ps1 -Service magpie -Apply -CheckModel
 
 # 首次使用 OpenAI：用虚构材料完成接口检查，然后切换。
 .\scripts\set_model_service.ps1 -Service openai -Apply -CheckModel
@@ -40,7 +44,11 @@ ai-daily-report.exe --config-dir <配置目录> daily --target-date 2026-10-30 -
 
 OpenAI 密钥使用项目根目录现有 `.env` 中的 `OPENAI_API_KEY`，或 `config-rust/.secrets.yaml` 的 `api.openai_api_key`。添加密钥时保留已有公司网关配置，密钥不进入 Git 或诊断输出。缺少密钥、接口验证失败或配置回读不一致时，切换不会生效。
 
-`config-rust/model-services.json` 保存两种连接的模型、地址和代理参数；仓库中的安装示例为 `scripts/model-services.example.json`，发布包将其放在 `config/model-services.example.json`。切换器只更新 `settings.windows.yaml` 中的 `llm`、`proxy` 分组，并保留其余设置和原文件备份；该覆盖文件使用 JSON 文本，程序按 YAML 兼容格式读取。已有非 JSON 的覆盖文件需要先保留原件并转换格式。项目 `.env` 或进程中的 `DAILY_REPORT_LLM__*`、`DAILY_REPORT_PROXY__*` 具有更高优先级，应避免同时配置同一项。
+在当前配置目录的 `model-services.json` 中保存各连接的模型、地址和代理参数。仓库示例为 `scripts/model-services.example.json`，发布包将其放在 `config/model-services.example.json`。切换器只更新 `settings.windows.yaml` 中的 `llm`、`proxy` 分组，并保留其余设置和原文件备份。该覆盖文件使用 JSON 文本，程序按 YAML 兼容格式读取。已有非 JSON 的覆盖文件需要先保留原件并转换格式。项目 `.env` 或进程中的 `DAILY_REPORT_LLM__*`、`DAILY_REPORT_PROXY__*` 具有更高优先级，应避免同时配置同一项。
+
+使用 `magpie` 时，`llm.local_magpie` 必须为 `true`，服务地址限定为 `http://127.0.0.1:3425/v1`，示例模型为 `bochu/deepseek-flash`。Magpie 管理上游认证。程序不向它转发服务商密钥，也不经其他代理。工作材料仍会由 Magpie 路由到上游模型。
+
+新定时日报扫描前会读取 `/v1/models`，检查模型 ID 和 `/v1/chat/completions` 支持情况。若服务不可用、列表无效或模型缺失，程序会记录错误并停止，不会自动切换网关。请确保 Magpie 在运行时已启动。模型列表检查不代表上游可用，安装前仍需通过虚构样例自检。`doctor --strict` 与 `daily --dry-run` 保持离线。
 
 当前 OpenAI 连接地址为 `http://127.0.0.1:3425/v1`，模型为 Magpie 提供的 `openai/gpt-6.1-terra`，使用 `reasoning_effort: none` 和 `max_completion_tokens`。公司网关保持原有 DeepSeek 请求参数。模型参数依据 [GPT-6 官方说明](https://developers.openai.com/api/docs/guides/latest-model)与 [Chat Completions 参数说明](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)，具体路由以 Magpie 的模型列表和接口实测为准。旧冻结请求继续按保存时的格式校验和恢复。
 

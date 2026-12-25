@@ -297,6 +297,10 @@ fn provider_key(
         .trim()
         .to_lowercase();
     settings["llm"]["provider"] = Value::String(provider.clone());
+    // Magpie 由本机应用管理上游认证，不读取或转交公司网关凭据。
+    if settings["llm"]["local_magpie"] == true {
+        return Ok(String::new());
+    }
     let credential_name = if provider == "deepseek" {
         "DEEPSEEK_API_KEY"
     } else {

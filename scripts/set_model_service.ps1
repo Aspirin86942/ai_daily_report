@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('company', 'openai')][string]$Service,
+    [Parameter(Mandatory = $true)][ValidateSet('company', 'openai', 'magpie')][string]$Service,
     [string]$ConfigDirectory,
     [string]$Program,
     [switch]$Apply,
@@ -27,6 +27,13 @@ if ($null -eq $selected) { throw 'MODEL_SERVICE_NOT_CONFIGURED' }
 $selected = $selected.Value
 if (@($selected.PSObject.Properties.Name | Where-Object { $_ -notin @('llm', 'proxy') }).Count) { throw 'MODEL_SERVICE_FIELDS_INVALID' }
 if (-not $selected.llm.provider -or -not $selected.llm.model_id -or -not $selected.llm.base_url) { throw 'MODEL_SERVICE_INCOMPLETE' }
+if ($Service -eq 'magpie') {
+    if (-not $selected.llm.PSObject.Properties['local_magpie'] -or $selected.llm.local_magpie -isnot [bool] -or
+        -not $selected.llm.local_magpie) { throw 'MODEL_SERVICE_MAGPIE_REQUIRED' }
+} else {
+    # Explicitly reset the mode during preflight as well as in the saved overlay.
+    $selected.llm | Add-Member -NotePropertyName local_magpie -NotePropertyValue $false -Force
+}
 
 function Write-ModelSettings([string]$Path, [byte[]]$Bytes) {
     $temporary = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
@@ -77,8 +84,9 @@ try {
     }
     $plan = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory $ConfigDirectory -Kind daily
     if (-not $plan.PSObject.Properties['config_fingerprint']) { throw 'MODEL_SERVICE_RUNTIME_TOO_OLD' }
+    if ($Service -eq 'magpie' -and -not (Test-ReportLocalMagpie $plan)) { throw 'MODEL_SERVICE_MAGPIE_REQUIRED' }
     if ($Apply) {
-        if (-not $plan.credential_present) {
+        if (-not (Test-ReportModelAccessConfigured $plan)) {
             $keyName = if ($plan.llm.provider -eq 'openai') { 'OPENAI_API_KEY' } else { 'DEEPSEEK_API_KEY' }
             throw ('MODEL_CREDENTIAL_MISSING: configure ' + $keyName + ' locally; do not paste it into chat.')
         }
@@ -114,7 +122,7 @@ if ($Apply) {
     Write-ModelSettings -Path $overlayPath -Bytes $bytes
     try {
         $actual = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory $ConfigDirectory -Kind daily
-        if ($actual.config_fingerprint -cne $plan.config_fingerprint -or $actual.endpoint -cne $plan.endpoint -or -not $actual.credential_present) { throw 'MODEL_SERVICE_READBACK_MISMATCH' }
+        if ($actual.config_fingerprint -cne $plan.config_fingerprint -or $actual.endpoint -cne $plan.endpoint -or -not (Test-ReportModelAccessConfigured $actual)) { throw 'MODEL_SERVICE_READBACK_MISMATCH' }
     } catch {
         if ($null -ne $previousBytes) { Write-ModelSettings -Path $overlayPath -Bytes $previousBytes }
         else { [IO.File]::Delete($overlayPath) }

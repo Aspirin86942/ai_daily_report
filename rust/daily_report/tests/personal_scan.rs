@@ -413,6 +413,54 @@ fn expanded_scan_material_reaches_model_and_large_attachment_is_restored_without
 }
 
 #[test]
+fn magpie_scheduled_check_fails_before_scanning_but_dry_run_stays_offline() {
+    struct Offline;
+    impl ModelTransport for Offline {
+        fn prepare(&self) -> Result<(), ai_daily_report::ReportError> {
+            Err(ai_daily_report::ReportError::new(
+                "MAGPIE_UNAVAILABLE",
+                "offline",
+            ))
+        }
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            panic!("an offline proxy must receive no materials")
+        }
+    }
+    let mut f = Fixture::new();
+    let vars = BTreeMap::from([
+        ("DAILY_REPORT_LLM__LOCAL_MAGPIE".into(), "true".into()),
+        ("DAILY_REPORT_LLM__PROVIDER".into(), "deepseek".into()),
+        (
+            "DAILY_REPORT_LLM__MODEL_ID".into(),
+            "bochu/deepseek-flash".into(),
+        ),
+        (
+            "DAILY_REPORT_LLM__BASE_URL".into(),
+            "http://127.0.0.1:3425/v1".into(),
+        ),
+    ]);
+    let mut config = AppConfig::load_with_env(f._dir.path(), None, &vars).unwrap();
+    config.pdf_worker_path = worker_path::pdf_worker();
+    f.app.config = config;
+    f.app.transport = Box::new(Offline);
+    f.file("one.md", "审批草稿待确认", utc_window(f.day).unwrap().0);
+    let req = f.request();
+    let id = req.context.run_id.clone();
+    assert_eq!(
+        run_daily(req, &f.app).unwrap_err().code,
+        "MAGPIE_UNAVAILABLE"
+    );
+    assert!(f.app.store.calls(&id).unwrap().is_empty());
+    assert!(!f.app.config.index_db_path.exists() || f.cached_observations() == 0);
+    assert!(f.app.store.current(&f.day.to_string()).unwrap().is_none());
+    let mut local = f.request();
+    local.dry_run = true;
+    let out = run_daily(local, &f.app).unwrap();
+    assert_eq!(out.action, "dry_run");
+    assert_eq!(out.model_calls, 0);
+}
+
+#[test]
 fn expanded_context_admits_all_files_before_bounding_personal_material() {
     let mut f = Fixture::new();
     let settings_path = f.app.config.config_dir.join("settings.yaml");

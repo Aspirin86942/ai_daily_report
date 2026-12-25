@@ -7,6 +7,8 @@ use crate::{
 use reqwest::{blocking::Client, redirect::Policy, retry};
 use std::{io::Read, sync::OnceLock, time::Duration};
 
+mod magpie;
+
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: u16,
@@ -57,16 +59,32 @@ pub struct HttpTransport {
     api_key: String,
     http_proxy: String,
     https_proxy: String,
+    magpie_model: Option<String>,
 }
 
 impl HttpTransport {
     pub fn new(config: &AppConfig) -> Self {
+        let local = config.llm.local_magpie;
         Self {
             client: OnceLock::new(),
             endpoint: config.endpoint(),
-            api_key: config.api_key().into(),
-            http_proxy: config.proxy_http.clone(),
-            https_proxy: config.proxy_https.clone(),
+            // 代理本身在回环地址上，不继承上游密钥或二次经过系统/配置代理。
+            api_key: if local {
+                String::new()
+            } else {
+                config.api_key().into()
+            },
+            http_proxy: if local {
+                String::new()
+            } else {
+                config.proxy_http.clone()
+            },
+            https_proxy: if local {
+                String::new()
+            } else {
+                config.proxy_https.clone()
+            },
+            magpie_model: local.then(|| config.llm.model_id.clone()),
         }
     }
 }
@@ -76,7 +94,7 @@ impl ModelTransport for HttpTransport {
         if self.client.get().is_some() {
             return Ok(());
         }
-        if self.api_key.is_empty() {
+        if self.magpie_model.is_none() && self.api_key.is_empty() {
             return Err(ReportError::new(
                 "MODEL_CREDENTIAL_MISSING",
                 "缺少模型服务凭据",
@@ -97,16 +115,25 @@ impl ModelTransport for HttpTransport {
         if !valid_endpoint_url(&self.endpoint) {
             return Err(error());
         }
-        let _ = self.client.set(builder.build().map_err(|_| error())?);
+        let client = builder.build().map_err(|_| error())?;
+        if let Some(model) = &self.magpie_model {
+            magpie::check(&client, model)?;
+        }
+        let _ = self.client.set(client);
         Ok(())
     }
     fn send(&self, request: &[u8], timeout: Duration) -> Result<HttpResponse, TransportFailure> {
-        let response = self
+        let post = self
             .client
             .get()
             .ok_or(TransportFailure::Configuration)?
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
+            .post(&self.endpoint);
+        let post = if self.magpie_model.is_some() {
+            post
+        } else {
+            post.bearer_auth(&self.api_key)
+        };
+        let response = post
             .header("Content-Type", "application/json")
             .timeout(timeout)
             .body(request.to_vec())
