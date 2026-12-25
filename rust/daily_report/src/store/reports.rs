@@ -5,6 +5,7 @@ use super::core::{
 };
 use super::queries::{
     daily_pointer, parse_utc, personal_run_key, personal_run_predicate, read_run,
+    retain_model_check,
 };
 use crate::{
     infra::{
@@ -254,7 +255,22 @@ impl Store {
         result: &Value,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
-        changed_one(self.connection()?.execute("UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',report_json=?,updated_at=?,finished_at=? WHERE run_id=? AND run_kind='model_check' AND phase IN ('prepared','generating') AND status='running'",params![result.to_string(),timestamp(now),timestamp(now),id])?,"RUN_PHASE_INVALID")
+        // 自检结果与可跨部署复用的凭据必须同时提交，失败时一起回滚。
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        changed_one(
+            tx.execute(
+                "UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',
+                    report_json=?1,updated_at=?2,finished_at=?2
+                 WHERE run_id=?3 AND run_kind='model_check'
+                    AND phase IN ('prepared','generating') AND status='running'",
+                params![result.to_string(), timestamp(now), id],
+            )?,
+            "RUN_PHASE_INVALID",
+        )?;
+        retain_model_check(&tx, id, true)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn activate(&self, first: NaiveDate) -> Result<(), ReportError> {

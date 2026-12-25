@@ -3,7 +3,7 @@ use super::core::{
     CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER,
     PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS, SEARCH_REVISION_TRIGGERS,
 };
-use crate::ReportError;
+use crate::{infra::json::valid_run_id, ReportError};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{
     params, Connection, OptionalExtension, Statement, Transaction, TransactionBehavior,
@@ -340,18 +340,41 @@ pub(crate) fn run_attention_counts(
     Ok(counts)
 }
 
+const MODEL_CHECK_PREFIX: &str = "model_check_success_v1:";
+
+// 同一完整配置指纹只保留一个成功自检的运行 ID。凭据不含请求、响应或密钥。
+pub(super) fn retain_model_check(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    replace: bool,
+) -> Result<(), ReportError> {
+    tx.execute(
+        "INSERT INTO report_metadata(key,value)
+         SELECT ?1 || config_fingerprint, run_id FROM report_runs
+         WHERE run_id=?2 AND run_kind='model_check' AND status='succeeded'
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE ?3",
+        params![MODEL_CHECK_PREFIX, run_id, replace],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn has_verified_model_check(
     conn: &Connection,
     config_fingerprint: &str,
 ) -> Result<bool, ReportError> {
+    // 同一条只读查询先查凭据，未命中再查旧版明细，避免并发压缩时两次读取都落空。
+    let key = format!("{MODEL_CHECK_PREFIX}{config_fingerprint}");
     Ok(conn
         .query_row(
-            "SELECT 1 FROM report_runs WHERE run_kind='model_check' AND status='succeeded' AND config_fingerprint=? LIMIT 1",
-            [config_fingerprint],
-            |row| row.get::<_, i64>(0),
+            "SELECT value FROM report_metadata WHERE key=?1
+             UNION ALL
+             SELECT run_id FROM report_runs WHERE run_kind='model_check'
+                AND status='succeeded' AND config_fingerprint=?2 LIMIT 1",
+            params![key, config_fingerprint],
+            |row| row.get::<_, String>(0),
         )
         .optional()?
-        .is_some())
+        .is_some_and(|id| valid_run_id(&id)))
 }
 
 pub(crate) fn run_phase(conn: &Connection, run_id: &str) -> String {
@@ -574,6 +597,16 @@ pub(crate) fn open_job_call_run_ids(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+pub(super) fn delete_run_preserving_check(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<(), ReportError> {
+    // 兼容旧版自检，清理旧记录时不能覆盖后续自检的成功凭据。
+    retain_model_check(tx, run_id, false)?;
+    tx.execute("DELETE FROM report_runs WHERE run_id=?", [run_id])?;
+    Ok(())
+}
+
 pub(crate) fn clear_run_snapshot_and_calls(
     conn: &mut Connection,
     run_id: &str,
@@ -582,7 +615,7 @@ pub(crate) fn clear_run_snapshot_and_calls(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = clear_snapshot_refs(&tx, run_id)?;
     if delete_run {
-        tx.execute("DELETE FROM report_runs WHERE run_id=?", [run_id])?;
+        delete_run_preserving_check(&tx, run_id)?;
     }
     finish_optional_write(tx, changed || delete_run)?;
     Ok(delete_run)
@@ -793,6 +826,36 @@ mod recovery_tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn retention_only_preserves_successful_legacy_model_checks() {
+        let mut conn = history(4);
+        conn.execute_batch(
+            "DELETE FROM daily_reports;
+             UPDATE report_runs SET config_fingerprint='fp'||rowid;
+             UPDATE report_runs SET run_kind='model_check',phase='preview' WHERE rowid IN (1,2);
+             UPDATE report_runs SET status='failed' WHERE rowid=2;
+             UPDATE report_runs SET run_kind='preview',phase='preview' WHERE rowid=3;",
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        assert!(has_verified_model_check(&conn, "fp1").unwrap());
+        assert_eq!(conn.total_changes(), before);
+        for n in 1..=4 {
+            let id = format!("{n:032x}");
+            clear_run_snapshot_and_calls(&mut conn, &id, true).unwrap();
+            assert_eq!(
+                has_verified_model_check(&conn, &format!("fp{n}")).unwrap(),
+                n == 1
+            );
+        }
+        conn.execute(
+            "UPDATE report_metadata SET value='succeeded' WHERE key=?",
+            [format!("{MODEL_CHECK_PREFIX}fp1")],
+        )
+        .unwrap();
+        assert!(!has_verified_model_check(&conn, "fp1").unwrap());
     }
 
     #[test]

@@ -458,6 +458,91 @@ fn explicit_model_probe_is_audited_and_task_plan_requires_current_config_success
     );
     assert_eq!(app.store.list_runs(None, 100).unwrap().len(), 2);
 }
+
+#[test]
+fn model_check_survives_pressure_and_expiry_without_keeping_diagnostic_rows() {
+    for pressure in [false, true] {
+        let (_dir, config) = fixture();
+        let mut app = App::open(config, now()).unwrap();
+        app.transport = Box::new(Network(true));
+        let probe = operations::model_check(&app, now()).unwrap();
+        let id = probe["run_id"].as_str().unwrap();
+        let later = if pressure {
+            // 模拟大文件的来源明细挤占 8 MiB 诊断预算，未达到时间阈值。
+            let conn = app.store.connection().unwrap();
+            // 旧包没有独立的验证记录，升级后首次压缩也要保留原成功状态。
+            conn.execute(
+                "DELETE FROM report_metadata WHERE key GLOB 'model_check_success_v1:*'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO report_run_sources VALUES(?,'big',json_object('text',printf('%*s',8388608,'')))",
+                [id],
+            ).unwrap();
+            now()
+        } else {
+            now() + chrono::Duration::days(31)
+        };
+        let root = app.processing.as_ref().unwrap().snapshots_dir();
+        app.store.compact_personal(later, &root).unwrap();
+        app.store.compact_personal(later, &root).unwrap();
+        assert!(app.store.list_runs(None, 100).unwrap().is_empty());
+        assert!(app.store.calls(id).unwrap().is_empty());
+        let mut config = app.config.clone();
+        drop(app);
+        let verified = |cfg: &AppConfig| {
+            operations::task_plan_kind(cfg, "S-1-5-21-123", later, "daily").unwrap()
+                ["model_check_verified"]
+                == true
+        };
+        assert!(verified(&config), "pressure={pressure}");
+        config.llm.model_id.push_str("-other");
+        assert!(!verified(&config));
+    }
+}
+
+#[test]
+fn model_check_receipt_is_atomic_and_repeated_probes_share_one_key() {
+    let (_dir, config) = fixture();
+    let mut app = App::open(config, now()).unwrap();
+    app.transport = Box::new(Network(true));
+    let conn = app.store.connection().unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON report_metadata
+         WHEN NEW.key GLOB 'model_check_success_v1:*'
+         BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;",
+    )
+    .unwrap();
+    assert!(operations::model_check(&app, now()).is_err());
+    assert_eq!(
+        operations::task_plan(&app.config, "S-1-5-21-123", now()).unwrap()["model_check_verified"],
+        false
+    );
+    conn.execute_batch("DROP TRIGGER reject_receipt").unwrap();
+    operations::model_check(&app, now()).unwrap();
+    let latest = operations::model_check(&app, now()).unwrap();
+    let receipt = || {
+        conn.query_row(
+            "SELECT value FROM report_metadata WHERE key=?",
+            [format!(
+                "model_check_success_v1:{}",
+                app.config.fingerprint(false).unwrap()
+            )],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(receipt(), latest["run_id"]);
+    app.store
+        .compact_personal(
+            now() + chrono::Duration::days(31),
+            &app.processing.as_ref().unwrap().snapshots_dir(),
+        )
+        .unwrap();
+    assert_eq!(receipt(), latest["run_id"]);
+}
+
 #[test]
 #[ignore = "requires the retained phase-three Windows bundle"]
 fn retained_scanner_archive_includes_wal_and_preserves_original() {

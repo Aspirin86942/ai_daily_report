@@ -4,9 +4,9 @@ use super::core::{
     PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
 };
 use super::queries::{
-    checked_summary, clear_snapshot_refs, has_current_publication, parse_personal_calls_used,
-    parse_utc, personal_calls_key, personal_run_key, personal_summary_key, prepare_compaction,
-    retention_runs, COMPACTION_BATCH,
+    checked_summary, clear_snapshot_refs, delete_run_preserving_check, has_current_publication,
+    parse_personal_calls_used, parse_utc, personal_calls_key, personal_run_key,
+    personal_summary_key, prepare_compaction, retention_runs, COMPACTION_BATCH,
 };
 use crate::{
     infra::sqlite::commit_or_defer_busy, processing_cache::RETENTION_DAYS, types::RunPhase,
@@ -227,7 +227,7 @@ fn compact_run_details(tx: &Transaction<'_>, run: &RunRecord) -> Result<i64, Rep
             [compacted_key],
         )?;
     } else {
-        tx.execute("DELETE FROM report_runs WHERE run_id=?", [id])?;
+        delete_run_preserving_check(tx, id)?;
         tx.execute(
             "DELETE FROM report_metadata WHERE key IN (?,?)",
             params![personal_run_key(id), compacted_key],
