@@ -36,6 +36,7 @@ impl ReportError {
             "REPORT_ALREADY_RUNNING"
                 | "IO_FAILED"
                 | "PROCESSING_READ_FAILED"
+                | "MAGPIE_UNAVAILABLE"
                 | MODEL_CONNECTION_FAILED
                 | MODEL_CONNECT_TIMEOUT
                 | MODEL_RESPONSE_INTERRUPTED

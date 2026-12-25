@@ -22,7 +22,7 @@ pub fn doctor(app: &App, check_model: bool, now: DateTime<Utc>) -> Result<Value,
         ));
     }
     crate::model::plan::request_limit(&app.config.llm, app.config.llm.max_tokens)?;
-    if app.config.api_key().is_empty() {
+    if !app.config.llm.local_magpie && app.config.api_key().is_empty() {
         return Err(ReportError::new(
             "MODEL_CREDENTIAL_MISSING",
             "模型凭据尚未配置",

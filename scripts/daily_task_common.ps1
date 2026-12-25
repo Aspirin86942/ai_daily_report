@@ -20,6 +20,21 @@ function Get-ReportTaskPlan {
     return ($text | ConvertFrom-Json)
 }
 
+function Test-ReportLocalMagpie($Plan) {
+    # Only the explicitly configured local Magpie route uses app-managed credentials.
+    return (-not $Plan.credential_present -and $Plan.PSObject.Properties['llm'] -and $Plan.llm.PSObject.Properties['local_magpie'] -and
+        $Plan.llm.local_magpie -is [bool] -and $Plan.llm.local_magpie -and
+        $Plan.llm.provider -ceq 'deepseek' -and $Plan.llm.model_id -clike 'bochu/deepseek*' -and
+        $Plan.endpoint -ceq 'http://127.0.0.1:3425/v1/chat/completions')
+}
+
+function Test-ReportModelAccessConfigured($Plan) {
+    if ($Plan.PSObject.Properties['llm'] -and $Plan.llm.PSObject.Properties['local_magpie'] -and $Plan.llm.local_magpie) {
+        return Test-ReportLocalMagpie $Plan
+    }
+    return $Plan.credential_present
+}
+
 function Test-ReportTaskPaths($Plan, $Other) {
     $shared = 'processing_dir', 'reports_dir'
     $storage = 'db_dir', 'index_db_path', 'log_dir'
@@ -258,7 +273,7 @@ function Install-ReportDailyTask {
         }
         $health = $Plan.PSObject.Properties.Name -contains 'kind' -and $Plan.kind -eq 'health'
         if (-not $health) {
-            if (-not $Plan.credential_present) { throw 'TASK_CREDENTIAL_NOT_VISIBLE' }
+            if (-not (Test-ReportModelAccessConfigured $Plan)) { throw 'TASK_CREDENTIAL_NOT_VISIBLE' }
             if (-not $Plan.capabilities_configured -or -not $Plan.model_check_verified) { throw 'TASK_MODEL_ACCEPTANCE_REQUIRED' }
         }
         if ($null -ne $existing -and $differences.Count -eq 0) {

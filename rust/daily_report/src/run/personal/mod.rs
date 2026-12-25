@@ -147,6 +147,11 @@ fn execute(
         request.regeneration_reason.as_deref(),
     )?;
     let result = (|| {
+        // 新定时运行先检查代理，已有报告的修复和本地试扫仍可离线进行。
+        if request.scheduled && !request.dry_run && app.config.llm.local_magpie {
+            app.transport.prepare()?;
+            check_deadline(deadline)?;
+        }
         let selection = super::personal_scan::prepare(app, &request)?;
         let kind = if request.dry_run || selection.materials.is_empty() {
             "personal-input"

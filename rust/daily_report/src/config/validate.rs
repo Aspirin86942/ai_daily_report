@@ -108,6 +108,13 @@ impl AppConfig {
         {
             return Err(invalid("llm.provider/model_id"));
         }
+        // 两个方向都校验，漏配开关时也不能把上游凭据发给本机代理。
+        let magpie_route = llm.provider == "deepseek"
+            && llm.model_id.starts_with("bochu/deepseek")
+            && self.endpoint() == "http://127.0.0.1:3425/v1/chat/completions";
+        if llm.local_magpie != magpie_route {
+            return Err(invalid("llm.local_magpie"));
+        }
         if !(1..=3).contains(&llm.max_retries)
             || !(0.0..=2.0).contains(&llm.temperature)
             || llm.max_tokens == 0

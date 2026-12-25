@@ -25,6 +25,28 @@ $script:checks = 0
 function Assert-Test([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message }; $script:checks++ }
 Assert-Test ($plan.work_dir.Replace('\','/') -ceq $work) 'Task plan corrupted a Unicode work path under CP936'
 Assert-Test $encodingRestored 'Task plan did not restore the caller console encoding'
+& {
+    # Exercise both switch directions without calling a model or touching live settings.
+    $folder = Join-Path $root 'service-preview'
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText((Join-Path $folder 'settings.yaml'), $settings, $utf8)
+    $profiles = Get-Content -LiteralPath (Join-Path $repo 'scripts/model-services.example.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $file = Join-Path $folder 'model-services.json'
+    [IO.File]::WriteAllText($file, ($profiles | ConvertTo-Json -Depth 12), $utf8)
+    $service = Join-Path $repo 'scripts/set_model_service.ps1'
+    $preview = & $service -Program $Program -ConfigDirectory $folder -Service magpie | ConvertFrom-Json
+    Assert-Test ($preview.model -ceq 'bochu/deepseek-flash' -and -not $preview.credential_present -and $preview.model_calls -eq 0) 'Magpie preview should be local and offline'
+    $overlay = Join-Path $folder 'settings.windows.yaml'
+    [IO.File]::WriteAllText($overlay, ($profiles.magpie | ConvertTo-Json -Depth 12), $utf8)
+    $preview = & $service -Program $Program -ConfigDirectory $folder -Service company | ConvertFrom-Json
+    Assert-Test ($preview.model -ceq $profiles.company.llm.model_id -and $preview.model_calls -eq 0) 'Company preview inherited local Magpie mode'
+    $profiles.magpie.llm.PSObject.Properties.Remove('local_magpie')
+    [IO.File]::WriteAllText($file, ($profiles | ConvertTo-Json -Depth 12), $utf8)
+    $rejected = $false
+    try { & $service -Program $Program -ConfigDirectory $folder -Service magpie | Out-Null } catch { $rejected = $_.Exception.Message -eq 'MODEL_SERVICE_MAGPIE_REQUIRED' }
+    Assert-Test $rejected 'Magpie profile without opt-in was accepted'
+}
 $dailyFields = (ConvertFrom-ReportTaskXml -Xml $plan.xml).Fields
 Assert-Test ($dailyFields['calendar_count'] -eq 1) 'Personal daily plan must have one calendar trigger'
 Assert-Test ($dailyFields['calendar_times'] -eq '09:00') ('Daily trigger times: ' + $dailyFields['calendar_times'])
@@ -138,6 +160,19 @@ $plan.credential_present = $false
 $blocked = $false
 try { Install-ReportDailyTask -Plan $plan -Apply | Out-Null } catch { $blocked = $_.Exception.Message -eq 'TASK_CREDENTIAL_NOT_VISIBLE' }
 Assert-Test $blocked 'Missing credential was not blocked'
+$magpiePlan = $plan | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$magpiePlan.llm = [pscustomobject]@{local_magpie=$true;provider='deepseek';model_id='bochu/deepseek-flash'}
+$magpiePlan.endpoint = 'http://127.0.0.1:3425/v1/chat/completions'
+Assert-Test (Test-ReportModelAccessConfigured $magpiePlan) 'Local Magpie needs no upstream key'
+$magpiePlan.credential_present = $true
+Assert-Test (-not (Test-ReportModelAccessConfigured $magpiePlan)) 'Magpie must not inherit an upstream key'
+$magpiePlan.credential_present = $false
+$magpiePlan.model_check_verified = $false
+$blocked = $false
+try { Install-ReportDailyTask -Plan $magpiePlan -Apply | Out-Null } catch { $blocked = $_.Exception.Message -eq 'TASK_MODEL_ACCEPTANCE_REQUIRED' }
+Assert-Test ($blocked -and $script:registered -eq 0) 'Magpie cannot skip the audited model check'
+$magpiePlan.endpoint = 'https://example.org/v1/chat/completions'
+Assert-Test (-not (Test-ReportModelAccessConfigured $magpiePlan)) 'A remote endpoint must not use Magpie authentication'
 $plan.credential_present = $true
 $plan.model_check_verified = $true
 $result = Install-ReportDailyTask -Plan $plan -Apply
