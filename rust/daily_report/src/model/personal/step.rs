@@ -7,7 +7,8 @@ use crate::{
     },
     reports::personal::{
         body_chars, source_map, validate_item_sources, Material, PersonalItem, Selection,
-        MAX_REPORT_BYTES, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED, MAX_SUMMARY_ITEMS,
+        HISTORICAL_REPORT_BYTES, MAX_REPORT_BYTES, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED,
+        MAX_SUMMARY_ITEMS,
     },
     ReportError,
 };
@@ -297,7 +298,9 @@ fn validate_shape(
         }
         || step.revision != 0
         || step.coverage != json!({})
-        || step.output_capacity_bytes != MAX_REPORT_BYTES
+        // 已冻结的 v8 计划保留原容量，新容量只适用于带独立附件的 v8 计划。
+        || !(step.output_capacity_bytes == HISTORICAL_REPORT_BYTES
+            || bounded && step.output_capacity_bytes == MAX_REPORT_BYTES)
     {
         return Err(invalid());
     }

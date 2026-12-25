@@ -11,7 +11,9 @@ use crate::{
     model::plan::{
         request_too_large, PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION,
     },
-    reports::personal::{source_map, Material, Selection, MAX_REPORT_BYTES},
+    reports::personal::{
+        source_map, Material, Selection, HISTORICAL_REPORT_BYTES, MAX_REPORT_BYTES,
+    },
     types::RunContext,
     ReportError,
 };
@@ -58,7 +60,11 @@ pub(crate) fn prepare_scan(
         facts: vec![],
         source_map: json!({}),
         coverage: json!({}),
-        output_capacity_bytes: MAX_REPORT_BYTES,
+        output_capacity_bytes: if publication.is_some() {
+            MAX_REPORT_BYTES
+        } else {
+            HISTORICAL_REPORT_BYTES
+        },
         request: Value::Null,
     };
     let output_tokens = llm

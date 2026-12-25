@@ -1738,11 +1738,11 @@ fn worksheet_zip_normalization_keeps_document_aliases_unambiguous() {
 fn worksheet_last_exception_and_total_fit_both_output_limits() {
     for col in ["B", "V"] {
         let mut body = String::new();
-        for i in 1..=512 {
+        for i in 1..=640 {
             let label = match i {
                 1 => "项目",
-                511 => "异常",
-                512 => "合计",
+                639 => "异常",
+                640 => "合计",
                 _ => "甲",
             };
             let value = if i == 1 {
@@ -1755,9 +1755,10 @@ fn worksheet_last_exception_and_total_fit_both_output_limits() {
             ));
         }
         for cap in [160, 60_000] {
-            let parsed = preview_rows(&body, cap, 512);
-            assert!(parsed.truncated && parsed.content.chars().count() <= cap as usize);
-            for (label, row) in [("异常", 511), ("合计", 512)] {
+            let parsed = preview_rows(&body, cap, 640);
+            assert_eq!(parsed.truncated, cap == 160);
+            assert!(parsed.content.chars().count() <= cap as usize);
+            for (label, row) in [("异常", 639), ("合计", 640)] {
                 assert!(
                     units(&parsed).any(|(s, r)| s.contains(label) && r[0].start == row),
                     "{col} {cap} {label}"
@@ -1778,28 +1779,35 @@ fn raw_exceptions_and_units_survive_summary_unit_pressure() {
             "<worksheet><sheetData><row><c><v>金额单位：元</v></c></row>
             <row><c><v>Name</v></c><c><v>Amount</v></c><c><v>状态</v></c></row>",
         );
-        for i in 3..=500 {
-            let state = if i > 480 { "差异" } else { "正常" };
+        // 每组少于 128 个原始位置，确保分组统计会与原始行竞争最后的名额。
+        for i in 3..=9988 {
+            let state = if i > 9968 { "差异" } else { "正常" };
             xml.push_str(&format!(
                 "<row><c><v>人{}</v></c><c><v>{i}</v></c><c><v>{state}</v></c></row>",
-                i % 20
+                i % 100
             ));
         }
         xml + "</sheetData></worksheet>"
     });
     let mut req = rich_request(&file, ParserBackend::RustXlsxBoundedV2);
-    req.parser_limits.excel_max_rows = 500;
-    req.parser_limits.document_excerpt_max_chars = 60_000;
+    req.parser_limits.excel_max_rows = 9988;
+    req.parser_limits.document_excerpt_max_chars = 500_000;
     let parsed = parse(&req).unwrap();
     parsed.validate().unwrap();
     assert!(parsed.content.contains("金额单位：元") && parsed.content.contains("Name | Amount"));
     assert_eq!(parsed.content.matches(" | 差异 |").count(), 20);
-    assert!(units(&parsed).any(|(s, r)| s.contains("人0 | 500 | 差异") && r[0].start == 500));
-    assert_eq!(parsed.content.matches(" | 正常 |").count(), 478);
+    assert!(parsed.content.contains("人88 | 9988 | 差异"));
+    assert_eq!(parsed.content.matches(" | 正常 |").count(), 9966);
     assert!(parsed.content.contains("读取窗口统计"));
     assert!(parsed.truncated);
     let audit = parsed.evidence_audit.unwrap();
-    assert_eq!(audit.read_ranges.unwrap().len(), 500);
+    assert_eq!(audit.read_ranges.unwrap().len(), 9988);
+    assert!(audit
+        .content_units
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|u| u.ranges.iter().any(|r| r.start == 9988)));
     assert_eq!(
         audit.content_units.unwrap().len(),
         daily_parsers::contract::MAX_CONTENT_UNITS

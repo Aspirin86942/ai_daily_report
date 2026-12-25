@@ -2,7 +2,7 @@ use crate::{
     model::{personal as model, plan::PlannedStep},
     reports::{
         data::CoverageGap,
-        personal::{PersonalReport, Selection, MAX_REPORT_BYTES},
+        personal::{PersonalReport, Selection, HISTORICAL_REPORT_BYTES},
     },
     ReportError,
 };
@@ -17,9 +17,9 @@ pub(super) fn render_legacy_output(
     loop {
         report.evidence_attachment = None;
         report.evidence_attachment = report.render_attachment(template)?;
-        if report.output_bytes("") <= MAX_REPORT_BYTES {
+        if report.output_bytes("") <= HISTORICAL_REPORT_BYTES {
             let body = report.render(template)?;
-            if report.output_bytes(&body) <= MAX_REPORT_BYTES {
+            if report.output_bytes(&body) <= HISTORICAL_REPORT_BYTES {
                 return Ok(body);
             }
         }

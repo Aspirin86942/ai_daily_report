@@ -7,12 +7,12 @@ use daily_parsers::contract::{
 use ranges::full_unit_starts;
 pub(super) use ranges::range_gaps;
 pub(crate) use ranges::range_spans;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(super) use types::ExcerptInput;
 use types::{pieces, Piece, ROUND_TARGET};
 pub(crate) use types::{ranges_for, AllocatedExcerpt, ExcerptBlock};
 
-pub const EXCERPT_POLICY_VERSION: &str = "fair_semantic_v10";
+pub const EXCERPT_POLICY_VERSION: &str = "fair_semantic_v11";
 const FIRST_TARGET: usize = 256;
 
 fn priority(piece: &Piece) -> u8 {
@@ -273,6 +273,24 @@ fn bundles<'a>(
         blocks.extend(qualifiers.pop_front());
     }
     blocks.extend(depth);
+    if matches!(item.extension, ".xls" | ".xlsx") {
+        // 解析后还要按全日字符数分配。先让各表最优的完整记录各有一次机会，
+        // 表头、单位和原始出处仍随记录一起计入预算。
+        let mut seen = BTreeSet::new();
+        let (mut first, remaining): (VecDeque<_>, VecDeque<_>) =
+            blocks.into_iter().partition(|block| {
+                block
+                    .facts
+                    .iter()
+                    .copied()
+                    .flat_map(|piece| piece.ranges.iter())
+                    .filter(|range| range.unit == SourceRangeUnit::SheetRow)
+                    .find_map(|range| range.label.as_deref())
+                    .is_some_and(|label| seen.insert(label))
+            });
+        first.extend(remaining);
+        return first;
+    }
     blocks.into()
 }
 

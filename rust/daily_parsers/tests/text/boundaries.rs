@@ -205,7 +205,13 @@ fn csv_many_empty_records_leave_room_for_the_last_amount() {
     let blanks = MAX_CONTENT_UNITS;
     let input = format!("项目,金额\n单位,万元\n{}甲,12\n", "\n".repeat(blanks));
     std::fs::write(&path, &input).unwrap();
-    let parsed = parse_light_text(&path, ".csv", &profile(4096, 16_384), 4096).unwrap();
+    let parsed = parse_light_text(
+        &path,
+        ".csv",
+        &profile(input.len(), 16_384),
+        input.len() as u64,
+    )
+    .unwrap();
     parsed.evidence_audit.validate(&parsed.content).unwrap();
     assert!(parsed.truncated && parsed.content.contains("单位 | 万元"));
     assert!(parsed

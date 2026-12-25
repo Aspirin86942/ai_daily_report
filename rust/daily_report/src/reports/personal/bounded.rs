@@ -103,7 +103,7 @@ impl PersonalReport {
                 ReportError::new(
                     "PERSONAL_REPORT_TOO_LARGE",
                     format!(
-                        "完整依据超过 1,000,000 字节，超限材料为 {}（{}）",
+                        "计入正文预留后超过 {MAX_REPORT_BYTES} 字节，超限材料为 {}（{}）",
                         source.relative_path.as_deref().unwrap_or("用户补充"),
                         labels[&source.source_id]
                     ),
@@ -383,6 +383,7 @@ mod tests {
 
     #[test]
     fn attachment_budget_reserves_maximum_utf8_body_and_exact_wrapper_bytes() {
+        assert_eq!(MAX_REPORT_BYTES, 10_000_000);
         let wrappers = 104;
         let remaining = MAX_REPORT_BYTES - wrappers - 2 - 4 * MAX_BODY_CHARS;
         assert!(check_attachment_budget(remaining, wrappers).is_ok());

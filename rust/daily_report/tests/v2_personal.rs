@@ -208,6 +208,14 @@ fn complete_uncited_evidence_survives_repair_by_date_and_run_id() {
     let dir = tempfile::tempdir().unwrap();
     let (url, server) = loopback(vec![Some(envelope(vec![item(FACT)]))]);
     let config = config(dir.path(), "openai", &url);
+    // 让附件单独超过旧的 1 MB，覆盖发布、读库和两种恢复入口。
+    let templates = config.config_dir.join("templates");
+    fs::create_dir_all(&templates).unwrap();
+    let template = SCAN_TEMPLATE_V7.replace(
+        "## 采纳材料原文",
+        &format!("## 采纳材料原文\n{}", "证".repeat(333_334)),
+    );
+    fs::write(templates.join("daily_render_template.md"), template).unwrap();
     let source = config.paths.work_dir.join("sheet-note.md");
     fs::write(
         &source,
@@ -232,6 +240,7 @@ fn complete_uncited_evidence_survives_repair_by_date_and_run_id() {
     let link = attachment.link(&saved.date);
     let summary = outcome.output_path.unwrap();
     let path = summary.parent().unwrap().join(&link);
+    assert!(attachment.markdown.len() > 1_000_000);
     assert!(attachment.markdown.contains("sheet-note.md"));
     assert!(attachment
         .markdown
@@ -409,6 +418,14 @@ fn selected_template_override_bytes_and_request_survive_recovery() {
     let input: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(input["version"], 7);
     assert_eq!(input["plan"]["version"], 8);
+    assert_eq!(input["plan"]["output_capacity_bytes"], 10_000_000);
+    // 冻结计划中的旧容量仍可回放，不接受未经定义的容量。
+    let mut plan: ai_daily_report::model::plan::PlannedStep =
+        serde_json::from_value(input["plan"].clone()).unwrap();
+    plan.output_capacity_bytes = 1_000_000;
+    plan.validate(&app.config.llm).unwrap();
+    plan.output_capacity_bytes = 1_000_001;
+    assert!(plan.validate(&app.config.llm).is_err());
     assert_eq!(input["plan"]["target"]["summary_prompt_version"], 9);
     assert_eq!(input["plan"]["target"]["publication"]["max_chars"], 1500);
     assert_eq!(input["template"], render);

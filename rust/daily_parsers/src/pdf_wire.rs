@@ -559,7 +559,7 @@ mod tests {
         }
 
         let limit = business_request(60_000, true).response_frame_limit();
-        assert!(limit < 1024 * 1024);
+        assert!((MAX_AUDIT_BYTES..MAX_AUDIT_BYTES + 1024 * 1024).contains(&limit));
         assert!(business_request(60_000, false).response_frame_limit() < 16 * 1024);
         assert_eq!(PdfCommand::Hello.response_frame_limit(), HELLO_FRAME_LIMIT);
         let header = (limit as u32 + 1).to_le_bytes();

@@ -7,7 +7,7 @@ use ai_daily_report::{
         data::{CoverageGap, ReportSource},
         personal::{
             ItemKind, Material, PersonalItem, PersonalReport, Selection, StatementKind,
-            DETAILED_SCAN_TEMPLATE, MAX_OVERVIEW_CHARS, MAX_REPORT_BYTES,
+            DETAILED_SCAN_TEMPLATE, HISTORICAL_REPORT_BYTES, MAX_OVERVIEW_CHARS, MAX_REPORT_BYTES,
         },
     },
     run::{repair_by_id, repair_output, App},
@@ -354,14 +354,14 @@ fn byte_budget_removes_whole_supplements_and_keeps_all_details_and_the_next_step
     let original = report
         .render_detailed_output(DETAILED_SCAN_TEMPLATE)
         .unwrap();
-    let headroom = MAX_REPORT_BYTES - report.output_bytes(&original);
+    let headroom = HISTORICAL_REPORT_BYTES - report.output_bytes(&original);
     report.items[0]
         .text
         .push_str(&"界".repeat(headroom / 3 + 1));
     let reduced = report
         .render_detailed_output(DETAILED_SCAN_TEMPLATE)
         .unwrap();
-    assert!(report.output_bytes(&reduced) <= MAX_REPORT_BYTES);
+    assert!(report.output_bytes(&reduced) <= HISTORICAL_REPORT_BYTES);
     assert!(reduced.contains(&report.items[0].text));
     assert!(reduced.contains("下一步 · 建议"));
     let attachment = report.evidence_attachment.as_ref().unwrap();
@@ -415,11 +415,11 @@ fn exact_byte_limit_restores_frozen_files_and_rejects_oversize_or_external_edits
         .replace("事项详述", "已冻结的事项详述")
         .replace("观察时间", "已冻结的观察时间");
     let base = report.render_detailed_output(&frozen).unwrap();
-    let remaining = MAX_REPORT_BYTES - report.output_bytes(&base);
+    let remaining = HISTORICAL_REPORT_BYTES - report.output_bytes(&base);
     report.items[0].text.push_str(&"🦀".repeat(remaining / 4));
     report.items[0].text.push_str(&"x".repeat(remaining % 4));
     let body = report.render_detailed_output(&frozen).unwrap();
-    assert_eq!(report.output_bytes(&body), MAX_REPORT_BYTES);
+    assert_eq!(report.output_bytes(&body), HISTORICAL_REPORT_BYTES);
     let value = serde_json::to_value(&report).unwrap();
     let attachment = report.evidence_attachment.as_ref().unwrap().clone();
     let publisher = Publisher::new(&config.paths.reports_dir, &app.store).unwrap();
@@ -468,11 +468,17 @@ fn exact_byte_limit_restores_frozen_files_and_rejects_oversize_or_external_edits
         )
         .unwrap();
     assert_eq!(indexed, 2);
+    // 详细版渲染仍按旧额度重放。共用的 v6 持久化层按当前最大容量校验。
+    let oversized = format!(
+        "{body}{}x",
+        "x".repeat(MAX_REPORT_BYTES - HISTORICAL_REPORT_BYTES)
+    );
+    assert_eq!(report.output_bytes(&oversized), MAX_REPORT_BYTES + 1);
     let connection = app.store.connection().unwrap();
     connection
         .execute(
-            "UPDATE report_runs SET markdown=markdown||'界' WHERE run_id=?1",
-            [&ctx.run_id],
+            "UPDATE report_runs SET markdown=?1 WHERE run_id=?2",
+            [&oversized, &ctx.run_id],
         )
         .unwrap();
     assert_eq!(
@@ -532,7 +538,7 @@ fn exact_byte_limit_restores_frozen_files_and_rejects_oversize_or_external_edits
             .stage_report(
                 &candidate.run_id,
                 &StagedReport {
-                    markdown: &format!("{body}x"),
+                    markdown: &oversized,
                     ..staged
                 },
                 now

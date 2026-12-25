@@ -2,7 +2,7 @@ use super::material::{range_label, MaterialRenderer, MaterialView};
 use super::types::{
     cited_ids, compile_template, fragment, invalid, material_labels, source_label, too_large,
     validate_attachment_link, EvidenceAttachment, PersonalReport, ATTACHMENT_REDUCED,
-    MAX_OVERVIEW_CHARS, MAX_REPORT_BYTES,
+    HISTORICAL_REPORT_BYTES, MAX_OVERVIEW_CHARS,
 };
 use crate::{
     reports::{
@@ -40,7 +40,7 @@ impl PersonalReport {
         };
         let link = attachment.link(&self.date);
         let body = self.detailed_frame(&template, &labels, false, &link, quality)?;
-        if body.len() + attachment.markdown.len() > MAX_REPORT_BYTES {
+        if body.len() + attachment.markdown.len() > HISTORICAL_REPORT_BYTES {
             return Err(too_large());
         }
         validate_attachment_link(&body, &link)?;
@@ -118,13 +118,13 @@ impl PersonalReport {
         let body_len = self
             .detailed_frame(template, labels, false, &placeholder, &self.quality)?
             .len();
-        if body_len + attachment.markdown.len() <= MAX_REPORT_BYTES {
+        if body_len + attachment.markdown.len() <= HISTORICAL_REPORT_BYTES {
             return Ok(None);
         }
         let body_len = self
             .detailed_frame(template, labels, false, &placeholder, "partial")?
             .len();
-        let available = MAX_REPORT_BYTES
+        let available = HISTORICAL_REPORT_BYTES
             .checked_sub(body_len)
             .ok_or_else(too_large)?;
         let &(_, last) = attachment.supplements.last().ok_or_else(too_large)?;

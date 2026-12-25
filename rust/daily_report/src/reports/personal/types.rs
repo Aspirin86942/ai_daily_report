@@ -24,7 +24,10 @@ pub const MAX_SUMMARY_CHARS: usize = 600;
 pub const MAX_SUMMARY_ITEMS: usize = 5;
 /// New personal plans keep at most five items while allowing the documented body bound.
 pub const MAX_SUMMARY_CHARS_EXTENDED: usize = MAX_BODY_CHARS;
-pub const MAX_REPORT_BYTES: usize = 1_000_000;
+/// 旧版报告需要沿用当时的裁剪边界，以便重放原始发布字节。
+pub const HISTORICAL_REPORT_BYTES: usize = 1_000_000;
+/// 当前正文和独立依据附件合计的 UTF-8 字节上限。
+pub const MAX_REPORT_BYTES: usize = 10_000_000;
 /// One detailed title must fit the overview even when it stands alone.
 pub const MAX_OVERVIEW_CHARS: usize = 160;
 pub const TEMPLATE: &str = include_str!("../../../../../templates/personal_daily_template_v5.md");
@@ -552,7 +555,12 @@ impl PersonalReport {
     }
 
     pub(crate) fn validate_output_size(&self, markdown_bytes: u64) -> Result<(), ReportError> {
-        if markdown_bytes.saturating_add(self.output_bytes("") as u64) > MAX_REPORT_BYTES as u64 {
+        let limit = if self.schema_version == 5 {
+            HISTORICAL_REPORT_BYTES
+        } else {
+            MAX_REPORT_BYTES
+        };
+        if markdown_bytes.saturating_add(self.output_bytes("") as u64) > limit as u64 {
             return Err(too_large());
         }
         Ok(())
@@ -630,7 +638,7 @@ pub(super) fn invalid(message: &str) -> ReportError {
 pub(super) fn too_large() -> ReportError {
     ReportError::new(
         "PERSONAL_REPORT_TOO_LARGE",
-        "正文及必要依据超过 1,000,000 字节",
+        "正文和依据附件合计超过该版本的发布字节上限",
     )
 }
 

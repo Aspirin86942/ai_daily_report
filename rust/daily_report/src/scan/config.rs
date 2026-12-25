@@ -294,12 +294,15 @@ mod tests {
             ignored_patterns: Some(vec!["~$*".into(), "*.tmp".into()]),
             ..Default::default()
         };
-        let profile = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();
+        let mut profile = normalize_scanner_settings(&raw, ReportMode::Daily).unwrap();
         let bytes = serde_json::to_vec(&SnapshotRules(&profile)).unwrap();
         // Captured from the settings element of the v4 snapshot key at 244ebd7.
-        assert_eq!(bytes.len(), 1793);
+        profile.parse.excerpt_policy_version = "fair_semantic_v10".into();
+        let historical = serde_json::to_vec(&SnapshotRules(&profile)).unwrap();
+        assert_ne!(bytes, historical);
+        assert_eq!(historical.len(), 1793);
         assert_eq!(
-            crate::infra::json::digest(&bytes),
+            crate::infra::json::digest(&historical),
             "d00dcb35660e8c41541675a62838798469a9dffa9086258815c30369f671404f"
         );
         raw.max_workers = Some(4);

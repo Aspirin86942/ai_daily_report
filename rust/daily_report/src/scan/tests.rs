@@ -876,6 +876,49 @@ fn office_route_planning_matches_the_per_file_filter_and_v4_key() {
 }
 
 #[test]
+fn constrained_workbook_gives_each_sheet_a_turn_before_more_totals() {
+    use daily_parsers::contract::{
+        AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit,
+    };
+    let mut b = AuditTextBuilder::new(1_000, "xlsx");
+    for (name, rows, width, kind) in [
+        ("A", 2, 160, ContentUnitKind::Total),
+        ("B", 1, 170, ContentUnitKind::TableRow),
+    ] {
+        assert!(b.push(name, ContentUnitKind::Heading, vec![]));
+        for number in 1..=rows {
+            let range = SourceRange::new(
+                SourceRangeUnit::SheetRow,
+                number,
+                number + 1,
+                Some(name.into()),
+            );
+            assert!(b.push(&"1".repeat(width), kind, vec![range]));
+        }
+    }
+    let (content, audit, truncated) = b.finish();
+    let item = allocation::ExcerptInput {
+        relative_path: "sheet.xlsx",
+        file_identity: "identity",
+        extension: ".xlsx",
+        content: &content,
+        content_chars: content.chars().count(),
+        evidence_audit: Some(&audit),
+        size_bytes: content.len() as u64,
+        truncated,
+    };
+    let excerpt = allocation::allocate_excerpts(&[item], 335, &[])
+        .pop()
+        .unwrap();
+    assert!(excerpt.truncated);
+    assert_eq!(
+        excerpt.text,
+        format!("A\n{}\nB\n{}", "1".repeat(160), "1".repeat(170))
+    );
+    excerpt.audit.unwrap().validate(&excerpt.text).unwrap();
+}
+
+#[test]
 fn allocation_deduplicates_exact_ranges_in_first_seen_order_across_omissions() {
     use daily_parsers::contract::{
         ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,

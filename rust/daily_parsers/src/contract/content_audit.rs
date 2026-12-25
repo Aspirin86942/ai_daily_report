@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const MAX_AUDIT_BYTES: usize = 256 * 1024;
-pub const MAX_CONTENT_UNITS: usize = 512;
-pub const MAX_READ_RANGES: usize = 512;
+// 为一万条常规记录同时保留内容位置和读取范围，复杂来源仍受字节限制。
+pub const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONTENT_UNITS: usize = 10_000;
+pub const MAX_READ_RANGES: usize = MAX_CONTENT_UNITS;
 pub const MAX_RANGES_PER_UNIT: usize = 128;
 pub const MAX_RANGE_LABEL_CHARS: usize = 512;
 
@@ -193,11 +194,11 @@ impl ParsedContentAudit {
             || self
                 .read_ranges
                 .as_ref()
-                .is_some_and(|ranges| ranges.len() > 10_000)
+                .is_some_and(|ranges| ranges.len() > MAX_READ_RANGES)
             || self
                 .content_units
                 .as_ref()
-                .is_some_and(|units| units.len() > 10_000)
+                .is_some_and(|units| units.len() > MAX_CONTENT_UNITS)
             || self.encoding.as_ref().is_some_and(|encoding| {
                 !matches!(encoding.as_str(), "utf-8" | "utf-8-sig" | "gb18030")
             })
@@ -250,6 +251,8 @@ pub struct AuditTextBuilder {
     audit: ParsedContentAudit,
     audit_bytes: usize,
     read_array_bytes: usize,
+    // 保留原向量的写入顺序，避免每加一行都遍历全部历史位置。
+    seen_ranges: HashSet<SourceRange>,
     truncated: bool,
 }
 
@@ -268,6 +271,7 @@ impl AuditTextBuilder {
             max_chars,
             audit_bytes: serde_json::to_vec(&audit).unwrap().len(),
             read_array_bytes: 2,
+            seen_ranges: HashSet::new(),
             audit,
             truncated: false,
         }
@@ -283,7 +287,7 @@ impl AuditTextBuilder {
         let Some(ranges) = self.audit.read_ranges.as_mut() else {
             return;
         };
-        if !ranges.contains(&range) {
+        if self.seen_ranges.insert(range.clone()) {
             if ranges.len() == MAX_READ_RANGES {
                 self.drop_read_ranges();
                 return;
@@ -302,6 +306,7 @@ impl AuditTextBuilder {
         // The serialized field changes from the accumulated array to JSON null.
         self.audit_bytes = self.audit_bytes - self.read_array_bytes + 4;
         self.audit.read_ranges = None;
+        self.seen_ranges.clear();
     }
 
     pub fn push(&mut self, text: &str, kind: ContentUnitKind, ranges: Vec<SourceRange>) -> bool {
@@ -352,6 +357,18 @@ mod tests {
     fn a_group_at_the_byte_limit_commits_all_units_or_none() {
         let mut builder = AuditTextBuilder::new(100, "xlsx");
         assert!(builder.push("123456789", ContentUnitKind::Text, vec![]));
+        // 使用有效的读取位置填充大部分元数据，只留最后一组的边界。
+        for row in 1..=10_000 {
+            if MAX_AUDIT_BYTES - builder.audit_bytes < 300_000 {
+                break;
+            }
+            builder.read(SourceRange::new(
+                SourceRangeUnit::SheetRow,
+                row,
+                row + 1,
+                Some("表".repeat(128)),
+            ));
+        }
         let original = &builder.audit;
         let mut ranges = vec![
             SourceRange::new(SourceRangeUnit::SheetRow, 1, 2, Some(String::new()));
@@ -416,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_rejected_group_leaves_the_final_unit_slot_free() {
-        let mut builder = AuditTextBuilder::new(2000, "text");
+        let mut builder = AuditTextBuilder::new(30_000, "text");
         for _ in 1..MAX_CONTENT_UNITS {
             assert!(builder.push("甲", ContentUnitKind::Text, vec![]));
         }
@@ -438,13 +455,16 @@ mod tests {
         let (text, audit, truncated) = builder.finish();
         audit.validate(&text).unwrap();
         assert!(truncated && text.ends_with("甲\n乙"));
-        assert_eq!(audit.content_units.unwrap().last().unwrap().unit_id, "u512");
+        assert_eq!(
+            audit.content_units.unwrap().last().unwrap().unit_id,
+            "u10000"
+        );
     }
 
     #[test]
     fn incremental_audit_size_matches_serialized_ranges_and_units() {
         let mut builder = AuditTextBuilder::new(30_000, "xlsx");
-        for page in 1..=513 {
+        for page in 1..=10_001 {
             let range = SourceRange::new(
                 SourceRangeUnit::SheetRow,
                 page,
@@ -456,7 +476,10 @@ mod tests {
             if page <= 100 {
                 assert!(builder.push("金额为十元", ContentUnitKind::TableRow, vec![range]));
             }
-            if matches!(page, 1 | 2 | 20 | 100 | 512 | 513) {
+            if page == 10_000 {
+                assert_eq!(builder.audit.read_ranges.as_ref().unwrap().len(), 10_000);
+            }
+            if matches!(page, 1 | 2 | 20 | 100 | 512 | 513 | 10_000 | 10_001) {
                 assert_eq!(
                     builder.audit_bytes,
                     serde_json::to_vec(&builder.audit).unwrap().len()
@@ -468,7 +491,7 @@ mod tests {
             SourceRangeUnit::SheetRow,
             1,
             1,
-            Some("z".repeat(256 * 1024)),
+            Some("z".repeat(MAX_AUDIT_BYTES)),
         );
         assert!(!builder.push("x", ContentUnitKind::Text, vec![too_large]));
         assert_eq!(

@@ -253,8 +253,8 @@ fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_o
         historical.source_map = plan.source_map.clone();
         historical.request["messages"][1] = plan.request["messages"][1].clone();
         historical.validate(&config.llm).unwrap();
-        assert_eq!(historical.output_capacity_bytes, MAX_REPORT_BYTES);
-        assert_eq!(plan.output_capacity_bytes, MAX_REPORT_BYTES);
+        assert_eq!(historical.output_capacity_bytes, 1_000_000);
+        assert_eq!(plan.output_capacity_bytes, 1_000_000);
         assert!(plan.output_capacity_bytes > 100_000);
         let input: Value =
             serde_json::from_str(plan.request["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -270,14 +270,14 @@ fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_o
 }
 
 #[test]
-fn evidence_attachment_accepts_one_million_bytes_and_rejects_overflow() {
-    for bytes in [100_001, 1_000_000, 1_000_001] {
+fn evidence_attachment_accepts_expanded_limit_and_rejects_overflow() {
+    for bytes in [100_001, 1_000_000, 1_000_001, 10_000_000, 10_000_001] {
         let markdown = "a".repeat(bytes);
         let attachment = EvidenceAttachment {
             sha256: digest(markdown.as_bytes()),
             markdown,
         };
-        if bytes <= 1_000_000 {
+        if bytes <= 10_000_000 {
             attachment.validate().unwrap();
         } else {
             assert_eq!(

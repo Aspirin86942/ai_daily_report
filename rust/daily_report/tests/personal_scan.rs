@@ -8,7 +8,9 @@ use ai_daily_report::{
         transport::{HttpResponse, ModelTransport, TransportFailure},
     },
     operations,
-    reports::personal::{PersonalReport, Selection, MAX_FILE_CHARS, MAX_REPORT_BYTES},
+    reports::personal::{
+        PersonalReport, Selection, MAX_FILE_CHARS, MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
+    },
     run::{run_daily, App},
     snapshots::{SnapshotRef, SnapshotStore},
     types::{new_run_id, utc_window, Period, ReportMode, ReportRequest, ReportSource, RunContext},
@@ -71,7 +73,7 @@ fn install_pdf_worker(program_dir: &Path) {
     .unwrap();
 }
 
-fn oversized_corpus(fixture: &Fixture) {
+fn large_corpus(fixture: &Fixture) {
     let start = utc_window(fixture.day).unwrap().0;
     for index in 0..40 {
         fixture.file(
@@ -491,7 +493,7 @@ fn expanded_context_admits_all_files_before_bounding_personal_material() {
 #[test]
 fn scan_dry_run_keeps_budgets_and_reports_unread_ranges_without_model_calls() {
     let f = Fixture::new();
-    oversized_corpus(&f);
+    large_corpus(&f);
     let mut request = f.request();
     request.dry_run = true;
     let result = run_daily(request, &f.app).unwrap();
@@ -502,7 +504,8 @@ fn scan_dry_run_keeps_budgets_and_reports_unread_ranges_without_model_calls() {
     assert!(selected_chars > 20_000);
     assert!(selected_chars <= MAX_FILE_CHARS as u64);
     let gaps = selection["gaps"].as_array().unwrap();
-    assert!(gaps
+    // 原来超过 1 MB 的正文和附件现在应当可以完整发布。
+    assert!(!gaps
         .iter()
         .any(|gap| gap["code"] == "PERSONAL_REPORT_TOO_LARGE"));
     assert!(gaps.iter().any(|gap| gap["code"] == "PARSE_BOUNDED"
@@ -545,7 +548,15 @@ fn oversized_selected_material_keeps_the_previous_publication_and_frozen_input()
     let attachment = report.evidence_attachment.unwrap();
     let evidence_path = path.parent().unwrap().join(attachment.link(&report.date));
 
-    oversized_corpus(&f);
+    large_corpus(&f);
+    // 保留真实材料和冻结流程，将独立附件推过新的合计字节边界。
+    let templates = f.app.config.config_dir.join("templates");
+    fs::create_dir_all(&templates).unwrap();
+    let template = SCAN_TEMPLATE_V7.replace(
+        "## 采纳材料原文",
+        &format!("## 采纳材料原文\n{}", "证".repeat(MAX_REPORT_BYTES / 3)),
+    );
+    fs::write(templates.join("daily_render_template.md"), template).unwrap();
     let mut regenerate = f.request();
     regenerate.scheduled = false;
     regenerate.regeneration_reason = Some("核验完整附件的容量".into());

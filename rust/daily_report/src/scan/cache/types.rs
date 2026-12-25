@@ -1,6 +1,6 @@
 use crate::{scan::config::MAX_PARSED_FILE_CHARS, ReportError};
 use daily_parsers::{
-    contract::{ParseResult, PdfPageAudit, WorkerDiagnostic},
+    contract::{ParseResult, PdfPageAudit, WorkerDiagnostic, MAX_AUDIT_BYTES},
     pdf_wire::PdfNegativeKind,
 };
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
+// 缓存除出处外还包含解析状态和 PDF 页面元数据。
+pub(super) const MAX_RECORD_BYTES: usize = MAX_AUDIT_BYTES + 2 * 1024 * 1024;
 pub(super) const MAX_CONTENT_BYTES: usize = MAX_PARSED_FILE_CHARS as usize * char::MAX.len_utf8();
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
