@@ -588,6 +588,26 @@ fn office_admission_reports_actual_parser_on_damaged_xlsx_named_xls() {
 }
 
 #[test]
+fn expanded_file_budget_applies_to_cold_and_cached_excerpts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({"text_max_chars":100000, "direct_text_read_bytes":393216}),
+        None,
+    );
+    let source: String = (0..450)
+        .map(|i| format!("Item {i:03} {}\n", "source material ".repeat(13)))
+        .collect();
+    fs::write(tmp.path().join("input/large.txt"), source).unwrap();
+    let cold = run(&scanner);
+    let warm = run(&scanner);
+    assert_same_admission(&cold, &warm);
+    assert!((60_001..=80_000).contains(&cold.files[0].excerpt.chars));
+    assert!(cold.files[0].parse_truncated);
+    assert_eq!(warm.stats.parse_attempt_count, 0);
+}
+
+#[test]
 fn office_admission_rejects_oversized_non_xlsx_under_an_xlsx_name() {
     let temp = tempfile::tempdir().unwrap();
     let scanner = fixture(temp.path(), json!({}), None);

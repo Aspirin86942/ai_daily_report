@@ -40,6 +40,9 @@ impl Validate for DiscoveryProfile {
 pub struct ExecutionProfile {
     pub max_workers: u64,
     pub max_file_size_bytes: u64,
+    // 旧配置省略该字段，保留已冻结的扫描配置和缓存身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlsx_max_file_size_bytes: Option<u64>,
     pub discovery_timeout_ms: u64,
     pub file_timeout_ms: u64,
     pub file_timeout_by_extension_ms: BTreeMap<String, u64>,
@@ -48,6 +51,9 @@ pub struct ExecutionProfile {
 impl Validate for ExecutionProfile {
     fn validate(&self) -> Result<(), String> {
         require_range(self.max_workers, 1, 64, "max_workers")?;
+        if let Some(limit) = self.xlsx_max_file_size_bytes {
+            require_range(limit, 1, 200 * 1024 * 1024, "xlsx_max_file_size_bytes")?;
+        }
         require_range(
             self.max_file_size_bytes,
             1,

@@ -49,6 +49,7 @@ scanner_settings! {
     cloud_files_policy: String,
     max_workers: u64 => [1, 64],
     max_file_size_mb: u64 => [1, 4096],
+    xlsx_max_file_size_mb: u64 => [1, 200],
     discovery_timeout_seconds: u64 => [1, 3600],
     file_timeout_seconds: u64 => [1, 3600],
     file_timeout_by_extension: BTreeMap<String, u64>,

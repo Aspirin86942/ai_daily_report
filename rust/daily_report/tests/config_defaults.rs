@@ -81,6 +81,37 @@ fn example_loads_large_material_limits_and_preserves_its_scan_scope() {
     assert_eq!(config.retention.snapshot_max_mib, 512);
     assert!(config.scanner.ignored_patterns.is_none());
     let profile = normalize_scanner_settings(&config.scanner, ReportMode::Daily).unwrap();
+    let office = &profile.parse.office;
+    assert_eq!(
+        (
+            office.excel_max_sheets,
+            office.excel_max_rows,
+            office.excel_max_columns
+        ),
+        (24, 30_000, 96)
+    );
+    assert_eq!(
+        (
+            office.docx_max_paragraphs,
+            office.docx_max_tables,
+            office.docx_table_max_rows,
+            office.docx_table_max_cols
+        ),
+        (300, 30, 75, 18)
+    );
+    assert_eq!(office.pptx_max_slides, 75);
+    assert_eq!(profile.max_pdf_text_extractions, 12);
+    assert_eq!(profile.parse.pdf.max_pages, 120);
+    assert!(
+        profile.max_total_pdf_classification_pages
+            >= profile.parse.pdf.max_pages * profile.max_pdf_text_extractions
+    );
+    assert_eq!(profile.parse.text.read_head_bytes, 393_216);
+    assert_eq!(profile.parse.text.read_tail_bytes, 393_216);
+    assert_eq!(profile.max_candidate_files, 128);
+    assert_eq!(profile.execution.max_file_size_bytes, 80 * 1024 * 1024);
+    assert_eq!(profile.total_deadline_ms, 120_000);
+    assert_eq!(profile.parse.aggregate_max_chars, 180_000);
     assert_eq!(
         profile.discovery.allowed_extensions,
         [".csv", ".docx", ".md", ".pdf", ".pptx", ".txt", ".xls", ".xlsx"]

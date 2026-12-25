@@ -91,28 +91,41 @@ scanner:
   follow_symlinks: false
   # Windows 可用 on_demand，按日期、格式、大小和候选名额筛选后再交由同步客户端下载。
   cloud_files_policy: "local_only"
-  discovery_timeout_seconds: 30
+  discovery_timeout_seconds: 40
+  max_candidate_files: 128
   # 每种真实格式固定一个 Rust 解析器。
   # Keep legacy .doc/.ppt out of default scanning until explicitly enabled.
   legacy_office_enabled: false
-  # 默认使用最多四个处理器。显式设置并发数时沿用指定值。
-  excel_max_rows: 500
-  excel_max_sheets: 16
-  excel_max_columns: 64
-  pdf_max_pages: 50
+  # 行数、列数和表数决定取样范围，摘录还受内容单元和字符上限约束。
+  excel_max_rows: 30000
+  excel_max_sheets: 24
+  excel_max_columns: 96
+  docx_max_paragraphs: 300
+  docx_max_tables: 30
+  docx_table_max_rows: 75
+  docx_table_max_cols: 18
+  pptx_max_slides: 75
+  # 首轮按单份 PDF 的页数上限预留，12 份各 120 页。
+  pdf_max_pages: 120
+  max_pdf_text_extractions: 12
+  max_total_pdf_classification_pages: 1440
+  pdf_classification_timeout_ms: 3000
   # 只有全部已核实为纯图的 PDF 可进入本机识字。额度按一次扫描合计。
   # pdf_image_ocr: {enabled: true, max_files: 1, max_pages: 3}
-  text_max_chars: 60000
+  direct_text_read_bytes: 393216
+  log_tail_read_bytes: 393216
+  text_max_chars: 80000
   csv_encodings: [utf-8, utf-8-sig, gb18030]
   total_max_chars: 180000
   # 解析内容进入摘录分配前的总容量；与最终送入模型的材料额度分别计算。
   context_max_chars: 5000000
-  max_file_size_mb: 50
-  file_timeout_seconds: 30
+  max_file_size_mb: 80
+  xlsx_max_file_size_mb: 200
+  file_timeout_seconds: 40
   file_timeout_by_extension:
-    ".pdf": 45
-    ".xlsx": 60
-    ".xls": 60
+    ".pdf": 120
+    ".xlsx": 80
+    ".xls": 80
   worker_max_requests: 128
   worker_idle_ttl_ms: 30000
   worker_rss_limit_bytes: 536870912

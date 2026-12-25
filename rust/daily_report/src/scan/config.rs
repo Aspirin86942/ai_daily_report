@@ -15,7 +15,7 @@ pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * MIB;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
 const MAX_SCAN_DEADLINE_MS: u64 = 120_000;
-pub(super) const MAX_PARSED_FILE_CHARS: u64 = 60_000;
+pub(super) const MAX_PARSED_FILE_CHARS: u64 = 80_000;
 
 fn default_worker_count() -> u64 {
     std::thread::available_parallelism().map_or(1, |count| count.get().min(4)) as u64
@@ -85,6 +85,7 @@ pub fn normalize_scanner_settings(
         execution: ExecutionProfile {
             max_workers: raw.max_workers.unwrap_or_else(default_worker_count),
             max_file_size_bytes,
+            xlsx_max_file_size_bytes: raw.xlsx_max_file_size_mb.map(|size| size * MIB),
             discovery_timeout_ms: raw.discovery_timeout_seconds.unwrap_or(30) * 1_000,
             file_timeout_ms: raw.file_timeout_seconds.unwrap_or(30) * 1_000,
             file_timeout_by_extension_ms: normalize_timeout_map(
@@ -193,6 +194,8 @@ struct SnapshotExecution {
     #[serde(getter = "snapshot_workers")]
     max_workers: u64,
     max_file_size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xlsx_max_file_size_bytes: Option<u64>,
     discovery_timeout_ms: u64,
     file_timeout_ms: u64,
     file_timeout_by_extension_ms: BTreeMap<String, u64>,
@@ -253,6 +256,36 @@ fn normalize_timeout_map(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn xlsx_size_override_is_independent_and_invalidates_the_snapshot() {
+        use crate::scan::parse::file_size_limit;
+        let normalized = |input| {
+            let raw: ScannerSettings = serde_json::from_value(input).unwrap();
+            normalize_scanner_settings(&raw, ReportMode::Daily)
+        };
+        let xlsx = Some(ParserBackend::RustXlsxBoundedV2);
+        let legacy = normalized(json!({"max_file_size_mb":80})).unwrap();
+        assert_eq!(file_size_limit(&legacy, xlsx), 80 * MIB);
+        assert_eq!(
+            file_size_limit(&normalized(json!({})).unwrap(), xlsx),
+            200 * MIB
+        );
+        let profile =
+            normalized(json!({"max_file_size_mb":80,"xlsx_max_file_size_mb":200})).unwrap();
+        assert_eq!(file_size_limit(&profile, xlsx), 200 * MIB);
+        assert_eq!(
+            file_size_limit(&profile, Some(ParserBackend::LightTextV2)),
+            80 * MIB
+        );
+        assert_ne!(
+            serde_json::to_vec(&SnapshotRules(&profile)).unwrap(),
+            serde_json::to_vec(&SnapshotRules(&legacy)).unwrap()
+        );
+        for invalid in [0, 201] {
+            assert!(normalized(json!({"xlsx_max_file_size_mb":invalid})).is_err());
+        }
+    }
 
     #[test]
     fn daily_snapshot_rules_preserve_v4_bytes() {

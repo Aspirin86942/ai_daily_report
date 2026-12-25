@@ -360,6 +360,11 @@ pub(super) fn file_size_limit(
 ) -> u64 {
     let configured = profile.execution.max_file_size_bytes;
     if backend == Some(ParserBackend::RustXlsxBoundedV2) {
+        // 单独配置工作簿上限，避免调高普通文件额度时反而缩小工作簿范围。
+        // 旧配置仍按原来的默认值特例处理，显式的小文件限制继续生效。
+        if let Some(limit) = profile.execution.xlsx_max_file_size_bytes {
+            return limit.min(office::MAX_XLSX_FILE_BYTES);
+        }
         if configured == DEFAULT_MAX_FILE_SIZE_BYTES {
             office::MAX_XLSX_FILE_BYTES
         } else {
