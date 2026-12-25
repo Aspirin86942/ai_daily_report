@@ -457,12 +457,12 @@ fn expanded_context_admits_all_files_before_bounding_personal_material() {
         }
     }
     assert_eq!(seen_paths.len(), files.len());
-    let selected_chars: usize = sources
+    let sent_chars: usize = sources
         .iter()
         .map(|source| source["text"].as_str().unwrap().chars().count())
         .sum();
-    assert!(selected_chars > 100_000);
-    assert!(selected_chars <= MAX_FILE_CHARS);
+    assert!(sent_chars > 100_000);
+    assert!(sent_chars <= MAX_FILE_CHARS);
     drop(sent);
 
     let (parsed_files, parsed_chars): (i64, i64) =
@@ -481,7 +481,21 @@ fn expanded_context_admits_all_files_before_bounding_personal_material() {
         serde_json::from_str(stored.report_json.as_deref().unwrap()).unwrap();
     report.validate().unwrap();
     assert_eq!(report.selection.selected_files, files.len() as u64);
-    assert_eq!(report.selection.selected_chars, selected_chars);
+    // 本地留存的全部摘录与实际进入模型请求的材料分别计量。
+    assert_eq!(report.selection.selected_chars, parsed_chars as usize);
+    assert!(report.selection.selected_chars > sent_chars);
+    assert_eq!(
+        report
+            .sources
+            .iter()
+            .map(|s| s.excerpt_chars)
+            .sum::<usize>(),
+        report.selection.selected_chars
+    );
+    assert_eq!(
+        report.sources.iter().map(|s| s.model_chars).sum::<usize>(),
+        sent_chars
+    );
     assert_eq!(report.selection.omissions.get("read_failed"), None);
     assert!(!report
         .gaps
@@ -492,7 +506,9 @@ fn expanded_context_admits_all_files_before_bounding_personal_material() {
 
 #[test]
 fn scan_dry_run_keeps_budgets_and_reports_unread_ranges_without_model_calls() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    // 显式限制材料总量，确保较低的用户设置仍触发可审计的截断。
+    f.app.config.scanner.total_max_chars = Some(180_000);
     large_corpus(&f);
     let mut request = f.request();
     request.dry_run = true;
@@ -502,7 +518,7 @@ fn scan_dry_run_keeps_budgets_and_reports_unread_ranges_without_model_calls() {
     let selection: Value = serde_json::from_str(&result.markdown).unwrap();
     let selected_chars = selection["summary"]["selected_chars"].as_u64().unwrap();
     assert!(selected_chars > 20_000);
-    assert!(selected_chars <= MAX_FILE_CHARS as u64);
+    assert!(selected_chars <= 180_000);
     let gaps = selection["gaps"].as_array().unwrap();
     // 原来超过 1 MB 的正文和附件现在应当可以完整发布。
     assert!(!gaps
@@ -1569,7 +1585,11 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
     use ai_daily_report::{model::ModelRunner, run::personal::PersonalInput};
     use std::time::Instant;
 
-    for configured in [None, Some(50_000)] {
+    for (configured, old_limit) in [
+        (None, 18_000),
+        (Some(50_000), 18_000),
+        (Some(500_000), 180_000),
+    ] {
         let mut f = Fixture::new();
         let settings_path = f.app.config.config_dir.join("settings.yaml");
         let mut settings: Value =
@@ -1580,7 +1600,7 @@ fn legacy_scan_cap_resumes_saved_response_with_same_yaml_and_rejects_other_chang
         fs::write(&settings_path, settings.to_string()).unwrap();
         let yaml = fs::read(&settings_path).unwrap();
         f.app.config = AppConfig::load_with_env(f._dir.path(), None, &BTreeMap::new()).unwrap();
-        f.app.config.scanner.total_max_chars = Some(18_000);
+        f.app.config.scanner.total_max_chars = Some(old_limit);
         f.app.config.scanner.max_workers = Some(1);
         let original = "金额 120 元。满足条件后生效；责任人与截止日期待确认。";
         f.file("work.md", original, utc_window(f.day).unwrap().0);

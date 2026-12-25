@@ -592,17 +592,18 @@ fn expanded_file_budget_applies_to_cold_and_cached_excerpts() {
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(
         tmp.path(),
-        json!({"text_max_chars":100000, "direct_text_read_bytes":393216}),
+        json!({"text_max_chars":900_000, "direct_text_read_bytes":1_048_576,
+            "total_max_chars":1_800_000,"context_max_chars":1_800_000}),
         None,
     );
-    let source: String = (0..450)
+    let source: String = (0..4100)
         .map(|i| format!("Item {i:03} {}\n", "source material ".repeat(13)))
         .collect();
     fs::write(tmp.path().join("input/large.txt"), source).unwrap();
     let cold = run(&scanner);
     let warm = run(&scanner);
     assert_same_admission(&cold, &warm);
-    assert!((60_001..=80_000).contains(&cold.files[0].excerpt.chars));
+    assert!((790_000..=800_000).contains(&cold.files[0].excerpt.chars));
     assert!(cold.files[0].parse_truncated);
     assert_eq!(warm.stats.parse_attempt_count, 0);
 }
@@ -1165,7 +1166,11 @@ fn incomplete_snapshot_keeps_only_verified_rows_and_rechecks_replaced_files() {
 #[test]
 fn verified_snapshot_bypasses_scheduler_until_a_reference_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
-    let scanner = fixture(tmp.path(), json!({"max_workers": 2}), None);
+    let scanner = fixture(
+        tmp.path(),
+        json!({"max_workers": 2, "total_max_chars":180_000}),
+        None,
+    );
     fs::write(tmp.path().join("input/first.md"), "# First\nAmount 120.\n").unwrap();
     fs::write(
         tmp.path().join("input/second.md"),

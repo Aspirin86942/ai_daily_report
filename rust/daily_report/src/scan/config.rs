@@ -15,7 +15,7 @@ pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * MIB;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
 const MAX_SCAN_DEADLINE_MS: u64 = 120_000;
-pub(super) const MAX_PARSED_FILE_CHARS: u64 = 80_000;
+pub(super) const MAX_PARSED_FILE_CHARS: u64 = 800_000;
 
 fn default_worker_count() -> u64 {
     std::thread::available_parallelism().map_or(1, |count| count.get().min(4)) as u64
@@ -59,7 +59,11 @@ pub fn normalize_scanner_settings(
     let text_max_chars = raw.text_max_chars.unwrap_or(6_000);
     let document_excerpt_max_chars = raw.document_excerpt_max_chars.unwrap_or(text_max_chars);
     let default_head_bytes = raw.direct_text_max_bytes.unwrap_or(262_144);
-    let global_max_chars = raw.context_max_chars.unwrap_or(500_000);
+    // 未配置独立上下文上限时，不能让旧的 50 万默认值截断已放宽的日报预算。
+    let aggregate_max_chars = raw.total_max_chars.unwrap_or(500_000);
+    let global_max_chars = raw
+        .context_max_chars
+        .unwrap_or(aggregate_max_chars.clamp(500_000, crate::types::MAX_FILE_CHARS as u64));
     let max_file_size_bytes = raw
         .max_file_size_mb
         .map_or(DEFAULT_MAX_FILE_SIZE_BYTES, |size| size * MIB);
@@ -106,7 +110,7 @@ pub fn normalize_scanner_settings(
                 paths.dedup();
                 paths
             },
-            aggregate_max_chars: raw.total_max_chars.unwrap_or(500_000),
+            aggregate_max_chars,
             text: TextParseProfile {
                 csv_encodings: raw
                     .csv_encodings

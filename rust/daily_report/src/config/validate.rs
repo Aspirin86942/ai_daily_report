@@ -60,7 +60,7 @@ impl AppConfig {
             return Ok(false);
         }
         // Only the older character and worker ceilings can vary during replay.
-        let old_chars = self.scanner.total_max_chars.filter(|chars| *chars > 18_000);
+        let current_chars = self.scanner.total_max_chars;
         let worker_caps = [2, 1].into_iter().filter(|cap| {
             self.scanner
                 .max_workers
@@ -69,15 +69,16 @@ impl AppConfig {
         for worker_cap in std::iter::once(None).chain(worker_caps.map(Some)) {
             if let Some(cap) = worker_cap {
                 fields["scanner"]["max_workers"] = json!(cap);
-                if let Some(chars) = old_chars {
-                    fields["scanner"]["total_max_chars"] = json!(chars);
-                }
+                fields["scanner"]["total_max_chars"] = json!(current_chars);
                 if fingerprint(&fields)? == expected {
                     return Ok(true);
                 }
             }
-            if old_chars.is_some() {
-                fields["scanner"]["total_max_chars"] = json!(18_000);
+            for limit in [crate::types::HISTORICAL_FILE_CHARS as u64, 18_000] {
+                if current_chars.is_none_or(|chars| chars <= limit) {
+                    continue;
+                }
+                fields["scanner"]["total_max_chars"] = json!(limit);
                 if fingerprint(&fields)? == expected {
                     return Ok(true);
                 }

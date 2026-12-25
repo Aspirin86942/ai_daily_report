@@ -114,9 +114,9 @@ scanner:
   # pdf_image_ocr: {enabled: true, max_files: 1, max_pages: 3}
   direct_text_read_bytes: 393216
   log_tail_read_bytes: 393216
-  text_max_chars: 80000
+  text_max_chars: 800000
   csv_encodings: [utf-8, utf-8-sig, gb18030]
-  total_max_chars: 180000
+  total_max_chars: 1800000
   # 解析内容进入摘录分配前的总容量；与最终送入模型的材料额度分别计算。
   context_max_chars: 5000000
   max_file_size_mb: 80

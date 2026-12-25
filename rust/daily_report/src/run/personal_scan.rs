@@ -301,7 +301,10 @@ fn select_files(
         let chars = source.excerpt_chars;
         if file_chars + chars > MAX_FILE_CHARS {
             // Keep the complete scanner excerpt; never cut a sentence or table row here.
-            omit("budget", "超过本次 180,000 字文件材料预算，未采纳。");
+            omit(
+                "budget",
+                &format!("超过本次 {MAX_FILE_CHARS} 字文件材料预算，未采纳。"),
+            );
             continue;
         }
         source.coverage_limits = file.report_limits(&scan.source_profile, tags);

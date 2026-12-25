@@ -35,10 +35,11 @@ pub(crate) fn prepare_scan(
     full: &Selection,
     publication: Option<&PublicationRules>,
 ) -> Result<PlannedStep, ReportError> {
-    full.validate_admission()?;
     let (version, prompt_version) = if publication.is_some() {
+        full.validate_admission()?;
         (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
     } else {
+        full.validate_historical(true)?;
         (DETAILED_PLAN_VERSION, DETAILED_PROMPT_VERSION)
     };
     let mut target = json!({"date":context.target_date,"window_start_utc":context.window_start_utc,

@@ -13,7 +13,7 @@ ai-daily-report.exe --config-dir <配置目录> daily --target-date 2026-10-30 -
 ai-daily-report.exe --config-dir <配置目录> daily --target-date 2026-10-30 --regenerate --reason "补充材料后重新生成" | Out-Host
 ```
 
-人工补充可通过 `-i` 或 `report.notes_dir/YYYY-MM-DD.md` 提供。两处补充去除重复段落后合计最多 2,000 字，文件材料最多 180,000 字，总输入最多 182,000 字。手工指定旧日期取得的是当前仍可见的文件内容，覆盖边界保留在报告中。
+人工补充可通过 `-i` 或 `report.notes_dir/YYYY-MM-DD.md` 提供。两处补充去除重复段落后合计最多 2,000 字，文件材料最多 1,800,000 字，总输入最多 1,802,000 字。手工指定旧日期取得的是当前仍可见的文件内容，覆盖边界保留在报告中。
 
 示例配置将单文件摘录设为 60,000 字、Excel 每表最多 500 条行记录、PDF 最多 50 页。Excel 仍为最多 5 个工作表和 20 列。旧配置中的 11 个 `scanner.summary_*` 字段继续按原值读写并参与配置指纹，个人日报的提取额度由 `excel_max_rows`、`pdf_max_pages`、`text_max_chars` 等字段控制。
 

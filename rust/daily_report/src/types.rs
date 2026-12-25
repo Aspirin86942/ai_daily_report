@@ -24,7 +24,8 @@ pub(crate) fn parse_snapshot_filename(name: &str) -> Option<(&str, &str)> {
 
 pub const DEFAULT_SCOPE_ID: &str = "personal_work";
 pub const DEFAULT_TIMEZONE: &str = "Asia/Shanghai";
-pub const MAX_FILE_CHARS: usize = 180_000;
+pub(crate) const HISTORICAL_FILE_CHARS: usize = 180_000;
+pub const MAX_FILE_CHARS: usize = 1_800_000;
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_USER_CHARS: usize = 2_000;
 pub const REPORTS_DB_FILENAME: &str = "reports.sqlite3";

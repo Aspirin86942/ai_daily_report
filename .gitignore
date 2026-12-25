@@ -98,3 +98,4 @@ scripts/corpus/
 config-rust/
 config-rust-cloud/
 config-rust-limits/
+config-rust-chars/

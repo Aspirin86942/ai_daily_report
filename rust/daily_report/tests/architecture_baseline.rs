@@ -15,8 +15,13 @@ fn personal_config_fingerprints_are_deterministic_across_refactors() {
     )
     .unwrap();
     let config = AppConfig::load_with_env(dir.path(), None, &BTreeMap::new()).unwrap();
-    let normal = config.fingerprint(false).unwrap();
-    let recovery = config.fingerprint(true).unwrap();
+    // 使用原来的上限复现旧指纹，并确认新版默认配置仍能恢复它。
+    let mut original = config.clone();
+    original.scanner.total_max_chars = Some(180_000);
+    let normal = original.fingerprint(false).unwrap();
+    let recovery = original.fingerprint(true).unwrap();
+    assert_ne!(config.fingerprint(false).unwrap(), normal);
+    assert_eq!(config.scanner.total_max_chars, Some(1_800_000));
     assert!(valid_hash(&normal));
     assert!(valid_hash(&recovery));
     assert_eq!(

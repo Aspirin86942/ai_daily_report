@@ -111,7 +111,12 @@ fn example_loads_large_material_limits_and_preserves_its_scan_scope() {
     assert_eq!(profile.max_candidate_files, 128);
     assert_eq!(profile.execution.max_file_size_bytes, 80 * 1024 * 1024);
     assert_eq!(profile.total_deadline_ms, 120_000);
-    assert_eq!(profile.parse.aggregate_max_chars, 180_000);
+    assert_eq!(profile.parse.aggregate_max_chars, 1_800_000);
+    assert_eq!(profile.parse.text.max_chars, 800_000);
+    assert_eq!(profile.parse.text.excerpt_max_chars, 800_000);
+    assert_eq!(profile.parse.office.document_excerpt_max_chars, 800_000);
+    assert_eq!(profile.parse.pdf.excerpt_max_chars, 800_000);
+    assert!(profile.context.global_max_chars >= profile.parse.aggregate_max_chars);
     assert_eq!(
         profile.discovery.allowed_extensions,
         [".csv", ".docx", ".md", ".pdf", ".pptx", ".txt", ".xls", ".xlsx"]

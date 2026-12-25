@@ -134,12 +134,14 @@ fn finish_frozen_v5(app: &App, request: ReportRequest) -> Result<ReportOutcome, 
 
 #[test]
 fn personal_scan_configuration_expands_file_budget_and_keeps_scan_deadline() {
+    assert_eq!(MAX_FILE_CHARS, 1_800_000);
     let (dir, _) = setup();
     let path = dir.path().join("config/settings.yaml");
     let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for (configured, expected) in [
         (None, MAX_FILE_CHARS as u64),
-        (Some(500_000), MAX_FILE_CHARS as u64),
+        (Some(2_000_000), 1_800_000),
+        (Some(500_000), 500_000),
         (Some(18_000), 18_000),
     ] {
         let mut settings = original.clone();
@@ -179,7 +181,7 @@ fn personal_scan_respects_explicit_workers_and_a_shorter_deadline() {
 }
 
 #[test]
-fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_overflow() {
+fn expanded_personal_input_and_historical_plan_keep_separate_limits() {
     let (_dir, mut config) = setup();
     config.llm.max_request_utf8_bytes = 1_000_000;
     config.llm.context_window_tokens = Some(1_000_000);
@@ -189,7 +191,7 @@ fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_o
         serde_json::from_str(include_str!("fixtures/retired/input-v5.json")).unwrap();
     let frozen = fixture.plan.unwrap();
     let notes = "🦀".repeat(MAX_USER_CHARS);
-    for file_chars in [20_001, 180_000, 180_001] {
+    for file_chars in [20_001, 180_000, 180_001, 1_800_000, 1_800_001] {
         let mut text = "中🦀".repeat(file_chars / 2);
         if file_chars % 2 == 1 {
             text.push('中');
@@ -230,6 +232,10 @@ fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_o
                 priority: 1,
             },
         ];
+        assert_eq!(selection.validate().is_ok(), file_chars <= 1_800_000);
+        if file_chars > 180_001 {
+            continue;
+        }
         let plan = ai_daily_report::model::personal::prepare_detailed_scan(
             &config.llm,
             &context,
@@ -245,7 +251,6 @@ fn expanded_personal_input_preserves_material_through_182000_chars_and_rejects_o
                 "PERSONAL_REPORT_INVALID"
             );
             assert_eq!(plan.unwrap_err().code, "PERSONAL_REPORT_INVALID");
-            assert!(selection.validate().is_err());
             continue;
         }
         let plan = plan.unwrap();

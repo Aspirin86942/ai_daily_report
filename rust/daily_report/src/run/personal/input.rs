@@ -369,7 +369,12 @@ impl FrozenPersonalInput {
                 })?;
                 let input: PersonalInput = serde_json::from_value(value)?;
                 input.context.validate()?;
-                input.selection.validate()?;
+                // 保留原校验顺序，先检查材料与指纹，再判定未知版本。
+                if input.version == BOUNDED_INPUT_VERSION {
+                    input.selection.validate()?;
+                } else {
+                    input.selection.validate_historical(false)?;
+                }
                 if input.input_fingerprint
                     != fingerprint(&Value::Object(input.fingerprint_fields()))?
                 {

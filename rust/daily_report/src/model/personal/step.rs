@@ -126,7 +126,11 @@ pub(in crate::model) struct FrozenStep<'a> {
 impl<'a> FrozenStep<'a> {
     pub(super) fn read(plan: &'a PlannedStep) -> Result<Self, ReportError> {
         let selection = Selection::deserialize(&plan.target["selection"])?;
-        selection.validate()?;
+        if plan.version == BOUNDED_PLAN_VERSION {
+            selection.validate()?;
+        } else {
+            selection.validate_historical(false)?;
+        }
         let sources = source_map(selection.sources());
         if plan.source_map != serde_json::to_value(&sources)?
             || !plan.entries.is_empty()

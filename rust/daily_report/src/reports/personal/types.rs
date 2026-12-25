@@ -122,14 +122,25 @@ impl Selection {
     }
 
     pub(crate) fn validate_admission(&self) -> Result<(), ReportError> {
-        self.validate_with_file_limit(MAX_FILE_CHARS)
+        self.validate_with_limits(MAX_FILE_CHARS, MAX_INPUT_CHARS)
+    }
+
+    // 旧格式回放时保留原有的文件和人工补充边界。
+    pub(crate) fn validate_historical(&self, admission: bool) -> Result<(), ReportError> {
+        let files = crate::types::HISTORICAL_FILE_CHARS;
+        let total = files + MAX_USER_CHARS;
+        self.validate_with_limits(if admission { files } else { total }, total)
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {
-        self.validate_with_file_limit(MAX_INPUT_CHARS)
+        self.validate_with_limits(MAX_INPUT_CHARS, MAX_INPUT_CHARS)
     }
 
-    fn validate_with_file_limit(&self, file_limit: usize) -> Result<(), ReportError> {
+    fn validate_with_limits(
+        &self,
+        file_limit: usize,
+        total_limit: usize,
+    ) -> Result<(), ReportError> {
         let mut ids = BTreeSet::new();
         let (mut file_chars, mut user_chars) = (0, 0);
         for material in &self.materials {
@@ -155,7 +166,7 @@ impl Selection {
             }
         }
         if file_chars > file_limit
-            || self.summary.selected_chars > MAX_INPUT_CHARS
+            || self.summary.selected_chars > total_limit
             || file_chars + user_chars != self.summary.selected_chars
             || self.summary.omitted_paths.len() > 10
         {
