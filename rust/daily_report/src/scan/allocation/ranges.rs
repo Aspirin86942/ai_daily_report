@@ -22,7 +22,9 @@ pub(super) fn omitted_text_ranges(
     emitted: Option<&[SourceRange]>,
 ) -> Vec<SourceRange> {
     let mut gaps = Vec::new();
-    if !(truncated || item.truncated) || !matches!(item.extension, ".txt" | ".md") {
+    if !(truncated || item.truncated)
+        || !matches!(item.extension, ".txt" | ".md" | ".log" | ".csv" | ".json")
+    {
         return gaps;
     }
     let Some(read) = item
@@ -43,7 +45,8 @@ pub(super) fn omitted_text_ranges(
             &mut gaps,
         );
     }
-    if let Some(emitted) = emitted {
+    // CSV 记录与 JSON 片段没有可逆的字符到文件字节映射，只按实读窗口计算未读范围。
+    if let Some(emitted) = emitted.filter(|_| !matches!(item.extension, ".csv" | ".json")) {
         let chars = read.iter().find(|r| r.unit == SourceRangeUnit::TextChar);
         let unit = chars.map_or(SourceRangeUnit::Byte, |r| r.unit);
         let mut spans = range_spans(emitted, unit);
@@ -185,12 +188,14 @@ impl AllocatedExcerpt {
         self.ranges = self.units.as_deref().map(ranges_for);
         let emitted = self.ranges.as_deref();
         self.omitted_ranges = omitted_text_ranges(item, truncated, emitted);
-        if truncated && self.omitted_ranges.is_empty() {
+        // CSV 的记录号独立于未读字节。日志与普通文本已由窗口补集覆盖，不能重复计算。
+        if truncated && (self.omitted_ranges.is_empty() || item.extension == ".csv") {
             if let Some(units) = item
                 .evidence_audit
                 .and_then(|audit| audit.content_units.as_deref())
             {
-                self.omitted_ranges = uncovered_ranges(units, emitted.unwrap_or_default());
+                self.omitted_ranges
+                    .extend(uncovered_ranges(units, emitted.unwrap_or_default()));
             }
         }
         self

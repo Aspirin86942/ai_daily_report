@@ -69,10 +69,11 @@ impl Store {
                 if Instant::now() >= deadline {
                     return Ok(());
                 }
-                let snapshot_exists = run
-                    .snapshot_path
-                    .as_ref()
-                    .is_some_and(|path| root.join(path).is_file());
+                // 只有明确缺失才允许释放引用，访问失败时仍可能有可恢复的材料和响应。
+                let snapshot_exists = match &run.snapshot_path {
+                    Some(path) => crate::snapshots::snapshot_exists(&root.join(path))?,
+                    None => false,
+                };
                 let expired = (run.snapshot_path.is_some() && !snapshot_exists)
                     || timestamp_before(&run.created_at, &input_cutoff);
                 let compact = detail_bytes > 8 * 1024 * 1024
@@ -690,6 +691,39 @@ mod tests {
         let issues = crate::personal_recovery::issues(&conn, DEFAULT_SCOPE_ID, now).unwrap();
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].reason_codes, ["MODEL_TIMEOUT"]);
+    }
+
+    #[test]
+    fn inaccessible_snapshot_is_not_an_expired_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-01T00:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let snapshots = SnapshotStore::new(dir.path().join("inputs"), 1024).unwrap();
+        let id = historical_run(&store, now, "2026-11-30T00:00:00Z");
+        let snapshot = snapshots.put(&id, "personal-input", &json!({})).unwrap();
+        store
+            .prepare(&id, &snapshot, &snapshot.sha256, &[], now)
+            .unwrap();
+        let before = store.get(&id).unwrap();
+        let path = snapshots.root.join(&snapshot.path);
+        std::fs::rename(&path, dir.path().join("original")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.compact_personal(now, &snapshots.root).is_err());
+        assert_eq!(store.get(&id).unwrap(), before);
+        assert_ne!(
+            snapshots.read(&snapshot).unwrap_err().code,
+            "SNAPSHOT_MISSING"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            snapshots.read(&snapshot).unwrap_err().code,
+            "SNAPSHOT_MISSING"
+        );
+        store.compact_personal(now, &snapshots.root).unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().error_code.as_deref(),
+            Some("PERSONAL_INPUT_EXPIRED")
+        );
     }
 
     #[test]

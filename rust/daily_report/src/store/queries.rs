@@ -487,6 +487,19 @@ pub(super) fn prepare_compaction(conn: &Connection) -> Result<(), ReportError> {
             [serde_json::to_string(&legacy)?],
         )?;
     }
+    // 业务索引按范围和目标日分组，按创建时间翻页会反复扫描历史。只在本连接排一次队，
+    // 大字段仍随批次读取并校验，写入前由调用方复核主库版本。
+    let personal = personal_run_predicate();
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE compaction_queue(
+             created_at TEXT, run_id TEXT, rid INTEGER, PRIMARY KEY(created_at,run_id)
+         ) WITHOUT ROWID;
+         INSERT INTO temp.compaction_queue
+         SELECT r.created_at,r.run_id,r.rowid FROM report_runs r
+         WHERE {personal} AND (
+             NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
+             OR r.run_id NOT IN temp.compaction_current);"
+    ))?;
     Ok(())
 }
 
@@ -496,14 +509,10 @@ pub(crate) fn retention_runs(
 ) -> Result<Vec<RunRecord>, ReportError> {
     let omitted = &["report_json", "markdown"];
     let rows = if let Some((created, id)) = cursor {
-        let personal = personal_run_predicate();
         let sql = format!(
-            "SELECT * FROM report_runs WHERE rowid IN (
-                SELECT r.rowid FROM report_runs r INDEXED BY idx_report_runs_business_key
-                WHERE {personal} AND (r.created_at,r.run_id)>(?1,?2)
-                AND (NOT EXISTS(SELECT 1 FROM report_metadata x WHERE x.key='{PERSONAL_COMPACTED_PREFIX}'||r.run_id)
-                     OR r.run_id NOT IN temp.compaction_current)
-                ORDER BY r.created_at,r.run_id LIMIT {COMPACTION_BATCH})"
+            "SELECT r.* FROM temp.compaction_queue q CROSS JOIN report_runs r ON r.rowid=q.rid
+             WHERE (q.created_at,q.run_id)>(?1,?2)
+             ORDER BY q.created_at,q.run_id LIMIT {COMPACTION_BATCH}"
         );
         query_without_text(conn, &sql, params![created, id], omitted)?
     } else {
@@ -514,14 +523,9 @@ pub(crate) fn retention_runs(
             omitted,
         )?
     };
-    let mut runs = rows
-        .into_iter()
-        .map(serde_json::from_value::<RunRecord>)
-        .collect::<Result<Vec<_>, _>>()?;
-    if cursor.is_some() {
-        runs.sort_unstable_by(|a, b| (&a.created_at, &a.run_id).cmp(&(&b.created_at, &b.run_id)));
-    }
-    Ok(runs)
+    rows.into_iter()
+        .map(|row| Ok(serde_json::from_value(row)?))
+        .collect()
 }
 
 pub(crate) fn current_referenced_run_ids(
@@ -890,6 +894,43 @@ mod recovery_tests {
             scanned <= 4 * days,
             "{scanned} full scan steps for {days} dates"
         );
+    }
+
+    #[test]
+    fn compaction_pages_do_not_rescan_the_entire_history() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let steps = |total| {
+            let conn = history(total);
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&ticks);
+            conn.progress_handler(
+                100,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            prepare_compaction(&conn).unwrap();
+            let mut cursor = (String::new(), String::new());
+            let mut seen = 0;
+            loop {
+                let rows = retention_runs(&conn, Some(&cursor)).unwrap();
+                seen += rows.len();
+                let Some(last) = rows.last() else { break };
+                cursor = (last.created_at.clone(), last.run_id.clone());
+            }
+            assert_eq!(seen, total as usize);
+            ticks.load(Ordering::Relaxed)
+        };
+        // 只对比同一 SQLite 版本的指令增长率，不依赖测试机的计时精度。
+        let small = steps(256);
+        let large = steps(4096);
+        eprintln!("SQLite ticks for 256 / 4096 runs: {small} / {large}");
+        assert!(large <= 24 * small);
     }
 
     #[test]

@@ -61,6 +61,21 @@ pub(super) fn file_gaps<'a>(
     let ocr_budget = ("ocr_budget", "图片内容的识别额度不足，未采纳。");
     let size_message;
     let (code, message, omission) = match file.reason {
+        Some("semantic_file_quota_exhausted") => (
+            "SCAN_FILE_BUDGET",
+            "本次扫描的候选文件额度已用完。",
+            ("budget", "文件数量达到上限，未进入解析。"),
+        ),
+        Some("pdf_classification_page_quota_exhausted") => (
+            "PDF_CLASSIFICATION_BUDGET",
+            "本次扫描的 PDF 分类页数额度已用完。",
+            ("budget", "PDF 分类页数达到上限，未采纳。"),
+        ),
+        Some("pdf_text_extraction_quota_exhausted") => (
+            "PDF_EXTRACTION_BUDGET",
+            "本次扫描的 PDF 正文提取额度已用完。",
+            ("budget", "PDF 正文提取数量达到上限，未采纳。"),
+        ),
         Some("office_content_missing") => (
             "OFFICE_CONTENT_MISSING",
             "Office 文件仅含包元数据，缺少可提取的文档正文。",

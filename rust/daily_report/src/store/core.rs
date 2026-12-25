@@ -219,6 +219,10 @@ impl Store {
         reject_redirects(&path, "REPORT_PATH_REDIRECTED")?;
         let store = Self { path };
         let mut conn = store.connection()?;
+        // SQLite 在写事务开始时确定页大小。仅为空文件设置较大的页，减少大报告分页读写。
+        if std::fs::metadata(&store.path)?.len() == 0 {
+            conn.pragma_update(None, "page_size", 16_384)?;
+        }
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",

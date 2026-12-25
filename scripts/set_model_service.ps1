@@ -35,31 +35,41 @@ if ($Service -eq 'magpie') {
     $selected.llm | Add-Member -NotePropertyName local_magpie -NotePropertyValue $false -Force
 }
 
-function Write-ModelSettings([string]$Path, [byte[]]$Bytes) {
+function Assert-ModelSettings([string]$Path, [byte[]]$Expected, [string]$Failure = 'MODEL_OVERLAY_CHANGED_DURING_CHECK') {
+    if ([IO.File]::Exists($Path)) {
+        if ([Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([IO.File]::ReadAllBytes($Path), $Expected)) { return }
+    } elseif ($null -eq $Expected) { return }
+    throw $Failure
+}
+
+function Write-ModelSettings([string]$Path, [byte[]]$Bytes, [byte[]]$Expected) {
     $temporary = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
-        [IO.File]::WriteAllBytes($temporary, $Bytes)
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
-        else { [IO.File]::Move($temporary, $Path) }
+        if ($null -ne $Bytes) { [IO.File]::WriteAllBytes($temporary, $Bytes) }
+        # Retry only local sharing conflicts. Never repeat a probe or overwrite a later edit.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                Assert-ModelSettings $Path $Expected
+                if ($null -eq $Bytes) { [IO.File]::Delete($Path) }
+                elseif ($null -eq $Expected) { [IO.File]::Move($temporary, $Path) }
+                else { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+                return
+            } catch [IO.IOException] {
+                $code = $_.Exception.GetBaseException().HResult -band 65535
+                if ($attempt -ge 3 -or $code -notin 32,33,1175) { throw "MODEL_OVERLAY_WRITE_FAILED: win32=$code" }
+                Start-Sleep -Milliseconds 50
+            }
+        }
     } finally {
         if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
     }
 }
 
-function Get-ModelSettingsHash([string]$Path) {
-    $stream = [IO.File]::OpenRead($Path)
-    $algorithm = [Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '') }
-    finally { $algorithm.Dispose(); $stream.Dispose() }
-}
-
 $overlayPath = Join-Path $ConfigDirectory 'settings.windows.yaml'
 $previousBytes = $null
-$previousHash = $null
 $overlay = [pscustomobject]@{}
 if (Test-Path -LiteralPath $overlayPath) {
     $previousBytes = [IO.File]::ReadAllBytes($overlayPath)
-    $previousHash = Get-ModelSettingsHash $overlayPath
     try { $overlay = [Text.Encoding]::UTF8.GetString($previousBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json }
     catch { throw 'MODEL_OVERLAY_MUST_BE_JSON: preserve the existing YAML overlay and convert it to JSON before using this switcher.' }
 }
@@ -110,22 +120,20 @@ try {
 
 $backup = $null
 if ($Apply) {
-    $currentHash = if (Test-Path -LiteralPath $overlayPath) { Get-ModelSettingsHash $overlayPath } else { $null }
-    if ($currentHash -cne $previousHash) { throw 'MODEL_OVERLAY_CHANGED_DURING_CHECK' }
+    Assert-ModelSettings $overlayPath $previousBytes
     if ($null -ne $previousBytes) {
         $backupDirectory = Join-Path $plan.data_dir 'model_config_backups'
         [IO.Directory]::CreateDirectory($backupDirectory) | Out-Null
         $backup = Join-Path $backupDirectory ('settings-' + [Guid]::NewGuid().ToString('N') + '.json')
         [IO.File]::WriteAllBytes($backup, $previousBytes)
-        if ((Get-ModelSettingsHash $backup) -cne $previousHash) { throw 'MODEL_OVERLAY_BACKUP_FAILED' }
+        Assert-ModelSettings $backup $previousBytes 'MODEL_OVERLAY_BACKUP_FAILED'
     }
-    Write-ModelSettings -Path $overlayPath -Bytes $bytes
+    Write-ModelSettings $overlayPath $bytes $previousBytes
     try {
         $actual = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory $ConfigDirectory -Kind daily
         if ($actual.config_fingerprint -cne $plan.config_fingerprint -or $actual.endpoint -cne $plan.endpoint -or -not (Test-ReportModelAccessConfigured $actual)) { throw 'MODEL_SERVICE_READBACK_MISMATCH' }
     } catch {
-        if ($null -ne $previousBytes) { Write-ModelSettings -Path $overlayPath -Bytes $previousBytes }
-        else { [IO.File]::Delete($overlayPath) }
+        Write-ModelSettings $overlayPath $previousBytes $bytes
         throw
     }
 }

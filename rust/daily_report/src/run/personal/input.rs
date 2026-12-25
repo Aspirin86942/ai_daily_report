@@ -3,7 +3,7 @@ use crate::{
     config::Llm,
     infra::{
         fs::reject_redirects,
-        json::{canonical_fragment, digest, fingerprint},
+        json::{canonical_fragment, json_digest, CanonicalRecords},
     },
     model::{
         personal::{self as model, PersonalPrompts, PublicationRules},
@@ -25,7 +25,10 @@ use crate::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, value::to_raw_value, Map, Value};
+use serde_json::{
+    value::{to_raw_value, RawValue},
+    Map,
+};
 use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path, time::Instant};
 
 const BOUNDED_INPUT_VERSION: u32 = 7;
@@ -49,6 +52,43 @@ pub struct PersonalInput {
     prompts: Option<PersonalPrompts>,
     pub input_fingerprint: String,
     pub recovery_fingerprint: String,
+}
+
+// 两个检查点只有计划和旧版缺口可能变化。原始材料只在这段冻结流程中复用。
+pub(super) struct SavedInput {
+    reference: SnapshotRef,
+    input: PersonalInput,
+    materials: Box<RawValue>,
+}
+
+impl SavedInput {
+    pub(super) fn parts(&self) -> (&SnapshotRef, &PersonalInput) {
+        (&self.reference, &self.input)
+    }
+}
+
+// 字段顺序即规范 JSON 顺序。指纹计算省略两个指纹字段，v5 还省略版本号。
+#[derive(Serialize)]
+struct SnapshotFields<'a> {
+    context: Box<RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_fingerprint: Option<&'a str>,
+    plan: Box<RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompts: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_fingerprint: Option<&'a str>,
+    selection: FrozenSelection<'a>,
+    template: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct FrozenSelection<'a> {
+    gaps: Box<RawValue>,
+    materials: &'a RawValue,
+    summary: Box<RawValue>,
 }
 
 impl PersonalInput {
@@ -78,52 +118,53 @@ impl PersonalInput {
         }
     }
 
-    fn fingerprint_fields(&self) -> Map<String, Value> {
-        let mut value = Map::from_iter([
-            ("context".into(), json!(self.context)),
-            ("selection".into(), json!(self.selection)),
-            ("plan".into(), json!(self.plan)),
-            ("template".into(), json!(self.template)),
-        ]);
-        // Historical v5 snapshots used these four fields without a version tag.
-        if self.version >= 6 {
-            value.insert("version".into(), json!(self.version));
+    fn fingerprint_fields<'a>(
+        &'a self,
+        materials: &'a RawValue,
+    ) -> Result<SnapshotFields<'a>, ReportError> {
+        fn sorted(value: &impl Serialize) -> Result<Box<RawValue>, ReportError> {
+            canonical_fragment(&serde_json::to_value(value)?)
         }
-        if let Some(prompts) = &self.prompts {
-            value.insert("prompts".into(), json!(prompts));
-        }
-        value
+        Ok(SnapshotFields {
+            context: sorted(&self.context)?,
+            input_fingerprint: None,
+            plan: sorted(&self.plan)?,
+            prompts: self.prompts.as_ref().map(sorted).transpose()?,
+            recovery_fingerprint: None,
+            selection: FrozenSelection {
+                gaps: sorted(&self.selection.gaps)?,
+                materials,
+                summary: sorted(&self.selection.summary)?,
+            },
+            template: &self.template,
+            version: (self.version >= 6).then_some(self.version),
+        })
     }
 
     pub(super) fn save(
-        &mut self,
+        mut self,
         snapshots: &SnapshotStore,
         kind: &str,
-    ) -> Result<SnapshotRef, ReportError> {
-        let bytes = self.snapshot_bytes()?;
-        snapshots.put_bytes(&self.context.run_id, kind, &bytes)
+    ) -> Result<SavedInput, ReportError> {
+        let materials = to_raw_value(&CanonicalRecords(&self.selection.materials))?;
+        let bytes = self.snapshot_bytes(&materials)?;
+        let reference = snapshots.put_bytes(&self.context.run_id, kind, &bytes)?;
+        Ok(SavedInput {
+            reference,
+            input: self,
+            materials,
+        })
     }
 
-    fn snapshot_bytes(&mut self) -> Result<Vec<u8>, ReportError> {
-        let mut fields = BTreeMap::new();
-        for (name, value) in self.fingerprint_fields() {
-            fields.insert(name, canonical_fragment(&value)?);
-        }
-        let mut bytes = serde_json::to_vec(&fields)?;
-        self.input_fingerprint = digest(&bytes);
-        if self.version < 6 {
-            fields.insert("version".into(), to_raw_value(&self.version)?);
-        }
-        fields.insert(
-            "input_fingerprint".into(),
-            to_raw_value(&self.input_fingerprint)?,
-        );
-        fields.insert(
-            "recovery_fingerprint".into(),
-            to_raw_value(&self.recovery_fingerprint)?,
-        );
-        bytes.clear();
+    fn snapshot_bytes(&mut self, materials: &RawValue) -> Result<Vec<u8>, ReportError> {
+        let mut fields = self.fingerprint_fields(materials)?;
+        let fingerprint = json_digest(&fields)?;
+        fields.version = Some(self.version);
+        fields.input_fingerprint = Some(&fingerprint);
+        fields.recovery_fingerprint = Some(&self.recovery_fingerprint);
+        let mut bytes = Vec::with_capacity(materials.get().len() + fields.plan.get().len() + 8192);
         serde_json::to_writer(&mut bytes, &fields)?;
+        self.input_fingerprint = fingerprint;
         Ok(bytes)
     }
 
@@ -133,7 +174,16 @@ impl PersonalInput {
         root_alias: &str,
         generated: Option<Result<crate::model::personal::PersonalOutput, ReportError>>,
     ) -> PersonalReport {
-        let mut report = PersonalReport::from_selection(&self.context, root_alias, &self.selection);
+        self.build_report(root_alias, self.selection.clone(), generated)
+    }
+
+    pub(super) fn build_report(
+        &self,
+        root_alias: &str,
+        selection: Selection,
+        generated: Option<Result<crate::model::personal::PersonalOutput, ReportError>>,
+    ) -> PersonalReport {
+        let mut report = PersonalReport::from_owned_selection(&self.context, root_alias, selection);
         let format = self.format().ok();
         report.schema_version = match format {
             Some(InputFormat::LegacyV5) => 5,
@@ -169,7 +219,7 @@ impl PersonalInput {
             Some(Err(e)) => gap(e.code, "模型未形成有效总结，用户原文及材料范围已保留。"),
             None => {}
         }
-        if report.items.is_empty() && !self.selection.materials.is_empty() {
+        if report.items.is_empty() && !report.sources.is_empty() {
             gap(
                 "PERSONAL_SUMMARY_UNAVAILABLE",
                 "尚无可用事项总结，不能据此确认工作成果。",
@@ -241,8 +291,10 @@ impl PersonalInput {
             .plan
             .as_ref()
             .and_then(|plan| plan.target["publication"]["evidence_link"].as_str());
-        PersonalReport::from_selection(&self.context, root_alias, &self.selection)
-            .prepare_bounded_attachment(self.body_limit()?, &self.template, link)
+        let mut report = PersonalReport::from_selection(&self.context, root_alias, &self.selection);
+        // 附件来自完整选材，发送前先按正式报告的规则核对首块与后续块。
+        report.schema_version = 6;
+        report.prepare_bounded_attachment(self.body_limit()?, &self.template, link)
     }
 
     fn publication_rules(
@@ -348,8 +400,7 @@ pub(crate) fn prepare_model_check(
 
 pub(super) struct FrozenPersonalInput {
     run: RunRecord,
-    reference: SnapshotRef,
-    input: PersonalInput,
+    saved: SavedInput,
 }
 
 impl FrozenPersonalInput {
@@ -357,7 +408,7 @@ impl FrozenPersonalInput {
         app: &App,
         id: &str,
         snapshots: &SnapshotStore,
-        just_saved: Option<(SnapshotRef, PersonalInput)>,
+        just_saved: Option<SavedInput>,
     ) -> Result<Self, ReportError> {
         let run = app.store.get(id)?;
         let expired = || ReportError::new("PERSONAL_INPUT_EXPIRED", "个人日报临时输入已过期");
@@ -365,8 +416,8 @@ impl FrozenPersonalInput {
             path: run.snapshot_path.clone().ok_or_else(expired)?,
             sha256: run.snapshot_sha256.clone().ok_or_else(expired)?,
         };
-        let input = match just_saved {
-            Some((saved, input)) if saved == reference => input,
+        let saved = match just_saved {
+            Some(saved) if saved.reference == reference => saved,
             _ => {
                 let value = snapshots.read(&reference).map_err(|e| {
                     if e.code == "SNAPSHOT_MISSING" {
@@ -383,14 +434,19 @@ impl FrozenPersonalInput {
                 } else {
                     input.selection.validate_historical(false)?;
                 }
-                if input.input_fingerprint
-                    != fingerprint(&Value::Object(input.fingerprint_fields()))?
-                {
+                let materials = to_raw_value(&CanonicalRecords(&input.selection.materials))?;
+                let fields = input.fingerprint_fields(&materials)?;
+                if input.input_fingerprint != json_digest(&fields)? {
                     return Err(snapshot_mismatch("个人日报冻结输入指纹不符"));
                 }
-                input
+                SavedInput {
+                    reference,
+                    input,
+                    materials,
+                }
             }
         };
+        let input = &saved.input;
         let format = input.format()?;
         let expected_plan = match format {
             InputFormat::LegacyV5 => LEGACY_PLAN_VERSION,
@@ -408,11 +464,7 @@ impl FrozenPersonalInput {
         {
             return Err(snapshot_mismatch("个人日报冻结输入或配置已改变"));
         }
-        Ok(Self {
-            run,
-            reference,
-            input,
-        })
+        Ok(Self { run, saved })
     }
 
     pub(super) fn into_report_input(
@@ -421,11 +473,12 @@ impl FrozenPersonalInput {
         snapshots: &SnapshotStore,
         deadline: Instant,
     ) -> Result<(RunRecord, PersonalInput, Option<EvidenceAttachment>), ReportError> {
-        let Self {
-            run,
+        let Self { run, saved } = self;
+        let SavedInput {
             reference,
             mut input,
-        } = self;
+            materials,
+        } = saved;
         let format = input.format()?;
         let (attachment, publication) = if format == InputFormat::BoundedV7 {
             check_deadline(deadline)?;
@@ -459,7 +512,8 @@ impl FrozenPersonalInput {
             check_deadline(deadline)?;
             input.prepare_plan(&app.config.llm, publication.as_ref())?;
             check_deadline(deadline)?;
-            let planned = input.save(snapshots, "personal-input")?;
+            let bytes = input.snapshot_bytes(&materials)?;
+            let planned = snapshots.put_bytes(&input.context.run_id, "personal-input", &bytes)?;
             app.store
                 .freeze_personal_plan(&run, &planned, &input.input_fingerprint, Utc::now())?;
             // Recovery uses the committed final input even if removing the old materials fails.
@@ -485,7 +539,10 @@ impl FrozenPersonalInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::AppConfig, snapshots::canonical_json, types::new_run_id};
+    use crate::{
+        config::AppConfig, infra::json::fingerprint, snapshots::canonical_json, types::new_run_id,
+    };
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     #[test]
@@ -520,6 +577,7 @@ mod tests {
                 body_max_chars: None,
             });
             input.plan = None;
+            let materials = to_raw_value(&CanonicalRecords(&input.selection.materials)).unwrap();
             for planned in [false, true] {
                 if planned {
                     let mut step = plan.clone();
@@ -540,7 +598,7 @@ mod tests {
                 if version == 5 {
                     fields.remove("version");
                 }
-                let bytes = input.snapshot_bytes().unwrap();
+                let bytes = input.snapshot_bytes(&materials).unwrap();
                 assert_eq!(input.input_fingerprint, fingerprint(&expected).unwrap());
                 assert_eq!(bytes, canonical_json(&json!(&input)).unwrap());
             }
@@ -594,7 +652,11 @@ mod tests {
             if prompts {
                 fields["prompts"] = json!(input.prompts);
             }
-            let mut reference = input.save(&snapshots, "personal-input").unwrap();
+            let SavedInput {
+                mut reference,
+                mut input,
+                ..
+            } = input.save(&snapshots, "personal-input").unwrap();
             assert_eq!(input.input_fingerprint, fingerprint(&fields).unwrap());
             assert_eq!(
                 snapshots.read_bytes(&reference).unwrap(),
@@ -618,7 +680,7 @@ mod tests {
             for plan in [None, Some(6), Some(7), Some(8)] {
                 let result = load(version, plan, prompts, false);
                 if plan.is_none() || plan == Some(expected_plan) {
-                    let input = result.unwrap().input;
+                    let input = result.unwrap().saved.input;
                     assert_eq!(input.report("work", None).schema_version, schema);
                 } else {
                     assert_eq!(result.err().unwrap().code, "SNAPSHOT_CONTEXT_MISMATCH");

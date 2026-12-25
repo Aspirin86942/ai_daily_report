@@ -4,23 +4,20 @@ use super::types::{
     validate_attachment_link, EvidenceAttachment, PersonalItem, PersonalReport, MAX_REPORT_BYTES,
 };
 use crate::{reports::template, ReportError};
-use minijinja::{context, Template};
+use minijinja::{context, Template, Value};
 use serde_json::json;
-use std::collections::BTreeMap;
 
 pub(crate) fn bounded_body(
     template: &Template<'_, '_>,
     items: &[PersonalItem],
-    labels: &BTreeMap<String, String>,
+    labels: &Value,
     link: &str,
     no_changes: bool,
 ) -> Result<String, ReportError> {
     let body = fragment(
         template,
-        template::template_value(&json!({
-            "section":"body", "items":items, "labels":labels,
-            "evidence_link":link, "no_changes":no_changes,
-        })),
+        context! { section => "body", items => template::template_value(&json!(items)),
+        labels, evidence_link => link, no_changes },
     )?;
     let complete = {
         let mut printed = literal_search(&body);
@@ -28,8 +25,10 @@ pub(crate) fn bounded_body(
             printed(&template::markdown_inline(&item.title))
                 && printed(&template::markdown_lines(&item.text))
                 && item.source_ids.iter().all(|id| {
-                    labels.get(id).is_some_and(|label| {
-                        printed(&format!("[{label}]({link}#{})", label.to_ascii_lowercase()))
+                    labels.get_attr(id).is_ok_and(|value| {
+                        value.as_str().is_some_and(|label| {
+                            printed(&format!("[{label}]({link}#{})", label.to_ascii_lowercase()))
+                        })
                     })
                 })
         })
@@ -148,7 +147,7 @@ impl PersonalReport {
         let body = bounded_body(
             &render,
             &self.items,
-            &material_labels(&self.sources),
+            &Value::from_pairs(material_labels(&self.sources)),
             &link,
             self.quality == "no_changes",
         )?;
@@ -509,7 +508,7 @@ mod tests {
             compile_template, material_labels, ItemKind, PersonalItem, StatementKind,
         };
         let (report, _) = test_report(2, 0);
-        let labels = material_labels(&report.sources);
+        let labels = minijinja::Value::from_pairs(material_labels(&report.sources));
         let item = PersonalItem {
             title: "标题".into(),
             text: "金额 < 8".into(),

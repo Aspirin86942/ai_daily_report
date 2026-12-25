@@ -32,7 +32,8 @@ function Get-HealthPublishLock([string]$Directory) {
 
 # Write the target file atomically: temp file in the same directory, then replace.
 function Write-AtomicUtf8 {
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Text)
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Text,
+          [string]$ExpectedText)
     $full = [IO.Path]::GetFullPath($Path)
     $dir = [IO.Path]::GetDirectoryName($full)
     [IO.Directory]::CreateDirectory($dir) | Out-Null
@@ -45,7 +46,22 @@ function Write-AtomicUtf8 {
         }
         # Preserve the previous result if atomic replacement is unavailable or denied.
         # In 5.1 a plain $null becomes an empty path, so use NullString explicitly.
-        [IO.File]::Replace($temporary, $full, [NullString]::Value)
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Replace($temporary, $full, [NullString]::Value)
+                return
+            } catch [IO.IOException] {
+                # A short-lived reader can deny deletion even under the publisher lock.
+                # Retry only a previously observed file and preserve a later result.
+                $errorCode = $_.Exception.GetBaseException().HResult -band 65535
+                if ($attempt -ge 3 -or $errorCode -notin 32,33,1175 -or
+                    [string]::IsNullOrEmpty($ExpectedText)) { throw }
+                Start-Sleep -Milliseconds 50
+                if (-not $ExpectedText.Equals([IO.File]::ReadAllText($full, $utf8))) {
+                    throw 'HEALTH_FILE_CHANGED'
+                }
+            }
+        }
     }
     finally {
         # Never leave this script's own temp file behind.
@@ -143,6 +159,7 @@ try {
     $healthFile = Join-Path $logDir ('health-' + $date + '.json')
     $lock = Get-HealthPublishLock $logDir
     $superseded = $false
+    $currentText = $null
     if (Test-Path -LiteralPath $healthFile) {
         $currentText = [IO.File]::ReadAllText($healthFile, $utf8)
         try {
@@ -172,7 +189,7 @@ try {
         $report | Add-Member -NotePropertyName execution_status -NotePropertyValue $executionStatus -Force
         $report | Add-Member -NotePropertyName program_exit_code -NotePropertyValue $code -Force
         $report | Add-Member -NotePropertyName expected_program_exit_code -NotePropertyValue $expectedCode -Force
-        Write-AtomicUtf8 -Path $healthFile -Text ($report | ConvertTo-Json -Depth 32)
+        Write-AtomicUtf8 -Path $healthFile -Text ($report | ConvertTo-Json -Depth 32) -ExpectedText $currentText
     }
 
     # A mismatched exit code is its own execution failure. Keep a separate record
@@ -204,9 +221,11 @@ try {
     })
     $stateFile = Join-Path $logDir 'health-notify-state.json'
     $state = $null
+    $stateText = $null
     if (Test-Path -LiteralPath $stateFile) {
         try {
-            $state = [IO.File]::ReadAllText($stateFile, $utf8) | ConvertFrom-Json
+            $stateText = [IO.File]::ReadAllText($stateFile, $utf8)
+            $state = $stateText | ConvertFrom-Json
             if ($null -eq $state -or -not ($state.PSObject.Properties.Name -contains 'date') -or -not ($state.PSObject.Properties.Name -contains 'codes')) {
                 throw 'NOTIFY_STATE_INVALID'
             }
@@ -243,7 +262,7 @@ try {
                 $icon.Dispose()
                 $notified = $true
             }
-            Write-AtomicUtf8 -Path $stateFile -Text ([ordered]@{ date = $date; codes = $codes; status = $report.status; target_date = $report.target_date } | ConvertTo-Json)
+            Write-AtomicUtf8 -Path $stateFile -ExpectedText $stateText -Text ([ordered]@{ date = $date; codes = $codes; status = $report.status; target_date = $report.target_date } | ConvertTo-Json)
             Add-Content -LiteralPath (Join-Path $logDir 'health-notify.log') -Value ($date + ' ' + $codes) -Encoding UTF8
         }
         catch {
@@ -251,7 +270,7 @@ try {
             try {
                 Write-AtomicUtf8 -Path $errorFile -Text ([ordered]@{ date = $date; code = 'NOTIFY_FAILED'; message = $_.Exception.Message; health_file = $healthFile; target_date = $report.target_date } | ConvertTo-Json -Depth 4)
             }
-            catch { }
+            catch { $anomalies.Add('HEALTH_NOTIFY_ERROR_WRITE_FAILED') }
             [ordered]@{ status = [string]$report.status; target_date = [string]$report.target_date; health_file = $healthFile; tasks = @($tasks).Count; notified = $false; execution_status = $executionStatus; program_exit_code = $code; expected_program_exit_code = $expectedCode; execution_error_file = $executionErrorFile; anomalies = @($anomalies) } | ConvertTo-Json -Depth 5
             # A broken notification component is independent of the health verdict.
             exit 3

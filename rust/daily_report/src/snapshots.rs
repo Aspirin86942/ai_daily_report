@@ -23,6 +23,16 @@ use std::{
 
 const REDIRECTED: &str = "SNAPSHOT_PATH_REDIRECTED";
 
+pub(crate) fn snapshot_exists(path: &std::path::Path) -> Result<bool, ReportError> {
+    match crate::infra::fs::checked_metadata(path, REDIRECTED)? {
+        Some(info) if !info.is_file() => Err(ReportError::new(
+            "SNAPSHOT_PATH_INVALID",
+            "快照路径不是普通文件",
+        )),
+        info => Ok(info.is_some()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRef {
@@ -299,7 +309,12 @@ impl SnapshotStore {
         });
         let mut bytes = Vec::new();
         File::open(path)
-            .map_err(|_| ReportError::new("SNAPSHOT_MISSING", "快照文件不存在或无法读取"))?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    ReportError::new("SNAPSHOT_MISSING", "快照文件不存在")
+                }
+                _ => error.into(),
+            })?
             .take(limit + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit

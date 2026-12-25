@@ -109,7 +109,6 @@ fn is_continuous_short_note(
 }
 
 struct ExcerptFile<'a> {
-    source: &'a ReportSource,
     excerpt: &'a AllocatedExcerpt,
     path: &'a Path,
     raw_hash: &'a str,
@@ -121,6 +120,7 @@ struct ExcerptFile<'a> {
 impl ExcerptFile<'_> {
     fn build_block_material(
         &self,
+        source: &ReportSource,
         first: usize,
         boundary: &ExcerptBlock,
         start_char: usize,
@@ -130,8 +130,8 @@ impl ExcerptFile<'_> {
         let offsets = &self.offsets;
         let quote = &text[offsets[start_char]..offsets[end_char]];
         let quote_hash = digest(quote.as_bytes());
-        let mut block = self.source.clone();
-        let file_id = &self.source.source_id;
+        let mut block = source.clone();
+        let file_id = &source.source_id;
         if first != 0 {
             block.source_id = format!(
                 "src_{}",
@@ -190,7 +190,7 @@ impl ExcerptFile<'_> {
 }
 
 fn materials(
-    source: ReportSource,
+    mut source: ReportSource,
     excerpt: &AllocatedExcerpt,
     path: &Path,
     run_id: &str,
@@ -199,7 +199,6 @@ fn materials(
     let file = ExcerptFile {
         extraction_id: format!("scan:{run_id}:{}", source.source_id),
         version_id: format!("scan-content:{raw_hash}"),
-        source: &source,
         excerpt,
         raw_hash,
         path,
@@ -224,6 +223,9 @@ fn materials(
             &excerpt.blocks
         };
 
+    if blocks.len() > 1 {
+        source.coverage_limits["shared_file_metadata"] = true.into();
+    }
     let mut result = Vec::with_capacity(blocks.len());
     let (mut first, mut start_char) = (0, 0);
     for boundary in blocks {
@@ -232,7 +234,25 @@ fn materials(
         if end_char <= start_char {
             return Err(invalid_units());
         }
-        result.push(file.build_block_material(first, boundary, start_char, end_char)?);
+        result.push(file.build_block_material(&source, first, boundary, start_char, end_char)?);
+        if first == 0 && end < units.len() {
+            // 首块保存文件级配置。模型选材可能跳过首块，权限、识字标记和定位必须逐块自足。
+            let limits = &mut source.coverage_limits;
+            limits
+                .as_object_mut()
+                .ok_or_else(invalid_units)?
+                .retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "evidence_audit" | "ocr" | "shared_file_metadata"
+                    )
+                });
+            let audit = limits["evidence_audit"]
+                .as_object_mut()
+                .ok_or_else(invalid_units)?;
+            audit.remove("algorithm_versions");
+            audit.remove("pdf_page_audit");
+        }
         (first, start_char) = (end, end_char);
     }
     // File-wide ranges travel with the first block.

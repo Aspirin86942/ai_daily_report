@@ -360,7 +360,92 @@ fn expanded_scan_material_reaches_model_and_large_attachment_is_restored_without
     let report: PersonalReport =
         serde_json::from_str(stored.report_json.as_deref().unwrap()).unwrap();
     report.validate().unwrap();
+    let envelope = json!({
+        "input": stored.input_fingerprint,
+        "report": report,
+        "template": SCAN_TEMPLATE_V7,
+    });
+    let expected = ai_daily_report::snapshots::digest(
+        &ai_daily_report::snapshots::canonical_json(&envelope).unwrap(),
+    );
+    assert_eq!(
+        stored.publication_fingerprint.as_deref(),
+        Some(expected.as_str())
+    );
     assert_eq!(report.selection.selected_files, files.len() as u64);
+    // 一份文件一个完整的扫描配置，材料块仍能单独定位和检查权限。
+    let profiles: BTreeMap<_, _> = report
+        .sources
+        .iter()
+        .filter(|s| s.coverage_limits.get("scan_admission").is_some())
+        .map(|s| (s.source_id.as_str(), s))
+        .collect();
+    assert!(report.sources.len() > files.len());
+    assert_eq!(profiles.len(), files.len());
+    for source in &report.sources {
+        let limits = &source.coverage_limits;
+        let owner = profiles[limits["personal"]["file_source_id"].as_str().unwrap()];
+        assert_eq!(owner.relative_path, source.relative_path);
+        assert_eq!(owner.content_sha256, source.content_sha256);
+        assert_eq!(
+            limits["personal"]["absolute_path"],
+            owner.coverage_limits["personal"]["absolute_path"]
+        );
+        assert!(limits["evidence_audit"]["excerpt_ranges"].is_array());
+        for field in [
+            "detected_format",
+            "parser_version",
+            "primary_status",
+            "secondary_tags",
+            "text_unverified",
+        ] {
+            assert_eq!(
+                limits["evidence_audit"].get(field),
+                owner.coverage_limits["evidence_audit"].get(field)
+            );
+        }
+        if source.source_id != owner.source_id {
+            assert!(limits.get("office").is_none());
+            assert!(limits["evidence_audit"].get("algorithm_versions").is_none());
+        }
+    }
+    let child = report
+        .sources
+        .iter()
+        .position(|s| !profiles.contains_key(s.source_id.as_str()))
+        .unwrap();
+    let owner = report
+        .sources
+        .iter()
+        .position(|s| {
+            s.source_id == report.sources[child].coverage_limits["personal"]["file_source_id"]
+        })
+        .unwrap();
+    for (index, pointer, value) in [
+        (
+            child,
+            "/personal/file_source_id",
+            json!(report.sources[child].source_id),
+        ),
+        (
+            owner,
+            "/personal/file_source_id",
+            json!(report.sources[child].source_id),
+        ),
+        (child, "/personal/absolute_path", json!("another.md")),
+        (child, "/evidence_audit/primary_status", json!("not_parsed")),
+        (child, "/shared_file_metadata", json!(false)),
+    ] {
+        let mut bad = report.clone();
+        *bad.sources[index]
+            .coverage_limits
+            .pointer_mut(pointer)
+            .unwrap() = value;
+        assert!(bad.validate().is_err(), "{pointer}");
+    }
+    let mut bad = report.clone();
+    bad.sources[child].coverage_limits["evidence_audit"]["text_unverified"] = json!(true);
+    assert!(bad.validate().is_err());
     assert!(report.selection.selected_chars >= material_chars);
     assert_eq!(report.selection.omissions.get("budget"), None);
     let attachment = report.evidence_attachment.as_ref().unwrap();
@@ -668,6 +753,91 @@ fn oversized_selected_material_keeps_the_previous_publication_and_frozen_input()
 }
 
 struct Interrupted;
+
+#[test]
+fn repeated_csv_headers_keep_original_rows_but_share_inherited_labels() {
+    let mut f = Fixture::new();
+    f.app.config.scanner.text_max_chars = Some(80_000);
+    let rows = (0..400)
+        .map(|i| format!("part{i},{i}\n"))
+        .collect::<String>();
+    let csv = format!("{}name,amount\n{rows}", "item,amount\n".repeat(128));
+    f.file("ledger.csv", &csv, utc_window(f.day).unwrap().0);
+    for _ in 0..2 {
+        let mut request = f.request();
+        request.dry_run = true;
+        let result = run_daily(request, &f.app).unwrap();
+        let selection: Selection = serde_json::from_str(&result.markdown).unwrap();
+        let materials = &selection.materials;
+        let raw = materials
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<String>();
+        assert_eq!(raw.matches("header: item | amount").count(), 128);
+        assert_eq!(raw.matches("row ").count(), 400);
+        let rows: Vec<_> = materials
+            .iter()
+            .flat_map(|m| &m.evidence)
+            .flat_map(|e| &e.ranges)
+            .flat_map(|range| range.start..range.end)
+            .collect();
+        assert_eq!(rows, (1..=529).collect::<Vec<_>>());
+        assert!(materials.len() > 1);
+        for material in &materials[1..] {
+            let ctx = material.source.coverage_limits["personal"]["context"]
+                .as_array()
+                .unwrap();
+            let headers: Vec<_> = ctx
+                .iter()
+                .filter(|c| c["text"].as_str().unwrap().starts_with("header: "))
+                .collect();
+            assert_eq!(headers.len(), 2);
+            assert_eq!(headers[0]["ranges"][0]["start"], 128);
+            assert_eq!(headers[1]["ranges"][0]["start"], 129);
+        }
+    }
+}
+
+#[test]
+fn repeated_headers_leave_room_for_a_fact_under_a_tight_csv_budget() {
+    let mut f = Fixture::new();
+    f.app.config.scanner.total_max_chars = Some(80);
+    let csv = "item,amount\n".repeat(50) + "part,321\n";
+    f.file("ledger.csv", &csv, utc_window(f.day).unwrap().0);
+    let scan = f.app.scan(&f.request()).unwrap();
+    let excerpt = scan.files[0].benchmark_excerpt();
+    assert!(excerpt
+        .text
+        .contains("header: item | amount\nrow 50: part | 321"));
+    assert!(excerpt.truncated);
+    let ranges = excerpt.ranges.unwrap();
+    assert_eq!(ranges.iter().map(|r| r.start).collect::<Vec<_>>(), [50, 51]);
+    assert_eq!(excerpt.omitted_ranges.len(), 49);
+}
+
+#[test]
+fn candidate_budget_never_labels_an_unread_file_as_broken() {
+    let mut f = Fixture::new();
+    f.app.config.scanner.max_candidate_files = Some(1);
+    for path in ["a.md", "b.md"] {
+        f.file(path, "待复核：已提交申请。", utc_window(f.day).unwrap().0);
+    }
+    for _ in 0..2 {
+        let mut request = f.request();
+        request.dry_run = true;
+        let result = run_daily(request, &f.app).unwrap();
+        let selection: Value = serde_json::from_str(&result.markdown).unwrap();
+        let summary = &selection["summary"];
+        assert_eq!(summary["observed_files"], 2);
+        assert_eq!(summary["selected_files"], 1);
+        assert_eq!(summary["omissions"]["budget"], 1, "{summary}");
+        assert!(summary["omissions"].get("read_failed").is_none());
+        let gaps = selection["gaps"].as_array().unwrap();
+        assert!(gaps.iter().any(|g| g["code"] == "SCAN_FILE_BUDGET"));
+        assert!(gaps.iter().all(|g| g["code"] != "SOURCE_UNAVAILABLE"));
+    }
+    assert!(f.sent.lock().unwrap().is_empty());
+}
 
 #[test]
 fn size_policy_and_metadata_only_office_have_distinct_gaps() {

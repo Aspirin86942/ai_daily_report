@@ -396,8 +396,73 @@ pub struct PersonalReport {
     pub evidence_attachment: Option<EvidenceAttachment>,
 }
 
+// 完整报告必须能解析每个共享块。模型请求可能跳过首块，不能在请求子集上做此检查。
+fn validate_file_metadata(
+    source: &ReportSource,
+    preceding: &BTreeMap<&str, &ReportSource>,
+) -> Result<(), ReportError> {
+    let limits = &source.coverage_limits;
+    let personal = &limits["personal"];
+    let owner = personal["file_source_id"]
+        .as_str()
+        .and_then(|id| preceding.get(id));
+    if limits.get("shared_file_metadata").is_none()
+        && owner.is_none_or(|file| file.coverage_limits["shared_file_metadata"] != true)
+    {
+        return Ok(());
+    }
+    let mismatch = || invalid("材料块缺少匹配的文件级元数据");
+    if limits["shared_file_metadata"] != true || source.source_kind != "file" {
+        return Err(mismatch());
+    }
+    if personal["file_source_id"] == source.source_id && limits["scan_admission"].is_object() {
+        return Ok(());
+    }
+    let file = owner.ok_or_else(mismatch)?;
+    let full = &file.coverage_limits;
+    if full["shared_file_metadata"] != true
+        || !full["scan_admission"].is_object()
+        || full["personal"]["file_source_id"] != file.source_id
+        || full["personal"]["absolute_path"] != personal["absolute_path"]
+        || file.relative_path != source.relative_path
+        || file.content_sha256 != source.content_sha256
+        || file.parser_backend != source.parser_backend
+        || file.worker_lane != source.worker_lane
+        || file.unverified() != source.unverified()
+        || [
+            "primary_status",
+            "parser_version",
+            "detected_format",
+            "secondary_tags",
+            "text_unverified",
+        ]
+        .iter()
+        .any(|key| full["evidence_audit"].get(*key) != limits["evidence_audit"].get(*key))
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 impl PersonalReport {
     pub fn from_selection(context: &RunContext, root_alias: &str, selection: &Selection) -> Self {
+        Self::from_owned_selection(context, root_alias, selection.clone())
+    }
+
+    pub(crate) fn from_owned_selection(
+        context: &RunContext,
+        root_alias: &str,
+        selection: Selection,
+    ) -> Self {
+        let user_notes = selection.user_notes();
+        let mut sources = Vec::with_capacity(selection.materials.len());
+        let mut evidence = BTreeMap::new();
+        for material in selection.materials {
+            if material.source.source_kind == "file" {
+                evidence.insert(material.source.source_id.clone(), material.evidence);
+            }
+            sources.push(material.source);
+        }
         Self {
             schema_version: 5,
             report_kind: "personal_daily".into(),
@@ -408,7 +473,7 @@ impl PersonalReport {
             window_start_utc: context.window_start_utc.to_rfc3339(),
             window_end_utc: context.window_end_utc.to_rfc3339(),
             generated_at: context.started_at.to_rfc3339(),
-            quality: if selection.materials.is_empty()
+            quality: if sources.is_empty()
                 && selection.gaps.is_empty()
                 && !selection.summary.partial()
             {
@@ -417,17 +482,12 @@ impl PersonalReport {
                 "partial"
             }
             .into(),
-            sources: selection.sources().cloned().collect(),
+            sources,
             items: vec![],
-            evidence: selection
-                .materials
-                .iter()
-                .filter(|m| m.source.source_kind == "file")
-                .map(|m| (m.source.source_id.clone(), m.evidence.clone()))
-                .collect(),
-            selection: selection.summary.clone(),
-            gaps: selection.gaps.clone(),
-            user_notes: selection.user_notes(),
+            evidence,
+            selection: selection.summary,
+            gaps: selection.gaps,
+            user_notes,
             evidence_attachment: None,
         }
     }
@@ -514,6 +574,7 @@ impl PersonalReport {
             source.validate()?;
             if self.schema_version == 6 {
                 block_context(source)?;
+                validate_file_metadata(source, &sources)?;
             }
             if sources.insert(source.source_id.as_str(), source).is_some() {
                 return Err(invalid("来源编号重复"));

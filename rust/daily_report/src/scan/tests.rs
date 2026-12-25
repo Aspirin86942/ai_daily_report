@@ -920,6 +920,62 @@ fn constrained_workbook_gives_each_sheet_a_turn_before_more_totals() {
 }
 
 #[test]
+fn partial_log_csv_and_json_report_exact_unread_bytes_even_on_reuse() {
+    use daily_parsers::contract::SourceRangeUnit;
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        dir.path(),
+        json!({
+            "allowed_extensions":[".log",".csv",".json"],
+            "direct_text_read_bytes":128, "log_tail_read_bytes":128
+        }),
+        None,
+    );
+    for (name, data) in [
+        ("app.log", "line-1234\n".repeat(100)),
+        (
+            "rows.csv",
+            "code,amount\n".to_string() + &"x,1\n".repeat(247),
+        ),
+        ("data.json", "[1234567]\n".repeat(100)),
+    ] {
+        assert_eq!(data.len(), 1000);
+        fs::write(dir.path().join("input").join(name), data).unwrap();
+    }
+    for _ in 0..2 {
+        let scan = run(&scanner);
+        assert_eq!(scan.files.len(), 3);
+        for file in scan.files {
+            let read = file
+                .excerpt
+                .read_ranges
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|r| r.unit == SourceRangeUnit::Byte)
+                .unwrap();
+            let missing = if file.extension == ".log" {
+                (0, read.start)
+            } else {
+                (read.end, 1000)
+            };
+            assert!(missing.0 < missing.1);
+            assert!(
+                file.excerpt
+                    .omitted_ranges
+                    .iter()
+                    .any(|r| r.unit == SourceRangeUnit::Byte
+                        && r.label.as_deref() == Some("unread")
+                        && (r.start, r.end) == missing),
+                "{}: {:?}",
+                file.relative_path,
+                file.excerpt.omitted_ranges
+            );
+        }
+    }
+}
+
+#[test]
 fn allocation_deduplicates_exact_ranges_in_first_seen_order_across_omissions() {
     use daily_parsers::contract::{
         ContentUnit, ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit,

@@ -12,7 +12,7 @@ pub(super) use types::ExcerptInput;
 use types::{pieces, Piece, ROUND_TARGET};
 pub(crate) use types::{ranges_for, AllocatedExcerpt, ExcerptBlock};
 
-pub const EXCERPT_POLICY_VERSION: &str = "fair_semantic_v11";
+pub const EXCERPT_POLICY_VERSION: &str = "fair_semantic_v12";
 const FIRST_TARGET: usize = 256;
 
 fn priority(piece: &Piece) -> u8 {

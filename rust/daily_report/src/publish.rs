@@ -4,7 +4,7 @@ use crate::{
             normalized_path, optional_file_sha256, reject_redirects, temporary_file,
             write_immutable_file, write_synced,
         },
-        json::{digest, read_frozen_report_json},
+        json::{digest, needs_canonical_encoding, ordinary_json, read_frozen_report_json},
     },
     reports::personal::PersonalReport,
     store::{RunRecord, Store},
@@ -32,11 +32,25 @@ fn attached_report(
     report_json: &str,
     validate_detailed: impl FnOnce(&PersonalReport) -> Result<(), ReportError>,
 ) -> Result<Option<PersonalReport>, ReportError> {
-    let value = read_frozen_report_json(report_json)?;
-    if value["evidence_attachment"].is_null() && value["schema_version"] != 6 {
-        return Ok(None);
-    }
-    let report: PersonalReport = serde_json::from_value(value)?;
+    // v6 只有 coverage_limits 使用动态 JSON。特殊数字、转义键和旧格式仍走无损读取。
+    let direct = (report_json.starts_with('{') && ordinary_json(report_json))
+        .then(|| serde_json::from_str::<PersonalReport>(report_json).ok())
+        .flatten()
+        .filter(|r| {
+            r.schema_version == 6
+                && r.sources
+                    .iter()
+                    .all(|s| !needs_canonical_encoding(&s.coverage_limits))
+        });
+    let report = if let Some(report) = direct {
+        report
+    } else {
+        let value = read_frozen_report_json(report_json)?;
+        if value["evidence_attachment"].is_null() && value["schema_version"] != 6 {
+            return Ok(None);
+        }
+        serde_json::from_value(value)?
+    };
     if report.schema_version == 6 {
         validate_detailed(&report)?;
     } else {

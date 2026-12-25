@@ -354,6 +354,7 @@ pub(in crate::office) struct SheetSample {
     limit: usize,
     rows: BTreeMap<(u8, u64), SourceRow>,
     pending: VecDeque<SourceRow>,
+    blocked_by: Option<(u8, u64)>,
     possible_header: Option<SourceRow>,
     gaps: Vec<u64>,
     last_fact: Option<u64>,
@@ -368,6 +369,7 @@ impl SheetSample {
             limit: limit.min(MAX_CONTENT_UNITS),
             rows: BTreeMap::new(),
             pending: VecDeque::new(),
+            blocked_by: None,
             possible_header: None,
             gaps: Vec::new(),
             last_fact: None,
@@ -389,6 +391,7 @@ impl SheetSample {
 
     pub fn gap(&mut self, number: u64) {
         self.resolve_header(|_| false);
+        self.blocked_by = None;
         self.pending.retain(|row| row.number != number);
         for priority in [1, 3, 4, STRUCTURE] {
             if self.rows.remove(&Self::row_key(priority, number)).is_some() {
@@ -460,6 +463,7 @@ impl SheetSample {
         row: impl FnOnce() -> SourceRow,
     ) {
         if !kind.is_usable() {
+            self.blocked_by = None;
             // Only consecutive headers and notes share a scope. Remember the break
             // even if sampling later discards every intervening detail row.
             if let Some(previous) = self.last_fact.take() {
@@ -489,14 +493,19 @@ impl SheetSample {
             2
         });
         let key = Self::row_key(priority, number);
+        // 候选池和待配表头未变时，上次阻止替换的行仍在淘汰范围内。
+        if self.blocked_by.is_some_and(|blocked| blocked >= key) {
+            return;
+        }
         let excess = (self.rows.len() + self.pending.len() + 1).saturating_sub(self.limit);
         self.truncated |= excess != 0;
-        if self
+        self.blocked_by = self
             .rows
             .keys()
             .take(excess)
-            .any(|k| k.0 != STRUCTURE && *k >= key)
-        {
+            .copied()
+            .find(|k| k.0 != STRUCTURE && *k >= key);
+        if self.blocked_by.is_some() {
             return;
         }
         for _ in 0..excess {
@@ -699,4 +708,45 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
         labels += usize::from(LABELS.contains(&label) || label.ends_with("金额"));
     }
     labels >= 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarding_a_pending_note_reopens_the_sample_for_a_total() {
+        let mut sheet = SheetSample::new("金额", 2);
+        for (number, value) in [(1, "12"), (2, "异常"), (3, "单位：元"), (4, "合计")] {
+            sheet.observe(number, vec![(1, value)], false, false);
+        }
+        assert!(!sheet.rows.contains_key(&(3, 4)));
+        sheet.gap(3);
+        sheet.observe(5, vec![(1, "合计")], false, false);
+        assert!(sheet.rows.contains_key(&(3, 5)));
+        assert!(sheet.rows.contains_key(&(4, 2)));
+    }
+
+    #[test]
+    fn sheet_sampling_rejection_keeps_room_for_later_exceptions() {
+        let n = if cfg!(debug_assertions) { 64 } else { 5_000 };
+        let mut sheet = SheetSample::new("业务", 2 * n);
+        for (group, value) in ["12", "异常", "单位：元"].iter().enumerate() {
+            for i in 1..=n {
+                sheet.observe((group * n + i) as u64, vec![(1, *value)], false, false);
+            }
+        }
+        assert_eq!(sheet.pending.len(), n);
+        let started = Instant::now();
+        for i in 1..=n {
+            sheet.observe((3 * n + i) as u64, vec![(1, "合计")], false, false);
+        }
+        eprintln!("rejected totals: {n}, elapsed: {:?}", started.elapsed());
+        assert_eq!(sheet.pending.len(), n);
+        assert_eq!(sheet.rows.len(), 2 * n);
+        sheet.observe((4 * n + 1) as u64, vec![(1, "逾期")], false, false);
+        assert!(sheet.pending.is_empty());
+        assert!(!sheet.rows.contains_key(&(4, (n + 1) as u64)));
+        assert!(sheet.rows.contains_key(&(4, (4 * n + 1) as u64)));
+    }
 }

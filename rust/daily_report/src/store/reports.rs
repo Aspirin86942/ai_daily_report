@@ -8,7 +8,9 @@ use super::queries::{
 };
 use crate::{
     infra::{
-        json::{canonical_json, digest, frozen_report_json, read_frozen_report_json},
+        json::{
+            canonical_json, digest, encode_publication, frozen_report_json, read_frozen_report_json,
+        },
         locking::ReportLock,
     },
     reports::personal::PersonalReport,
@@ -20,7 +22,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
 pub struct StagedReport<'a> {
     pub report: &'a Value,
@@ -41,10 +43,16 @@ impl RunRecord {
     }
 }
 
-fn insert_sources(conn: &Connection, id: &str, sources: &[Value]) -> Result<(), ReportError> {
+fn insert_sources<T: Borrow<Value>>(
+    conn: &Connection,
+    id: &str,
+    sources: impl Iterator<Item = serde_json::Result<T>>,
+) -> Result<(), ReportError> {
     let mut insert = conn
         .prepare("INSERT INTO report_run_sources(run_id,source_id,metadata_json) VALUES (?,?,?)")?;
     for source in sources {
+        let source = source?;
+        let source = source.borrow();
         let source_id = source["source_id"]
             .as_str()
             .ok_or_else(|| ReportError::new("SOURCE_INVALID", "来源缺少身份"))?;
@@ -53,7 +61,12 @@ fn insert_sources(conn: &Connection, id: &str, sources: &[Value]) -> Result<(), 
     Ok(())
 }
 
-fn validate_report(context_json: &str, report: &Value, markdown: &str) -> Result<(), ReportError> {
+fn validate_report(
+    context_json: &str,
+    report: &Value,
+    markdown: &str,
+    original: Option<&PersonalReport>,
+) -> Result<(), ReportError> {
     if markdown.is_empty() || markdown.contains('\r') || markdown.starts_with('\u{feff}') {
         return Err(ReportError::new(
             "REPORT_MARKDOWN_INVALID",
@@ -80,8 +93,10 @@ fn validate_report(context_json: &str, report: &Value, markdown: &str) -> Result
         ));
     }
     if matches!(report["schema_version"].as_u64(), Some(5 | 6)) {
-        let personal = PersonalReport::deserialize(report)?;
-        personal.validate_output(markdown)?;
+        match original {
+            Some(personal) => personal.validate_output(markdown)?,
+            None => PersonalReport::deserialize(report)?.validate_output(markdown)?,
+        }
     }
     Ok(())
 }
@@ -98,6 +113,37 @@ impl Store {
         staged: &StagedReport<'_>,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
+        self.stage(id, staged, now, None)
+    }
+
+    pub(crate) fn stage_personal(
+        &self,
+        id: &str,
+        report: &PersonalReport,
+        markdown: &str,
+        output_path: &str,
+        (input, template): (&str, &str),
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
+        let value = serde_json::to_value(report)?;
+        let (stored, fingerprint) = encode_publication(&value, input, template)?;
+        let staged = StagedReport {
+            report: &value,
+            markdown,
+            output_path,
+            publication_fingerprint: &fingerprint,
+        };
+        // 三种表示在同一入口生成，事务内校验原报告，避免再反序列化全部依据。
+        self.stage(id, &staged, now, Some((report, stored.get())))
+    }
+
+    fn stage(
+        &self,
+        id: &str,
+        staged: &StagedReport<'_>,
+        now: DateTime<Utc>,
+        encoded: Option<(&PersonalReport, &str)>,
+    ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = read_run(&tx, id)?;
@@ -107,12 +153,25 @@ impl Store {
         {
             return Err(ReportError::new("RUN_PHASE_INVALID", "报告尚未准备好提交"));
         }
-        validate_report(&run.context_json, staged.report, staged.markdown)?;
+        validate_report(
+            &run.context_json,
+            staged.report,
+            staged.markdown,
+            encoded.map(|(report, _)| report),
+        )?;
+        let stored = match encoded {
+            Some((_, text)) => std::borrow::Cow::Borrowed(text),
+            None => std::borrow::Cow::Owned(frozen_report_json(staged.report)?),
+        };
         let previous: Option<(String, String)> = tx.query_row("SELECT r.run_id,r.expected_sha256 FROM daily_reports d JOIN report_runs r ON r.run_id=d.current_run_id WHERE d.date=?", [&run.target_date], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
         tx.execute("UPDATE report_runs SET phase='db_committed',quality=?,report_json=?,markdown=?,expected_sha256=?,previous_sha256=?,previous_run_id=?,output_path=?,publication_fingerprint=?,updated_at=? WHERE run_id=?",
-            params![staged.report["quality"].as_str(),frozen_report_json(staged.report)?,staged.markdown,digest(staged.markdown.as_bytes()),previous.as_ref().map(|value| &value.1),previous.as_ref().map(|value| &value.0),staged.output_path,staged.publication_fingerprint,timestamp(now),id])?;
+            params![staged.report["quality"].as_str(),stored,staged.markdown,digest(staged.markdown.as_bytes()),previous.as_ref().map(|value| &value.1),previous.as_ref().map(|value| &value.0),staged.output_path,staged.publication_fingerprint,timestamp(now),id])?;
         tx.execute("DELETE FROM report_run_sources WHERE run_id=?", [id])?;
-        insert_sources(&tx, id, staged.report["sources"].as_array().unwrap())?;
+        insert_sources(
+            &tx,
+            id,
+            staged.report["sources"].as_array().unwrap().iter().map(Ok),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -173,7 +232,7 @@ impl Store {
                 "当前运行不是报告预览",
             ));
         }
-        validate_report(&run.context_json, report, markdown)?;
+        validate_report(&run.context_json, report, markdown, None)?;
         let count = tx.execute("UPDATE report_runs SET phase='preview',status='succeeded',quality=?,report_json=?,markdown=?,expected_sha256=?,updated_at=?,finished_at=? WHERE run_id=? AND status='running'", params![report["quality"].as_str(),frozen_report_json(report)?,markdown,digest(markdown.as_bytes()),timestamp(now),timestamp(now),id])?;
         changed_one(count, "RUN_PHASE_INVALID")?;
         tx.commit()?;
@@ -455,6 +514,18 @@ impl Store {
         sources: &[Value],
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
+        self.prepare_sources(id, snapshot, fingerprint, sources.iter().map(Ok), now)
+    }
+
+    // 在同一事务内逐条序列化，避免为数千个材料块额外保留整份来源树。
+    pub(crate) fn prepare_sources<T: Borrow<Value>>(
+        &self,
+        id: &str,
+        snapshot: &SnapshotRef,
+        fingerprint: &str,
+        sources: impl Iterator<Item = serde_json::Result<T>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute("UPDATE report_runs SET phase='prepared',snapshot_path=?,snapshot_sha256=?,input_fingerprint=?,updated_at=? WHERE run_id=? AND phase IN ('created','scanning') AND status='running'", params![snapshot.path,snapshot.sha256,fingerprint,timestamp(now),id])?;
@@ -546,6 +617,42 @@ impl Store {
 mod tests {
     use super::*;
     use crate::types::new_run_id;
+
+    #[test]
+    fn a_bad_source_rolls_back_the_frozen_input_and_preceding_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let id = new_run_id();
+        let context = RunContext::new(id.clone(), now, now.date_naive(), String::new()).unwrap();
+        store.start_scan(&context, true, None).unwrap();
+        let before = store.get(&id).unwrap();
+        let snapshot = SnapshotRef {
+            path: "sample".into(),
+            sha256: digest(b"sample"),
+        };
+        let rows = [
+            serde_json::json!({"source_id":"first"}),
+            serde_json::json!({}),
+        ];
+        let error = store
+            .prepare_sources(
+                &id,
+                &snapshot,
+                &snapshot.sha256,
+                rows.into_iter().map(Ok),
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "SOURCE_INVALID");
+        assert_eq!(store.get(&id).unwrap(), before);
+        let count: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM report_run_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[test]
     fn regeneration_compares_instants_and_cannot_cancel_a_captured_conflict() {

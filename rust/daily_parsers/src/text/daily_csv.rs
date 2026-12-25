@@ -191,9 +191,12 @@ pub(super) fn audited_csv(
         } else if is_header {
             if let Some(previous) = header.replace(index) {
                 let between = &records[previous + 1..];
-                if between
-                    .iter()
-                    .any(|r| r.kind == ContentUnitKind::Placeholder)
+                // 前面的重复列名仍保留原文与行号，但不再随每条数据重复传递。
+                // 比较解析后的单元格，避免把分隔符不同的多层表头误合并。
+                if (between.is_empty()
+                    || between
+                        .iter()
+                        .any(|r| r.kind == ContentUnitKind::Placeholder))
                     && !between.iter().any(|r| r.kind.is_usable())
                     && &cells[rows[previous].clone()] == row
                 {

@@ -7,6 +7,23 @@ pub fn digest(bytes: &[u8]) -> String {
     daily_parsers::hex(&Sha256::digest(bytes))
 }
 
+// 调用方已经按冻结格式排列字段，直接把 JSON 送入散列器，避免为指纹再分配一份大文档。
+pub(crate) fn json_digest(encoded: &impl Serialize) -> Result<String, ReportError> {
+    struct Writer(Sha256);
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, encoded)?;
+    Ok(daily_parsers::hex(&writer.0.finalize()))
+}
+
 pub use daily_parsers::valid_sha256 as valid_hash;
 
 pub(crate) fn valid_run_id(value: &str) -> bool {
@@ -48,20 +65,30 @@ fn frozen_number_token(value: &Value) -> Option<(&str, &RawValue)> {
     Some((text, serde_json::from_str(text).ok()?))
 }
 
+pub(crate) fn ordinary_json(text: &str) -> bool {
+    !text.contains("\\u00") && !text.contains("$serde_json::")
+}
+
+pub(crate) fn needs_canonical_encoding(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.is_f64(),
+        Value::Array(items) => items.iter().any(needs_canonical_encoding),
+        Value::Object(fields) => {
+            !fields.keys().is_sorted()
+                || fields.contains_key(FROZEN_NUMBER)
+                || fields.values().any(needs_canonical_encoding)
+        }
+        _ => false,
+    }
+}
+
 fn plain_json(text: &str) -> Option<Value> {
-    if text.contains("\\u00") || text.contains("$serde_json::") {
+    if !ordinary_json(text) {
         return None;
     }
-    fn has_float(value: &Value) -> bool {
-        match value {
-            Value::Number(number) => number.is_f64(),
-            Value::Array(items) => items.iter().any(has_float),
-            Value::Object(fields) => fields.values().any(has_float),
-            _ => false,
-        }
-    }
     let value = serde_json::from_str::<Value>(text).ok()?;
-    (!has_float(&value) || serde_json::to_string(&value).ok()? == text).then_some(value)
+    (!needs_canonical_encoding(&value) || serde_json::to_string(&value).ok()? == text)
+        .then_some(value)
 }
 
 pub(crate) fn decode_frozen_json(raw: &RawValue, depth: usize) -> Result<Value, ReportError> {
@@ -204,6 +231,34 @@ pub(crate) fn frozen_report_json(value: &Value) -> Result<String, ReportError> {
     })?)
 }
 
+pub(crate) fn encode_publication(
+    value: &Value,
+    input: &str,
+    template: &str,
+) -> Result<(Box<RawValue>, String), ReportError> {
+    // 库内按原数值保存。普通整数报告直接复用已排序的字节，历史数值单独规范化。
+    #[derive(Serialize)]
+    struct Publication<'a> {
+        input: &'a str,
+        report: &'a RawValue,
+        template: &'a str,
+    }
+    let stored = serde_json::value::to_raw_value(&EncodedJson {
+        value,
+        canonical: false,
+    })?;
+    let canonical = needs_canonical_encoding(value)
+        .then(|| canonical_fragment(value))
+        .transpose()?;
+    let report = canonical.as_deref().unwrap_or(&stored);
+    let hash = json_digest(&Publication {
+        input,
+        report,
+        template,
+    })?;
+    Ok((stored, hash))
+}
+
 pub(crate) fn read_frozen_report_json(text: &str) -> Result<Value, ReportError> {
     decode_frozen_json(serde_json::from_str::<&RawValue>(text)?, 0)
 }
@@ -213,6 +268,24 @@ pub(crate) fn canonical_fragment(value: &Value) -> Result<Box<RawValue>, ReportE
         value,
         canonical: true,
     })?)
+}
+
+// 逐条排序并编码，任一条失败都不能产出可提交的半份快照。
+pub(crate) struct CanonicalRecords<'a, T>(pub &'a [T]);
+
+impl<T: Serialize> Serialize for CanonicalRecords<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            let value = serde_json::to_value(item).map_err(S::Error::custom)?;
+            seq.serialize_element(&EncodedJson {
+                value: &value,
+                canonical: true,
+            })?;
+        }
+        seq.end()
+    }
 }
 
 /// Match the existing Python canonical JSON contract. Existing snapshots are
@@ -258,9 +331,24 @@ mod tests {
                 frozen_report_json(&decoded).unwrap(),
                 frozen_report_json(&expected).unwrap()
             );
+            let input = "录入\0\"";
+            let template = "模板\r\n\\🙂";
+            let (stored, hash) = super::encode_publication(&decoded, input, template).unwrap();
+            assert_eq!(stored.get(), frozen_report_json(&expected).unwrap());
+            let mut publication = serde_json::json!({"input":input, "template":template});
+            publication["report"] = expected;
+            assert_eq!(hash, super::fingerprint(&publication).unwrap(), "{text}");
         }
         assert!(plain_json(r#"{"temperature":0.2}"#).is_some());
         assert!(plain_json(r#"{"temperature":0.20}"#).is_none());
+    }
+
+    #[test]
+    fn record_encoding_stops_on_an_invalid_map_key() {
+        let good = std::collections::BTreeMap::new();
+        let bad = std::collections::BTreeMap::from([((1, 2), "invalid")]);
+        let records = [good, bad];
+        assert!(serde_json::value::to_raw_value(&super::CanonicalRecords(&records)).is_err());
     }
 
     #[test]

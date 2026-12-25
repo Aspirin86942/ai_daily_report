@@ -21,11 +21,17 @@ fn update_labels<'a>(labels: &mut Vec<&'a str>, row: &'a XlsxRow) {
     }
 }
 
-fn column_label(labels: &[&str], column: usize) -> String {
-    match labels.get(column) {
-        Some(&label) if !label.is_empty() => label.to_owned(),
-        _ => format!("列{}", column + 1),
+fn column_field(labels: &[&str], column: usize, value: &str) -> Option<String> {
+    let label = labels.get(column).copied().unwrap_or_default();
+    // 一个 Unicode 字符最多四字节。超长表头可能被整列共用，先排除绝不可能放下的字段。
+    if label.len() + value.len() > 4 * SUMMARY_CHARS {
+        return None;
     }
+    Some(if label.is_empty() {
+        format!("列{} = {value}；", column + 1)
+    } else {
+        format!("{label} = {value}；")
+    })
 }
 
 fn derived_row(text: String, ranges: Vec<SourceRange>) -> XlsxRow {
@@ -73,15 +79,15 @@ pub(super) fn xlsx_unidentified_numeric_rows(rows: &[XlsxRow]) -> Vec<XlsxRow> {
             if !numeric(value) {
                 continue;
             }
-            let label = column_label(&labels, column);
-            let field = format!("{label} = {value}；");
-            if text.chars().count() + field.chars().count() > SUMMARY_CHARS {
-                if text != prefix {
-                    result.push(derived_row(text, row.ranges.clone()));
-                }
+            let field = column_field(&labels, column, value);
+            let length = field
+                .as_ref()
+                .map_or(SUMMARY_CHARS + 1, |s| s.chars().count());
+            if text != prefix && text.chars().count() + length > SUMMARY_CHARS {
+                result.push(derived_row(text, row.ranges.clone()));
                 text = prefix.clone();
             }
-            if text.chars().count() + field.chars().count() <= SUMMARY_CHARS {
+            if let Some(field) = field.filter(|_| text.chars().count() + length <= SUMMARY_CHARS) {
                 text.push_str(&field);
             }
         }
@@ -293,6 +299,7 @@ fn xlsx_amount_series(header: &[&str], data: &[&XlsxRow], identity_column: usize
 
 fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
     let mut text = format!("读取窗口统计：本表头对应的已读数据行 {} 条。", data.len());
+    let limit = SUMMARY_CHARS - SCOPE.chars().count();
     let mut common = Vec::new();
     let mut differing = Vec::new();
     for (column, value) in data[0].cells.iter().enumerate() {
@@ -300,8 +307,7 @@ fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
             if value.is_empty() {
                 continue;
             }
-            let label = column_label(header, column);
-            common.push(format!("{label} = {value}；"));
+            common.extend(column_field(header, column, value));
         } else {
             differing.push(column);
         }
@@ -314,18 +320,20 @@ fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("、");
-        let label = column_label(header, column);
-        let field = format!("逐行 {label} = {values}；");
-        if text.chars().count() + field.chars().count() <= SUMMARY_CHARS {
-            text.push_str(&field);
-        }
-    }
-    if !common.is_empty() {
-        text.push_str("这些行的共同值：");
-        for field in common {
-            if text.chars().count() + field.chars().count() <= SUMMARY_CHARS {
+        if let Some(field) = column_field(header, column, &values) {
+            let prefix = "逐行 ";
+            if text.chars().count() + prefix.chars().count() + field.chars().count() <= limit {
+                text.push_str(prefix);
                 text.push_str(&field);
             }
+        }
+    }
+    let mut prefix = "这些行的共同值：";
+    for field in common {
+        if text.chars().count() + prefix.chars().count() + field.chars().count() <= limit {
+            text.push_str(prefix);
+            text.push_str(&field);
+            prefix = "";
         }
     }
     text.push_str(SCOPE);

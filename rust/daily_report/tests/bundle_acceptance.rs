@@ -172,9 +172,26 @@ fn standalone_model_service_switch_preserves_config_on_failure() {
     // Model connection switching only needs a readback of sibling tasks. Keep this
     // standalone bundle test reproducible on a host with no registered tasks.
     let wrapper = root.join("isolated-service.ps1");
-    fs::write(&wrapper, r#"param($ServiceScript, $Service, $ConfigDirectory, $Program, [switch]$Apply, [switch]$CheckModel)
+    fs::write(&wrapper, r#"param($ServiceScript, $Service, $ConfigDirectory, $Program, [switch]$Apply, [switch]$CheckModel, $Reader)
+$ErrorActionPreference = 'Stop'
 function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
-& $ServiceScript -Service $Service -ConfigDirectory $ConfigDirectory -Program $Program -Apply:$Apply -CheckModel:$CheckModel
+$path = Join-Path $ConfigDirectory 'settings.windows.yaml'
+if ($Reader) {
+    # Hold a real handle until the first retry, without depending on machine speed.
+    $probe = @{ stream = [IO.File]::OpenRead($path); waits = 0 }
+    function Start-Sleep([int]$Milliseconds) {
+        $probe.waits++
+        if ($probe.waits -gt 3) { throw 'Too many replacement retries' }
+        if ($Reader -eq 'persistent') { return }
+        $probe.stream.Dispose()
+        if ($Reader -eq 'changed') { [IO.File]::WriteAllText($path, '{"external":true}') }
+    }
+}
+try {
+    & $ServiceScript -Service $Service -ConfigDirectory $ConfigDirectory -Program $Program -Apply:$Apply -CheckModel:$CheckModel
+} finally {
+    if ($Reader) { $probe.stream.Dispose() }
+}
 "#).unwrap();
     let invoke = |service: &str, flags: &[&str], key: bool, conflicting_env: bool| {
         let mut command =
@@ -222,13 +239,22 @@ function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
     assert!(String::from_utf8_lossy(&missing_key.stderr).contains("MODEL_CREDENTIAL_MISSING"));
     assert!(!overlay.exists());
     for service in ["openai", "company"] {
-        let result = invoke(service, &["-Apply", "-CheckModel"], true, false);
+        let mut flags = vec!["-Apply", "-CheckModel"];
+        if service == "company" {
+            flags.extend(["-Reader", "transient"]);
+        }
+        let result = invoke(service, &flags, true, false);
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap_or_else(|err| {
+            panic!(
+                "{service}: invalid switch result ({err}), stderr: {}",
+                String::from_utf8_lossy(&result.stderr)
+            )
+        });
         assert_eq!(value["applied"], true);
         assert_eq!(value["model_calls"], 1);
     }
@@ -246,6 +272,37 @@ function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("MODEL_SERVICE_READBACK_MISMATCH"));
     assert_eq!(fs::read(&overlay).unwrap(), saved);
     assert_eq!(server.calls(), 3);
+    // 首次写入后回读冲突，应恢复到没有覆盖文件的状态，复用已验证的连接。
+    let original = root.join("original-overlay.json");
+    fs::rename(&overlay, &original).unwrap();
+    let first = invoke("company", &["-Apply"], true, true);
+    let error = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        !first.status.success() && error.contains("MODEL_SERVICE_READBACK_MISMATCH"),
+        "{error}"
+    );
+    assert!(!overlay.exists());
+    assert_eq!(server.calls(), 3);
+    fs::rename(original, &overlay).unwrap();
+    for (reader, code, expected) in [
+        ("persistent", "MODEL_OVERLAY_WRITE_FAILED", saved.as_slice()),
+        (
+            "changed",
+            "MODEL_OVERLAY_CHANGED_DURING_CHECK",
+            br#"{"external":true}"#.as_slice(),
+        ),
+    ] {
+        let failed = invoke("company", &["-Apply", "-Reader", reader], true, false);
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && error.contains(code), "{error}");
+        assert_eq!(fs::read(&overlay).unwrap(), expected);
+        assert_eq!(server.calls(), 3);
+    }
+    assert!(!fs::read_dir(&config).unwrap().any(|entry| entry
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|s| s == "tmp")));
     fs::write(
         root.join("acceptance.json"),
         json!({"status":"passed","remote_model_calls":0,

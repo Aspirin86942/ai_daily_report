@@ -19,10 +19,16 @@ $report = [ordered]@{
 }
 $json = $report | ConvertTo-Json -Depth 10
 [IO.File]::WriteAllText($out,$json,[Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllText((Join-Path $config 'health-2026-10-27.json'),$json,[Text.UTF8Encoding]::new($false))
+$path = Join-Path $config 'health-2026-10-27.json'
+[IO.File]::WriteAllText($path,$json,[Text.UTF8Encoding]::new($false))
+if ($probe.Hold) {
+    if ($probe.State) { $path = Join-Path $config 'health-notify-state.json' }
+    $probe.Reader = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+}
 exit 0
 '@
 [IO.File]::WriteAllText($stub,$body,$utf8)
+$probe = @{ Hold=$false; State=$false; Reader=$null; Change=$false; Persistent=$false; Waits=0 }
 $global:scanProbeStates = @{'Scan Probe'='Ready';'Scan Probe Health'='Running'}
 function Get-ScheduledTask([string]$TaskName) {
     if ($global:scanProbeStates.ContainsKey($TaskName)) { [pscustomobject]@{ State=$global:scanProbeStates[$TaskName] } }
@@ -44,5 +50,49 @@ Check (@($summary.anomalies) -contains 'TASK_DISABLED:Scan Probe') 'Disabled dai
 $global:scanProbeStates.Remove('Scan Probe')
 $summary = (& $scriptPath -Program $stub -ConfigDirectory $root -NoNotify | Out-String) | ConvertFrom-Json
 Check ($LASTEXITCODE -eq 1) 'Missing daily task must warn'
+
+# A reader without delete sharing keeps the first atomic replacement from succeeding.
+function Start-Sleep([int]$Milliseconds) {
+    if ($null -eq $probe.Reader) {
+        Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+        return
+    }
+    $probe.Waits++
+    if ($probe.Persistent) {
+        if ($probe.Waits -gt 3) { throw 'Replacement exceeded its retry budget' }
+        return
+    }
+    $path = $probe.Reader.Name
+    $probe.Reader.Dispose()
+    $probe.Reader = $null
+    if ($probe.Change) { [IO.File]::WriteAllText($path, '{"newer":true}', $utf8) }
+}
+$probe.Hold = $true
+try {
+    $global:scanProbeStates['Scan Probe'] = 'Disabled'
+    $probe.State = $true
+    $summary = (& $scriptPath -Program $stub -ConfigDirectory $root -NoNotify | Out-String) | ConvertFrom-Json
+    Check ($LASTEXITCODE -eq 1 -and $null -eq $probe.Reader) 'Temporary state lock must not become a notification failure'
+    $probe.State = $false
+    $global:scanProbeStates.Remove('Scan Probe')
+    $summary = (& $scriptPath -Program $stub -ConfigDirectory $root -NoNotify | Out-String) | ConvertFrom-Json
+    Check ($LASTEXITCODE -eq 1 -and $null -eq $probe.Reader) 'Transient reader must release without masking a missing task'
+    $probe.Change = $true
+    $changed = $false
+    try { & $scriptPath -Program $stub -ConfigDirectory $root -NoNotify | Out-Null }
+    catch { if ($_.Exception.Message -ne 'HEALTH_FILE_CHANGED') { throw }; $changed = $true }
+    Check ($changed -and [IO.File]::ReadAllText($summary.health_file, $utf8) -ceq '{"newer":true}') 'Retry must preserve the later file'
+    $probe.Persistent = $true
+    $probe.Waits = 0
+    $denied = $false
+    try { & $scriptPath -Program $stub -ConfigDirectory $root -NoNotify | Out-Null }
+    catch [IO.IOException] { $denied = $true }
+    Check ($denied -and $probe.Waits -eq 3) 'Persistent denial must propagate after three bounded waits'
+    $native = [IO.File]::ReadAllText($summary.health_file, $utf8) | ConvertFrom-Json
+    Check ($native.status -eq 'healthy' -and $native.PSObject.Properties.Name -notcontains 'tasks') 'Persistent denial must keep the native result'
+    Check (@(Get-ChildItem -LiteralPath $root -Filter '*.tmp' -Force).Count -eq 0) 'Replacement leaked a temporary file'
+} finally {
+    if ($null -ne $probe.Reader) { $probe.Reader.Dispose() }
+}
 [ordered]@{status='passed';checks=$checks;production_tasks_changed=0} | ConvertTo-Json
 exit 0

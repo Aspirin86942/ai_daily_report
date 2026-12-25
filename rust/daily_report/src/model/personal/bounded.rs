@@ -54,21 +54,23 @@ impl PublicationRules {
                 .all(|material| self.labels.contains_key(&material.source.source_id))
     }
 
-    pub(super) fn body_chars(&self, items: &[PersonalItem]) -> Result<usize, ReportError> {
-        let env = environment();
-        self.measure(&compile_template(&env, &self.template)?, items)
+    fn measure_with<'a>(
+        &'a self,
+        template: minijinja::Template<'a, 'a>,
+    ) -> impl Fn(&[PersonalItem]) -> Result<usize, ReportError> + 'a {
+        // 同一稿件每次试排使用相同的完整引用表，避免为每个事项重新构造所有标签。
+        let labels =
+            minijinja::Value::from_pairs(self.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        move |items| {
+            bounded_body(&template, items, &labels, &self.evidence_link, false)
+                .map(|body| body.chars().count())
+        }
     }
 
-    fn measure(
-        &self,
-        template: &minijinja::Template<'_, '_>,
-        items: &[PersonalItem],
-    ) -> Result<usize, ReportError> {
-        Ok(
-            bounded_body(template, items, &self.labels, &self.evidence_link, false)?
-                .chars()
-                .count(),
-        )
+    pub(super) fn body_chars(&self, items: &[PersonalItem]) -> Result<usize, ReportError> {
+        let env = environment();
+        let measure = self.measure_with(compile_template(&env, &self.template)?);
+        measure(items)
     }
 
     pub(super) fn fit_items(
@@ -77,7 +79,7 @@ impl PublicationRules {
         priority: impl Fn(&PersonalItem) -> u8,
     ) -> Result<bool, ReportError> {
         let env = environment();
-        let template = compile_template(&env, &self.template)?;
+        let measure = self.measure_with(compile_template(&env, &self.template)?);
         let mut order: Vec<_> = items
             .iter()
             .enumerate()
@@ -91,7 +93,7 @@ impl PublicationRules {
             if skipped.is_some_and(|best| best != rank) {
                 break;
             }
-            let cost = self.measure(&template, std::slice::from_ref(&items[index]))?;
+            let cost = measure(std::slice::from_ref(&items[index]))?;
             if let Some(rest) = remaining.checked_sub(cost) {
                 remaining = rest;
                 keep[index] = true;
@@ -105,7 +107,7 @@ impl PublicationRules {
         }
         let mut keep = keep.into_iter();
         items.retain(|_| keep.next().unwrap());
-        Ok(!items.is_empty() && self.measure(&template, items)? <= self.max_chars)
+        Ok(!items.is_empty() && measure(items)? <= self.max_chars)
     }
 }
 
@@ -146,4 +148,59 @@ fn assertions(text: &str) -> Vec<&str> {
     // Separated repetitions can belong to different conditions.
     assertions.dedup();
     assertions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reports::personal::{StatementKind, SCAN_TEMPLATE_V7};
+
+    #[test]
+    fn many_labels_keep_the_same_body_limit_citations_and_next_step() {
+        let rules = PublicationRules {
+            prompts: PersonalPrompts {
+                summary: "summary".into(),
+                compaction: "compact".into(),
+                body_max_chars: Some(MAX_BODY_CHARS),
+            },
+            template: SCAN_TEMPLATE_V7.into(),
+            evidence_link: "evidence.md".into(),
+            labels: (0..8_000)
+                .map(|i| (format!("src_{i}"), format!("S{i:03}")))
+                .collect(),
+            max_chars: MAX_BODY_CHARS,
+        };
+        let mut items: Vec<_> = (0..450)
+            .map(|i| PersonalItem {
+                kind: if i == 449 {
+                    ItemKind::NextStep
+                } else {
+                    ItemKind::Progress
+                },
+                statement_kind: StatementKind::Observed,
+                title: format!("事项{i}"),
+                text: "应付金额 < 100 元，待复核。".into(),
+                source_ids: vec![format!("src_{}", i % 80)],
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(rules.fit_items(&mut items, |_| 2).unwrap());
+        eprintln!(
+            "fit {} labels: {:?}, kept {}",
+            rules.labels.len(),
+            started.elapsed(),
+            items.len()
+        );
+        assert_eq!(items.len(), 304);
+        for (item, n) in items.iter().zip((0..303).chain([449])) {
+            assert_eq!(item.title, format!("事项{n}"));
+        }
+        assert!(rules.body_chars(&items).unwrap() <= MAX_BODY_CHARS);
+        let mut invalid = items.remove(0);
+        invalid.source_ids = vec!["unknown".into()];
+        assert_eq!(
+            rules.body_chars(&[invalid]).unwrap_err().code,
+            "PERSONAL_REPORT_INVALID"
+        );
+    }
 }

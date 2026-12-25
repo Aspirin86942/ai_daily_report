@@ -182,6 +182,30 @@ fn existing_lock_file_is_reusable_but_an_active_owner_excludes_other_runs() {
 }
 
 #[test]
+fn report_page_size_only_changes_for_new_databases() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reports.sqlite3");
+    let page_size = |store: &Store| -> i64 {
+        store
+            .connection()
+            .unwrap()
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap()
+    };
+    let store = Store::open(&path, now()).unwrap();
+    assert_eq!(page_size(&store), 16_384);
+    // 模拟前一版已经写入的 4 KiB 库。重开时既不迁移，也不能改写已有报告。
+    let db = store.connection().unwrap();
+    db.execute_batch("PRAGMA page_size=4096; VACUUM;").unwrap();
+    db.execute("INSERT INTO daily_reports(date,completed_work,work_summary,next_plan,raw_json) VALUES('2026-10-01','历史','','','{}')", []).unwrap();
+    drop(db);
+    let bytes = fs::read(&path).unwrap();
+    let reopened = Store::open(&path, now()).unwrap();
+    assert_eq!(page_size(&reopened), 4096);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn current_schema_opens_and_unknown_schema_is_rejected_without_alteration() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("reports.sqlite3");

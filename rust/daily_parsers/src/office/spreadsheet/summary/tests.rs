@@ -3,6 +3,32 @@ use crate::contract::SourceRangeUnit;
 use crate::office::spreadsheet::model::is_header_row;
 
 #[test]
+fn long_labels_cannot_overrun_the_summary_or_leave_a_dangling_prefix() {
+    let value = "甲".repeat(445);
+    let row = XlsxRow {
+        text: value.clone(),
+        cells: vec![value],
+        kind: ContentUnitKind::TableRow,
+        ranges: vec![],
+        separator: None,
+    };
+    for label in ["部门", &"部".repeat(32_760)] {
+        let summary = xlsx_rows_summary(&[label], &[&row, &row]);
+        assert!(summary.text.chars().count() <= SUMMARY_CHARS);
+        assert!(summary.text.ends_with(SCOPE));
+        assert!(!summary.text.contains("这些行的共同值："));
+    }
+    let mut row = row;
+    row.cells.push("待办".into());
+    let summary = xlsx_rows_summary(&[&"部".repeat(32_760), "进度"], &[&row, &row]);
+    assert!(summary.text.contains("这些行的共同值：进度 = 待办；"));
+    let remaining = SUMMARY_CHARS - summary.text.chars().count();
+    row.cells[1].push_str(&"📌".repeat(remaining));
+    let exact = xlsx_rows_summary(&[&"部".repeat(32_760), "进度"], &[&row, &row]);
+    assert_eq!(exact.text.chars().count(), SUMMARY_CHARS);
+}
+
+#[test]
 fn amount_series_keeps_each_value_with_its_own_person_months_and_rows() {
     let row = |number, cells: &[&str], kind| XlsxRow {
         text: cells.join(" | "),

@@ -8,17 +8,13 @@ use super::app::{path_text, repair_record, repair_run, App};
 use crate::{
     config::Recovery,
     evidence::{denied_sources, permission_denied},
-    infra::{
-        fs::optional_file_sha256,
-        json::{fingerprint, read_frozen_report_json},
-        locking::ReportLock,
-    },
+    infra::{fs::optional_file_sha256, json::read_frozen_report_json, locking::ReportLock},
     model::{generate, ModelRunner},
     processing_cache::check_deadline,
     publish::{daily_report_path, Publisher},
     reports::data::CoverageGap,
-    snapshots::{SnapshotRef, SnapshotStore},
-    store::{RunRecord, StagedReport},
+    snapshots::SnapshotStore,
+    store::RunRecord,
     types::{ReportOutcome, ReportRequest, ReportSource, RunPhase},
     ReportError,
 };
@@ -26,8 +22,7 @@ use chrono::Utc;
 pub(super) use input::new_input;
 pub(crate) use input::prepare_model_check;
 pub use input::PersonalInput;
-use input::{FrozenPersonalInput, InputFormat};
-use serde_json::json;
+use input::{FrozenPersonalInput, InputFormat, SavedInput};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -174,17 +169,14 @@ fn execute(
             }
         }
         let snapshots = snapshots(app)?;
-        let reference = input.save(&snapshots, kind)?;
+        let saved = input.save(&snapshots, kind)?;
+        let (reference, input) = saved.parts();
         // Commit all approved blocks and their source rows before selecting any model input.
-        app.store.prepare(
+        app.store.prepare_sources(
             id,
-            &reference,
+            reference,
             &input.input_fingerprint,
-            &input
-                .selection
-                .sources()
-                .map(serde_json::to_value)
-                .collect::<Result<Vec<_>, _>>()?,
+            input.selection.sources().map(serde_json::to_value),
             Utc::now(),
         )?;
         check_deadline(deadline)?;
@@ -200,14 +192,7 @@ fn execute(
                 model_calls: 0,
             });
         }
-        finish_frozen(
-            app,
-            id,
-            started,
-            deadline,
-            &snapshots,
-            Some((reference, input)),
-        )
+        finish_frozen(app, id, started, deadline, &snapshots, Some(saved))
     })();
     record_failure(app, id, result)
 }
@@ -257,9 +242,9 @@ fn finish_frozen(
     started: Instant,
     deadline: Instant,
     snapshots: &SnapshotStore,
-    just_saved: Option<(SnapshotRef, PersonalInput)>,
+    just_saved: Option<SavedInput>,
 ) -> Result<ReportOutcome, ReportError> {
-    let (run, input, attachment) = FrozenPersonalInput::load(app, id, snapshots, just_saved)?
+    let (run, mut input, attachment) = FrozenPersonalInput::load(app, id, snapshots, just_saved)?
         .into_report_input(app, snapshots, deadline)?;
     let format = input.format()?;
     let bounded = format == InputFormat::BoundedV7;
@@ -296,7 +281,13 @@ fn finish_frozen(
     } else {
         None
     };
-    let mut report = input.report(root_alias, generated);
+    // v7 已冻结独立附件，后续渲染无需再访问选材。历史版本仍使用原输入回放。
+    let mut report = if attachment.is_some() {
+        let selection = std::mem::take(&mut input.selection);
+        input.build_report(root_alias, selection, generated)
+    } else {
+        input.report(root_alias, generated)
+    };
     if report.items.is_empty() {
         if let Some(current) = app
             .store
@@ -345,7 +336,8 @@ fn finish_frozen(
     }
     let markdown = input.render_with_attachment(&mut report, attachment)?;
     check_deadline(started + Recovery::PERSONAL_APP_BUDGET)?;
-    let value = serde_json::to_value(&report)?;
+    let date = report.date.clone();
+    let quality = report.quality.clone();
     let now = Utc::now();
     let (output_path, action, markdown) = if run.run_kind == "preview" {
         let preview = if bounded {
@@ -353,15 +345,22 @@ fn finish_frozen(
         } else {
             report.render_preview(&input.template)?
         };
-        app.store.finish_preview(id, &value, &markdown, now)?;
+        app.store
+            .finish_preview(id, &serde_json::to_value(&report)?, &markdown, now)?;
         (None, "preview", preview)
     } else {
+        drop(input.plan);
         let publisher = Publisher::new(&app.config.paths.reports_dir, &app.store)?;
-        let path = publisher.output_path(&report.date)?;
-        app.store.stage_report(id,&StagedReport {
-            report:&value,markdown:&markdown,output_path:&path_text(&path)?,
-            publication_fingerprint:&fingerprint(&json!({"input":input.input_fingerprint,"report":value,"template":input.template}))?,
-        },now)?;
+        let path = publisher.output_path(&date)?;
+        app.store.stage_personal(
+            id,
+            &report,
+            &markdown,
+            &path_text(&path)?,
+            (&input.input_fingerprint, &input.template),
+            now,
+        )?;
+        drop(report);
         (
             Some(publisher.publish_with_config(id, now, &app.config)?),
             "published",
@@ -376,8 +375,8 @@ fn finish_frozen(
     )?;
     Ok(ReportOutcome {
         run_id: id.into(),
-        target_date: report.date,
-        quality: report.quality,
+        target_date: date,
+        quality,
         markdown,
         output_path,
         action: action.into(),
