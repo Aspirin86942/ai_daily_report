@@ -17,13 +17,13 @@ use std::hash::Hash;
 
 pub use crate::types::{MAX_FILE_CHARS, MAX_USER_CHARS};
 pub const MAX_INPUT_CHARS: usize = MAX_FILE_CHARS + MAX_USER_CHARS;
-pub const MAX_BODY_CHARS: usize = 1_500;
+pub const MAX_BODY_CHARS: usize = 20_000;
 pub const MAX_ITEMS: usize = 10;
 // Historical v5 reports retain their original validation limits.
 pub const MAX_SUMMARY_CHARS: usize = 600;
 pub const MAX_SUMMARY_ITEMS: usize = 5;
 /// New personal plans keep at most five items while allowing the documented body bound.
-pub const MAX_SUMMARY_CHARS_EXTENDED: usize = MAX_BODY_CHARS;
+pub const MAX_SUMMARY_CHARS_EXTENDED: usize = 1_500;
 /// 旧版报告需要沿用当时的裁剪边界，以便重放原始发布字节。
 pub const HISTORICAL_REPORT_BYTES: usize = 1_000_000;
 /// 当前正文和独立依据附件合计的 UTF-8 字节上限。
@@ -503,7 +503,8 @@ impl PersonalReport {
             || utc(&self.generated_at).is_none()
             || !matches!(self.quality.as_str(), "complete" | "partial" | "no_changes")
             || self.schema_version == 5
-                && (self.items.len() > MAX_ITEMS || body_chars(&self.items) > MAX_BODY_CHARS)
+                && (self.items.len() > MAX_ITEMS
+                    || body_chars(&self.items) > MAX_SUMMARY_CHARS_EXTENDED)
             || self.user_notes.chars().count() > MAX_USER_CHARS
         {
             return Err(invalid("日报日期、格式或篇幅无效"));

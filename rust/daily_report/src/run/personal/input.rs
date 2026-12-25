@@ -217,13 +217,20 @@ impl PersonalInput {
                     Some(attachment) => attachment,
                     None => self.bounded_attachment(&report.root_alias)?,
                 });
-                report.render_bounded_output(&self.template, false)
+                report.render_bounded_output(&self.template, false, self.body_limit()?)
             }
             InputFormat::DetailedV6 => report.render_detailed_output(&self.template),
             InputFormat::LegacyV5 => {
                 render_legacy_output(report, &self.template, &self.selection, self.plan.as_ref())
             }
         }
+    }
+
+    pub(super) fn body_limit(&self) -> Result<usize, ReportError> {
+        self.prompts
+            .as_ref()
+            .and_then(PersonalPrompts::body_limit)
+            .ok_or_else(|| snapshot_mismatch("冻结输入的正文上限无效"))
     }
 
     pub(super) fn bounded_attachment(
@@ -235,7 +242,7 @@ impl PersonalInput {
             .as_ref()
             .and_then(|plan| plan.target["publication"]["evidence_link"].as_str());
         PersonalReport::from_selection(&self.context, root_alias, &self.selection)
-            .prepare_bounded_attachment(&self.template, link)
+            .prepare_bounded_attachment(self.body_limit()?, &self.template, link)
     }
 
     fn publication_rules(
@@ -250,7 +257,7 @@ impl PersonalInput {
             template: self.template.clone(),
             evidence_link: attachment.link(&self.context.target_date.to_string()),
             labels: material_labels(self.selection.sources()),
-            max_chars: MAX_BODY_CHARS,
+            max_chars: self.body_limit()?,
         })
     }
 
@@ -321,6 +328,7 @@ pub(in crate::run) fn new_input(
         prompts: Some(PersonalPrompts {
             summary: read_template(config_dir, DAILY_PROMPT)?,
             compaction: read_template(config_dir, DAILY_COMPACT_PROMPT)?,
+            body_max_chars: Some(MAX_BODY_CHARS),
         }),
         input_fingerprint: String::new(),
         recovery_fingerprint: app.fingerprint(true)?,
@@ -481,6 +489,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn bounded_body_limit_is_frozen_and_legacy_prompt_bytes_are_unchanged() {
+        let legacy = json!({"summary":"summary","compaction":"compact"});
+        let mut prompts: PersonalPrompts = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(prompts.body_limit(), Some(1_500));
+        assert_eq!(serde_json::to_value(&prompts).unwrap(), legacy);
+        prompts.body_max_chars = Some(20_000);
+        assert_eq!(prompts.body_limit(), Some(20_000));
+        prompts.body_max_chars = Some(20_001);
+        assert_eq!(prompts.body_limit(), None);
+    }
+
+    #[test]
     fn snapshot_bytes_match_the_original_envelope_before_and_after_planning() {
         let mut input: PersonalInput = serde_json::from_str(include_str!(
             "../../../tests/fixtures/retired/input-v5.json"
@@ -497,6 +517,7 @@ mod tests {
             input.prompts = (version == 7).then(|| PersonalPrompts {
                 summary: "summary\n".into(),
                 compaction: "compact".into(),
+                body_max_chars: None,
             });
             input.plan = None;
             for planned in [false, true] {

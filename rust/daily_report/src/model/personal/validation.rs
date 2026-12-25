@@ -5,7 +5,7 @@ use super::{
 };
 use crate::reports::personal::{
     body_chars, source_map, validate_item_sources, ItemKind, PersonalItem, Selection,
-    StatementKind, MAX_BODY_CHARS, MAX_ITEMS, MAX_OVERVIEW_CHARS, MAX_SUMMARY_CHARS,
+    StatementKind, MAX_ITEMS, MAX_OVERVIEW_CHARS, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED,
     MAX_SUMMARY_ITEMS, SCAN_TEMPLATE_V7,
 };
 use crate::{
@@ -101,7 +101,7 @@ impl FrozenStep<'_> {
                 ReportError::new(
                     "PERSONAL_REPORT_BODY_TOO_LONG",
                     format!(
-                        "精简未能形成 1,500 字以内的完整事项和下一步（{}）",
+                        "精简未能形成 {cap} 字以内的完整事项和下一步（{}）",
                         error.code
                     ),
                 )
@@ -260,7 +260,7 @@ fn apply_legacy_limits(
             compaction_cap.unwrap_or(MAX_SUMMARY_CHARS),
         )
     } else {
-        (MAX_ITEMS, MAX_BODY_CHARS)
+        (MAX_ITEMS, MAX_SUMMARY_CHARS_EXTENDED)
     };
     if limited && *limits != json!({"max_chars":max_chars,"max_items":max_items})
         || compaction_cap.is_some() && items.len() > max_items
@@ -302,13 +302,14 @@ fn validate_compaction(
     {
         return Err(invalid());
     }
-    if step.measure(items)? > step.cap().ok_or_else(invalid)? {
+    let cap = step.cap().ok_or_else(invalid)?;
+    if step.measure(items)? > cap {
         return Err(if legacy {
             invalid()
         } else {
             ReportError::new(
                 "MODEL_COMPACTION_TOO_LONG",
-                "精简后的正文超过 1,500 个 Unicode 字符",
+                format!("精简后的正文超过 {cap} 个 Unicode 字符"),
             )
         });
     }
@@ -346,6 +347,7 @@ mod tests {
             prompts: bounded::PersonalPrompts {
                 summary: "s".into(),
                 compaction: "c".into(),
+                body_max_chars: None,
             },
             labels: ids
                 .iter()

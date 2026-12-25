@@ -110,19 +110,21 @@ fn repeated_gap_messages_merge_without_losing_their_source_locations() {
 
 #[test]
 fn extended_limits_preserve_legacy_reports_and_preview_has_local_evidence() {
-    use ai_daily_report::reports::personal::{body_chars, MAX_BODY_CHARS};
+    use ai_daily_report::reports::personal::{body_chars, MAX_SUMMARY_CHARS_EXTENDED};
     let mut report = sample();
     report.items[0].text = "中🦀".repeat(290);
     report.evidence_attachment = report.render_attachment(TEMPLATE).unwrap();
-    assert!(body_chars(&report.items) <= MAX_BODY_CHARS);
+    assert!(body_chars(&report.items) <= MAX_SUMMARY_CHARS_EXTENDED);
     report.validate().unwrap();
     let preview = report.render_preview(TEMPLATE).unwrap();
     assert!(preview.contains("[查看依据](#item-1)"));
     assert!(preview.contains("id=\"item-1\""));
     assert!(preview.contains("## 用户补充原文"));
     assert!(!preview.contains("attachments/"));
-    report.items[0].text.push_str(&"字".repeat(MAX_BODY_CHARS));
-    assert!(body_chars(&report.items) > MAX_BODY_CHARS);
+    report.items[0]
+        .text
+        .push_str(&"字".repeat(MAX_SUMMARY_CHARS_EXTENDED));
+    assert!(body_chars(&report.items) > MAX_SUMMARY_CHARS_EXTENDED);
     assert!(report.validate().is_err());
     report.evidence_attachment = None;
     report.items[0].text = "中🦀".repeat(290);

@@ -21,13 +21,13 @@
       "model_id": "bochu/deepseek-flash",
       "base_url": "http://127.0.0.1:3425/v1",
       "temperature": 0.2,
-      "max_tokens": 8192,
+      "max_tokens": 393216,
       "response_format": "json_object",
       "thinking_mode": "disabled",
       "thinking_parameter_location": "extra_body",
       "reasoning_effort": null,
       "context_window_tokens": 1000000,
-      "verified_max_output_tokens": 8192
+      "verified_max_output_tokens": 393216
     },
     "proxy": { "http_proxy": "", "https_proxy": "" }
   },

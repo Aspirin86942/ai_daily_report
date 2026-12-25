@@ -830,7 +830,7 @@ fn oversized_summaries_compact_complete_items_and_validate_all_sources() {
             serde_json::from_str(run.report_json.as_deref().unwrap()).unwrap();
         assert!(
             ai_daily_report::reports::personal::body_chars(&report.items)
-                <= ai_daily_report::reports::personal::MAX_BODY_CHARS
+                <= ai_daily_report::reports::personal::MAX_SUMMARY_CHARS_EXTENDED
         );
         assert!(report.items.len() <= 5);
         assert_eq!(report.items.len(), kept);
@@ -943,7 +943,7 @@ fn thousand_five_hundred_boundary_compacts_all_items_and_reuses_both_audited_cal
         assert!(report.items[3].text.contains("待确认"));
         assert!(
             ai_daily_report::reports::personal::body_chars(&report.items)
-                <= ai_daily_report::reports::personal::MAX_BODY_CHARS
+                <= ai_daily_report::reports::personal::MAX_SUMMARY_CHARS_EXTENDED
         );
         assert!(report.gaps.is_empty());
         assert_eq!(report.quality, "complete");
@@ -1019,7 +1019,7 @@ fn failed_compaction_preserves_next_steps_and_audits_bounded_fallback() {
             serde_json::from_str(run.report_json.as_deref().unwrap()).unwrap();
         assert!(
             ai_daily_report::reports::personal::body_chars(&report.items)
-                <= ai_daily_report::reports::personal::MAX_BODY_CHARS,
+                <= ai_daily_report::reports::personal::MAX_SUMMARY_CHARS_EXTENDED,
             "{behavior}"
         );
         assert_eq!(

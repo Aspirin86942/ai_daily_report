@@ -153,13 +153,13 @@ fn saved_report(app: &App, id: &str) -> PersonalReport {
 
 #[test]
 fn final_markdown_counts_chinese_emoji_links_and_newlines() {
-    for (size, provider) in [(1499, "deepseek"), (1500, "openai"), (1501, "openai")] {
+    for (size, provider) in [(19_999, "deepseek"), (20_000, "openai"), (20_001, "openai")] {
         let dir = tempfile::tempdir().unwrap();
         let mut request = request();
-        request.scheduled = size == 1499;
+        request.scheduled = size == 19_999;
         let (draft, short) = exact_draft(request.context.target_date, size);
         let mut replies = vec![Some(envelope(vec![item(&draft)]))];
-        if size > 1500 {
+        if size > 20_000 {
             let mut compact = item(&short);
             compact["item_id"] = json!(1);
             replies.push(Some(envelope(vec![compact])));
@@ -172,8 +172,8 @@ fn final_markdown_counts_chinese_emoji_links_and_newlines() {
         assert_eq!(outcome.model_calls, requests.len() as u64);
         assert!(published_body(&outcome.markdown)
             .contains("金额从 100 元变为 120 元，仍待批准，未生效。"));
-        assert!(published_body(&outcome.markdown).chars().count() <= 1500);
-        if size <= 1500 {
+        assert!(published_body(&outcome.markdown).chars().count() <= 20_000);
+        if size <= 20_000 {
             assert_eq!(published_body(&outcome.markdown).chars().count(), size);
             assert_eq!(requests.len(), 1);
         } else {
@@ -181,8 +181,8 @@ fn final_markdown_counts_chinese_emoji_links_and_newlines() {
             let compact: Value =
                 serde_json::from_str(requests[1].1["messages"][1]["content"].as_str().unwrap())
                     .unwrap();
-            assert_eq!(compact["draft_chars"], 1501);
-            assert_eq!(compact["max_chars"], 1500);
+            assert_eq!(compact["draft_chars"], 20_001);
+            assert_eq!(compact["max_chars"], 20_000);
             assert_eq!(
                 app.store.calls(&outcome.run_id).unwrap()[1]["status"],
                 "succeeded"
@@ -262,7 +262,7 @@ fn compaction_with_changed_facts_keeps_complete_next_step_and_original_evidence(
     let mut next = item(NEXT);
     next["kind"] = json!("next_step");
     next["title"] = json!("跟进审批");
-    let draft = envelope(vec![item(&FACT.repeat(90)), next.clone()]);
+    let draft = envelope(vec![item(&FACT.repeat(1000)), next.clone()]);
     let mut changed = item("金额从 100 元变为 140 元，已经批准并生效。");
     changed["item_id"] = json!(1);
     next["item_id"] = json!(2);
@@ -315,7 +315,7 @@ fn interrupted_http_call_is_counted_and_the_same_frozen_step_is_not_sent_again()
 #[test]
 fn failed_compaction_with_only_overlong_next_step_preserves_current_publication() {
     let dir = tempfile::tempdir().unwrap();
-    let mut next = item(&NEXT.repeat(100));
+    let mut next = item(&NEXT.repeat(1500));
     next["kind"] = json!("next_step");
     let (url, server) = loopback(vec![
         Some(envelope(vec![item(FACT)])),
@@ -427,7 +427,7 @@ fn selected_template_override_bytes_and_request_survive_recovery() {
     plan.output_capacity_bytes = 1_000_001;
     assert!(plan.validate(&app.config.llm).is_err());
     assert_eq!(input["plan"]["target"]["summary_prompt_version"], 9);
-    assert_eq!(input["plan"]["target"]["publication"]["max_chars"], 1500);
+    assert_eq!(input["plan"]["target"]["publication"]["max_chars"], 20_000);
     assert_eq!(input["template"], render);
     assert_eq!(input["prompts"]["summary"], prompt);
     assert!(!input["prompts"]["compaction"].as_str().unwrap().is_empty());
@@ -481,7 +481,7 @@ fn write_daily_work_file(work_dir: &Path, name: &str, content: &str) {
 }
 
 #[test]
-fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
+fn compaction_prunes_redundant_source_ids_to_fit_20_000_char_limit() {
     let dir = tempfile::tempdir().unwrap();
     let (url, server) = dynamic_loopback(2, |step, payload| {
         let content: Value =
@@ -499,7 +499,7 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
             Some(envelope(vec![
                 json!({
                     "title": "专项核查进展",
-                    "text": "完成 14 份底稿核对，核心结论一致。",
+                    "text": format!("完成 14 份底稿核对，核心结论一致。{}", "核".repeat(18_900)),
                     "kind": "progress",
                     "statement_kind": "observed",
                     "source_ids": &file_ids[..7],
@@ -513,8 +513,8 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
                 }),
             ]))
         } else {
-            assert!(content["draft_chars"].as_u64().unwrap() > 1500);
-            assert_eq!(content["max_chars"], 1500);
+            assert!(content["draft_chars"].as_u64().unwrap() > 20_000);
+            assert_eq!(content["max_chars"], 20_000);
             let mut items = content["draft_items"].as_array().unwrap().clone();
             let first_ids = items[0]["source_ids"].as_array().unwrap().clone();
             let second_ids = items[1]["source_ids"].as_array().unwrap().clone();
@@ -535,7 +535,7 @@ fn compaction_prunes_redundant_source_ids_to_fit_1500_char_limit() {
     let outcome = run_daily(request(), &app).unwrap();
     assert_eq!(server.join().unwrap().len(), 2);
     assert_eq!(outcome.model_calls, 2);
-    assert!(published_body(&outcome.markdown).chars().count() <= 1500);
+    assert!(published_body(&outcome.markdown).chars().count() <= 20_000);
     let saved = saved_report(&app, &outcome.run_id);
     assert_eq!(saved.items.len(), 2);
     assert!(
@@ -573,7 +573,7 @@ fn compaction_rejects_reordered_or_added_source_ids() {
                 Some(envelope(vec![
                     json!({
                         "title": TITLE,
-                        "text": FACT.repeat(60),
+                        "text": FACT.repeat(1000),
                         "kind": "progress",
                         "statement_kind": "observed",
                         "source_ids": [file_ids[0].clone(), file_ids[1].clone()],

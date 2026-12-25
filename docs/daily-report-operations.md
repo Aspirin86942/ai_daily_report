@@ -48,7 +48,11 @@ OpenAI 密钥使用项目根目录现有 `.env` 中的 `OPENAI_API_KEY`，或 `c
 
 使用 `magpie` 时，`llm.local_magpie` 必须为 `true`，服务地址限定为 `http://127.0.0.1:3425/v1`，示例模型为 `bochu/deepseek-flash`。Magpie 管理上游认证。程序不向它转发服务商密钥，也不经其他代理。工作材料仍会由 Magpie 路由到上游模型。
 
-新定时日报扫描前会读取 `/v1/models`，检查模型 ID 和 `/v1/chat/completions` 支持情况。若服务不可用、列表无效或模型缺失，程序会记录错误并停止，不会自动切换网关。请确保 Magpie 在运行时已启动。模型列表检查不代表上游可用，安装前仍需通过虚构样例自检。`doctor --strict` 与 `daily --dry-run` 保持离线。
+新定时日报扫描前会读取 `/v1/models`，检查模型 ID 和 `/v1/chat/completions` 支持情况。若服务不可用、列表无效或模型缺失，程序会记录错误并停止，不会自动切换网关。请确保 Magpie 在运行时已启动。模型列表检查不代表上游可用，安装前仍需通过虚构样例自检。
+
+Magpie 示例将单次模型输出上限设为 393,216 Token。按 1,000,000 Token 上下文及 1,024 的安全预留计算，程序的保守请求容量最多为 605,760 个 UTF-8 字节，仍受配置的请求字节数限制。模型输出额度和发布正文长度分别校验。旧的冻结输入未记录正文额度时继续按原上限 1,500 字渲染并预留附件空间。
+
+`doctor --strict` 与 `daily --dry-run` 保持离线。
 
 当前 OpenAI 连接地址为 `http://127.0.0.1:3425/v1`，模型为 Magpie 提供的 `openai/gpt-6.1-terra`，使用 `reasoning_effort: none` 和 `max_completion_tokens`。公司网关保持原有 DeepSeek 请求参数。模型参数依据 [GPT-6 官方说明](https://developers.openai.com/api/docs/guides/latest-model)与 [Chat Completions 参数说明](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)，具体路由以 Magpie 的模型列表和接口实测为准。旧冻结请求继续按保存时的格式校验和恢复。
 
@@ -56,7 +60,7 @@ OpenAI 密钥使用项目根目录现有 `.env` 中的 `OPENAI_API_KEY`，或 `c
 
 ## 短正文与完整依据
 
-新日报正文最多 1,500 个 Unicode 字符，计入正文内的标点、换行和引用。初稿超限时才进入单独记账的精简步骤。无法形成有效正文时，保留原发布和冻结记录。
+新日报正文最多 20,000 个 Unicode 字符，计入正文内的标点、换行和引用。初稿超限时才进入单独记账的精简步骤。无法形成有效正文时，保留原发布和冻结记录。
 
 附件保留每个采纳材料块的原文和位置，标明未覆盖范围。正文和附件按实际 UTF-8 字节合计最多 10,000,000 字节。数据库先保存可恢复的内容和哈希，再依次发布附件、正文，最后更新当前报告指针。
 

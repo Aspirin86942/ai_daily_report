@@ -64,6 +64,14 @@ fn magpie_is_opt_in_local_only_and_never_inherits_provider_credentials() {
     let mut config = load(&env).unwrap();
     config.pdf_worker_path = worker_path::pdf_worker();
     assert!(config.api_key().is_empty());
+    config.llm.max_tokens = 393_216;
+    config.llm.verified_max_output_tokens = Some(393_216);
+    config.llm.context_window_tokens = Some(1_000_000);
+    config.llm.max_request_utf8_bytes = 1_600_000;
+    assert_eq!(
+        ai_daily_report::model::plan::request_limit(&config.llm, 393_216).unwrap(),
+        605_760
+    );
     let plan = operations::task_plan_kind(&config, "S-1-5-21-123", now(), "daily").unwrap();
     assert_eq!(plan["llm"]["local_magpie"], true);
     assert_eq!(plan["credential_present"], false);
@@ -117,7 +125,7 @@ impl ModelTransport for Network {
             .starts_with(ai_daily_report::model::personal::SCAN_PROMPT_V9));
         let input: Value =
             serde_json::from_str(value["messages"][1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(input["max_chars"], 1500);
+        assert_eq!(input["max_chars"], 20_000);
         assert_eq!(input["sources"][0]["source_id"], "user_input");
         assert!(input["sources"][0]["text"]
             .as_str()
@@ -376,7 +384,10 @@ fn explicit_model_probe_is_audited_and_task_plan_requires_current_config_success
     .unwrap();
     assert_eq!(snapshot["plan"]["version"], 8);
     assert_eq!(snapshot["plan"]["target"]["summary_prompt_version"], 9);
-    assert_eq!(snapshot["plan"]["target"]["publication"]["max_chars"], 1500);
+    assert_eq!(
+        snapshot["plan"]["target"]["publication"]["max_chars"],
+        20_000
+    );
     let calls = app.store.calls(result["run_id"].as_str().unwrap()).unwrap();
     assert_eq!(calls[0]["status"], "succeeded");
     assert_eq!(

@@ -349,7 +349,7 @@ fn finish_frozen(
     let now = Utc::now();
     let (output_path, action, markdown) = if run.run_kind == "preview" {
         let preview = if bounded {
-            report.render_bounded_output(&input.template, true)?
+            report.render_bounded_output(&input.template, true, input.body_limit()?)?
         } else {
             report.render_preview(&input.template)?
         };

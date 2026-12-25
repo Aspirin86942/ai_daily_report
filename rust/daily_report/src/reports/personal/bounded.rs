@@ -1,8 +1,7 @@
 use super::material::{MaterialRenderer, MaterialView};
 use super::types::{
     compile_template, fragment, invalid, literal_search, material_labels, too_large,
-    validate_attachment_link, EvidenceAttachment, PersonalItem, PersonalReport, MAX_BODY_CHARS,
-    MAX_REPORT_BYTES,
+    validate_attachment_link, EvidenceAttachment, PersonalItem, PersonalReport, MAX_REPORT_BYTES,
 };
 use crate::{reports::template, ReportError};
 use minijinja::{context, Template};
@@ -44,11 +43,12 @@ pub(crate) fn bounded_body(
 impl PersonalReport {
     pub(crate) fn prepare_bounded_attachment(
         &self,
+        body_limit: usize,
         template: &str,
         frozen_link: Option<&str>,
     ) -> Result<EvidenceAttachment, ReportError> {
         self.validate_content()?;
-        let current = self.render_bounded_attachment(template, true);
+        let current = self.render_bounded_attachment(body_limit, template, true);
         let Some(expected) = frozen_link else {
             return current;
         };
@@ -58,7 +58,7 @@ impl PersonalReport {
         {
             return current;
         }
-        let historical = self.render_bounded_attachment(template, false)?;
+        let historical = self.render_bounded_attachment(body_limit, template, false)?;
         if historical.link(&self.date) != expected {
             return Err(ReportError::new(
                 "SNAPSHOT_CONTEXT_MISMATCH",
@@ -70,6 +70,7 @@ impl PersonalReport {
 
     fn render_bounded_attachment(
         &self,
+        body_limit: usize,
         template: &str,
         exact_columns: bool,
     ) -> Result<EvidenceAttachment, ReportError> {
@@ -88,7 +89,7 @@ impl PersonalReport {
             return Err(invalid("依据模板缺少附件入口锚点"));
         }
         // UTF-8 uses up to four bytes per Unicode scalar in the final body.
-        check_attachment_budget(markdown.len(), 0)?;
+        check_attachment_budget(body_limit, markdown.len(), 0)?;
         let labels = material_labels(&self.sources);
         let mut materials = MaterialRenderer::new(
             self,
@@ -99,22 +100,28 @@ impl PersonalReport {
         );
         for source in &self.sources {
             let block = materials.render(&render, source, &labels[&source.source_id])?;
-            check_attachment_budget(markdown.len() + 1 + block.len(), 0).map_err(|_| {
-                ReportError::new(
-                    "PERSONAL_REPORT_TOO_LARGE",
-                    format!(
-                        "计入正文预留后超过 {MAX_REPORT_BYTES} 字节，超限材料为 {}（{}）",
-                        source.relative_path.as_deref().unwrap_or("用户补充"),
-                        labels[&source.source_id]
-                    ),
-                )
-            })?;
+            check_attachment_budget(body_limit, markdown.len() + 1 + block.len(), 0).map_err(
+                |_| {
+                    ReportError::new(
+                        "PERSONAL_REPORT_TOO_LARGE",
+                        format!(
+                            "计入正文预留后超过 {MAX_REPORT_BYTES} 字节，超限材料为 {}（{}）",
+                            source.relative_path.as_deref().unwrap_or("用户补充"),
+                            labels[&source.source_id]
+                        ),
+                    )
+                },
+            )?;
             markdown.push('\n');
             markdown.push_str(&block);
         }
         let attachment = EvidenceAttachment::new(markdown);
         let (header, entry) = self.bounded_wrappers(&render, &attachment.link(&self.date))?;
-        check_attachment_budget(attachment.markdown.len(), header.len() + entry.len())?;
+        check_attachment_budget(
+            body_limit,
+            attachment.markdown.len(),
+            header.len() + entry.len(),
+        )?;
         attachment.validate()?;
         Ok(attachment)
     }
@@ -123,6 +130,7 @@ impl PersonalReport {
         &self,
         template: &str,
         preview: bool,
+        body_limit: usize,
     ) -> Result<String, ReportError> {
         let attachment = self
             .evidence_attachment
@@ -144,10 +152,10 @@ impl PersonalReport {
             &link,
             self.quality == "no_changes",
         )?;
-        if body.chars().count() > MAX_BODY_CHARS {
+        if body.chars().count() > body_limit {
             return Err(ReportError::new(
                 "PERSONAL_REPORT_BODY_TOO_LONG",
-                "正文超过 1,500 个 Unicode 字符",
+                format!("正文超过 {body_limit} 个 Unicode 字符"),
             ));
         }
         let mut output = format!("{header}\n{body}\n{entry}");
@@ -179,8 +187,12 @@ impl PersonalReport {
     }
 }
 
-fn check_attachment_budget(attachment: usize, wrappers: usize) -> Result<(), ReportError> {
-    if attachment + wrappers + 2 + 4 * MAX_BODY_CHARS > MAX_REPORT_BYTES {
+fn check_attachment_budget(
+    body_limit: usize,
+    attachment: usize,
+    wrappers: usize,
+) -> Result<(), ReportError> {
+    if attachment + wrappers + 2 + 4 * body_limit > MAX_REPORT_BYTES {
         return Err(too_large());
     }
     Ok(())
@@ -305,7 +317,7 @@ mod tests {
         assert_eq!(json!(restored), frozen);
         let report = PersonalReport::from_selection(&ctx, "work", &restored);
         let text = report
-            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+            .prepare_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, None)
             .unwrap()
             .markdown;
         assert!(text.contains("第 8 行，第 2–3 列"));
@@ -324,15 +336,19 @@ mod tests {
             report.date
         );
         let bounded = report
-            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, Some(&historical))
+            .prepare_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, Some(&historical))
             .unwrap();
         let current = report
-            .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+            .prepare_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, None)
             .unwrap();
         assert_ne!(bounded.sha256, current.sha256);
         assert_eq!(
             report
-                .prepare_bounded_attachment(SCAN_TEMPLATE_V7, Some(&current.link(&report.date)))
+                .prepare_bounded_attachment(
+                    MAX_BODY_CHARS,
+                    SCAN_TEMPLATE_V7,
+                    Some(&current.link(&report.date))
+                )
                 .unwrap()
                 .markdown,
             current.markdown
@@ -340,6 +356,7 @@ mod tests {
         assert_eq!(
             report
                 .prepare_bounded_attachment(
+                    MAX_BODY_CHARS,
                     SCAN_TEMPLATE_V7,
                     Some(&super::EvidenceAttachment::placeholder_link(&report.date))
                 )
@@ -365,16 +382,20 @@ mod tests {
     fn historical_custom_template_may_only_render_the_frozen_range_count() {
         let (report, _) = test_report(3, 2);
         let template = format!("{{% if section != 'material' or omitted|length <= 1 %}}{SCAN_TEMPLATE_V7}{{% endif %}}");
-        let old = report.render_bounded_attachment(&template, false).unwrap();
-        assert!(report.prepare_bounded_attachment(&template, None).is_err());
+        let old = report
+            .render_bounded_attachment(MAX_BODY_CHARS, &template, false)
+            .unwrap();
+        assert!(report
+            .prepare_bounded_attachment(MAX_BODY_CHARS, &template, None)
+            .is_err());
         let restored = report
-            .prepare_bounded_attachment(&template, Some(&old.link(&report.date)))
+            .prepare_bounded_attachment(MAX_BODY_CHARS, &template, Some(&old.link(&report.date)))
             .unwrap();
         assert_eq!(old.markdown, restored.markdown);
         let wrong = super::EvidenceAttachment::placeholder_link(&report.date);
         assert_eq!(
             report
-                .prepare_bounded_attachment(&template, Some(&wrong))
+                .prepare_bounded_attachment(MAX_BODY_CHARS, &template, Some(&wrong))
                 .unwrap_err()
                 .code,
             "SNAPSHOT_CONTEXT_MISMATCH"
@@ -386,9 +407,9 @@ mod tests {
         assert_eq!(MAX_REPORT_BYTES, 10_000_000);
         let wrappers = 104;
         let remaining = MAX_REPORT_BYTES - wrappers - 2 - 4 * MAX_BODY_CHARS;
-        assert!(check_attachment_budget(remaining, wrappers).is_ok());
+        assert!(check_attachment_budget(MAX_BODY_CHARS, remaining, wrappers).is_ok());
         assert_eq!(
-            check_attachment_budget(remaining + 1, wrappers)
+            check_attachment_budget(MAX_BODY_CHARS, remaining + 1, wrappers)
                 .unwrap_err()
                 .code,
             "PERSONAL_REPORT_TOO_LARGE"
@@ -399,7 +420,7 @@ mod tests {
     fn bounded_attachment_deduplicates_repeated_context_and_coalesces_omitted_ranges() {
         let (report, header) = test_report(300, 500);
         let attachment = report
-            .render_bounded_attachment(SCAN_TEMPLATE_V7, false)
+            .render_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, false)
             .unwrap();
         assert!(attachment.markdown.len() < MAX_REPORT_BYTES);
         let full_header = format!(
@@ -433,7 +454,7 @@ mod tests {
             "<a id=\"{{ part.anchor }}\"></a>\n<pre><code>{{ part.text | source_verbatim }}</code></pre>\n",
         );
         let legacy = small
-            .prepare_bounded_attachment(&legacy_template, None)
+            .prepare_bounded_attachment(MAX_BODY_CHARS, &legacy_template, None)
             .unwrap();
         assert_eq!(legacy.markdown.matches(&full_header).count(), 2);
         assert!(!legacy.markdown.contains("[查看相同原文]"));
@@ -528,7 +549,7 @@ mod tests {
         c.label = Some("甲".into());
         report.sources[0].coverage_limits["evidence_audit"]["omitted_ranges"] = json!([a, b, c]);
         let attachment = report
-            .render_bounded_attachment(SCAN_TEMPLATE_V7, false)
+            .render_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, false)
             .unwrap();
         assert!(
             attachment
@@ -549,7 +570,7 @@ mod tests {
             json!(0);
         assert_eq!(
             report
-                .prepare_bounded_attachment(SCAN_TEMPLATE_V7, None)
+                .prepare_bounded_attachment(MAX_BODY_CHARS, SCAN_TEMPLATE_V7, None)
                 .unwrap_err()
                 .message,
             "未覆盖范围位置无效"

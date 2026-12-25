@@ -3,7 +3,7 @@ use crate::{
         environment,
         personal::{
             bounded_body, compile_template, EvidenceAttachment, ItemKind, PersonalItem, Selection,
-            MAX_BODY_CHARS,
+            MAX_BODY_CHARS, MAX_SUMMARY_CHARS_EXTENDED,
         },
     },
     ReportError,
@@ -16,6 +16,19 @@ use std::collections::BTreeMap;
 pub(crate) struct PersonalPrompts {
     pub summary: String,
     pub compaction: String,
+    // 旧 v7 输入与 v8 计划不包含此字段，回放时必须仍按 1,500 字渲染并预留附件空间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_max_chars: Option<usize>,
+}
+
+impl PersonalPrompts {
+    pub(crate) fn body_limit(&self) -> Option<usize> {
+        match self.body_max_chars {
+            None => Some(MAX_SUMMARY_CHARS_EXTENDED),
+            Some(MAX_BODY_CHARS) => Some(MAX_BODY_CHARS),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,7 +43,7 @@ pub(crate) struct PublicationRules {
 
 impl PublicationRules {
     pub(super) fn valid_for(&self, date: &str, selection: &Selection) -> bool {
-        self.max_chars == MAX_BODY_CHARS
+        self.prompts.body_limit() == Some(self.max_chars)
             && !self.prompts.summary.trim().is_empty()
             && !self.prompts.compaction.trim().is_empty()
             && !self.template.trim().is_empty()

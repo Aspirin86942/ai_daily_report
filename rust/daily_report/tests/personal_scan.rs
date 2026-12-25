@@ -48,7 +48,7 @@ impl ModelTransport for Model {
             .starts_with(ai_daily_report::model::personal::SCAN_PROMPT_V9));
         let input: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(input["max_chars"], 1500);
+        assert_eq!(input["max_chars"], 20_000);
         let sources = input["sources"].as_array().unwrap();
         let source = sources
             .iter()
@@ -1232,13 +1232,13 @@ fn daily_compacts_eight_grounded_items_and_restores_full_uncited_evidence() {
             let request: Value = serde_json::from_slice(bytes).unwrap();
             let input: Value =
                 serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-            assert_eq!(input["max_chars"], 1500);
+            assert_eq!(input["max_chars"], 20_000);
             if let Some(draft) = input["draft_items"].as_array() {
                 assert!(request["messages"][0]["content"]
                     .as_str()
                     .unwrap()
                     .starts_with(ai_daily_report::model::personal::COMPACT_PROMPT_V8));
-                assert!(input["draft_chars"].as_u64().unwrap() > 1500);
+                assert!(input["draft_chars"].as_u64().unwrap() > 20_000);
                 let mut items = draft.clone();
                 for item in &mut items {
                     let (fact, _) = item["text"].as_str().unwrap().split_once('。').unwrap();
@@ -1265,7 +1265,7 @@ fn daily_compacts_eight_grounded_items_and_restores_full_uncited_evidence() {
                     })
                     .unwrap_or_else(|| panic!("{path} lacks {fact}"));
                 items.push(
-                    json!({"title":format!("项目{i}预算待复核"),"text":fact.repeat(6),
+                    json!({"title":format!("项目{i}预算待复核"),"text":fact.repeat(100),
                     "kind":"attention","statement_kind":"observed",
                     "source_ids":[source["source_id"]] }),
                 );
@@ -1303,7 +1303,7 @@ fn daily_compacts_eight_grounded_items_and_restores_full_uncited_evidence() {
         .split_once("\n[完整依据](")
         .unwrap()
         .0;
-    assert!(body.chars().count() <= 1500);
+    assert!(body.chars().count() <= 20_000);
     assert!(!result.markdown.contains(other));
     let attachment = report.evidence_attachment.as_ref().unwrap();
     assert!(attachment.markdown.contains(other));
