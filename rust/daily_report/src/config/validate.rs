@@ -9,6 +9,19 @@ use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
 
 impl Llm {
+    fn magpie_model(&self) -> bool {
+        match self.provider.as_str() {
+            "deepseek" => self.model_id.starts_with("bochu/deepseek"),
+            "openai" => self.model_id.strip_prefix("codex/").is_some_and(|id| {
+                id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }),
+            _ => false,
+        }
+    }
+
     pub(crate) fn verified_token_limits(&self) -> Result<(u64, u64), ReportError> {
         let context = self.context_window_tokens.ok_or_else(|| {
             ReportError::new("MODEL_CAPABILITY_UNVERIFIED", "模型上下文容量尚未确认")
@@ -109,10 +122,11 @@ impl AppConfig {
             return Err(invalid("llm.provider/model_id"));
         }
         // 两个方向都校验，漏配开关时也不能把上游凭据发给本机代理。
-        let magpie_route = llm.provider == "deepseek"
-            && llm.model_id.starts_with("bochu/deepseek")
-            && self.endpoint() == "http://127.0.0.1:3425/v1/chat/completions";
-        if llm.local_magpie != magpie_route {
+        let magpie_endpoint = self.endpoint() == "http://127.0.0.1:3425/v1/chat/completions";
+        let magpie_route = magpie_endpoint && llm.magpie_model();
+        if llm.local_magpie != magpie_route
+            || (magpie_endpoint && llm.model_id.starts_with("codex/") && !llm.local_magpie)
+        {
             return Err(invalid("llm.local_magpie"));
         }
         if !(1..=3).contains(&llm.max_retries)

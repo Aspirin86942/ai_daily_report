@@ -45,16 +45,22 @@ fn probe(client: &Client, url: &str, model: &str) -> Result<(), ReportError> {
         return Err(invalid());
     }
     let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    // 目录标注的是上游原生接口。Magpie 将本机的 Chat 请求和响应双向转换为 Codex Responses。
+    let native = if model.starts_with("codex/") {
+        "/v1/responses"
+    } else {
+        "/v1/chat/completions"
+    };
     if !catalog.data.iter().any(|entry| {
         entry.id == model
             && entry
                 .native_endpoints
                 .iter()
-                .any(|endpoint| endpoint == "/v1/chat/completions")
+                .any(|endpoint| endpoint == native)
     }) {
         return Err(ReportError::new(
             "MAGPIE_MODEL_UNAVAILABLE",
-            "Magpie 中没有指定模型或该模型不支持聊天接口",
+            "Magpie 中没有指定模型或原生接口不匹配",
         ));
     }
     Ok(())
@@ -67,6 +73,10 @@ mod tests {
     use std::net::TcpListener;
 
     fn catalog(status: u16, body: String) -> Result<(), ReportError> {
+        catalog_for("bochu/deepseek-flash", status, body)
+    }
+
+    fn catalog_for(model: &str, status: u16, body: String) -> Result<(), ReportError> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -95,9 +105,27 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let result = probe(&client, &url, "bochu/deepseek-flash");
+        let result = probe(&client, &url, model);
         server.join().unwrap();
         result
+    }
+
+    #[test]
+    fn magpie_codex_requires_exact_responses_model_for_chat_translation() {
+        let model = "codex/gpt-6.2-sol";
+        let supported =
+            r#"{"data":[{"id":"codex/gpt-6.2-sol","native_endpoints":["/v1/responses"]}]}"#;
+        catalog_for(model, 200, supported.into()).unwrap();
+        for data in [
+            supported.replace("6.2-sol", "6.3-astra"),
+            supported.replace("responses", "messages"),
+            supported.replace("responses", "chat/completions"),
+        ] {
+            assert_eq!(
+                catalog_for(model, 200, data).unwrap_err().code,
+                "MAGPIE_MODEL_UNAVAILABLE"
+            );
+        }
     }
 
     #[test]

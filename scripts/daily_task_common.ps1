@@ -24,7 +24,8 @@ function Test-ReportLocalMagpie($Plan) {
     # Only the explicitly configured local Magpie route uses app-managed credentials.
     return (-not $Plan.credential_present -and $Plan.PSObject.Properties['llm'] -and $Plan.llm.PSObject.Properties['local_magpie'] -and
         $Plan.llm.local_magpie -is [bool] -and $Plan.llm.local_magpie -and
-        $Plan.llm.provider -ceq 'deepseek' -and $Plan.llm.model_id -clike 'bochu/deepseek*' -and
+        (($Plan.llm.provider -ceq 'deepseek' -and $Plan.llm.model_id -clike 'bochu/deepseek*') -or
+         ($Plan.llm.provider -ceq 'openai' -and $Plan.llm.model_id -cmatch '\Acodex/[a-zA-Z0-9][a-zA-Z0-9._-]*\z')) -and
         $Plan.endpoint -ceq 'http://127.0.0.1:3425/v1/chat/completions')
 }
 

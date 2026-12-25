@@ -35,10 +35,14 @@ Assert-Test $encodingRestored 'Task plan did not restore the caller console enco
     $file = Join-Path $folder 'model-services.json'
     [IO.File]::WriteAllText($file, ($profiles | ConvertTo-Json -Depth 12), $utf8)
     $service = Join-Path $repo 'scripts/set_model_service.ps1'
+    $mode = [Environment]::GetEnvironmentVariable('DAILY_REPORT_LLM__LOCAL_MAGPIE', 'Process')
     $preview = & $service -Program $Program -ConfigDirectory $folder -Service magpie | ConvertFrom-Json
     Assert-Test ($preview.model -ceq 'bochu/deepseek-flash' -and -not $preview.credential_present -and $preview.model_calls -eq 0) 'Magpie preview should be local and offline'
     $overlay = Join-Path $folder 'settings.windows.yaml'
     [IO.File]::WriteAllText($overlay, ($profiles.magpie | ConvertTo-Json -Depth 12), $utf8)
+    $preview = & $service -Program $Program -ConfigDirectory $folder -Service codex | ConvertFrom-Json
+    Assert-Test ($preview.model -ceq $profiles.codex.llm.model_id -and $preview.provider -ceq 'openai' -and -not $preview.credential_present -and $preview.model_calls -eq 0) 'Codex preview must override DeepSeek parameters without a key or a call'
+    Assert-Test ([object]::Equals($mode, [Environment]::GetEnvironmentVariable('DAILY_REPORT_LLM__LOCAL_MAGPIE', 'Process'))) 'Service preview left a process override behind'
     $preview = & $service -Program $Program -ConfigDirectory $folder -Service company | ConvertFrom-Json
     Assert-Test ($preview.model -ceq $profiles.company.llm.model_id -and $preview.model_calls -eq 0) 'Company preview inherited local Magpie mode'
     $profiles.magpie.llm.PSObject.Properties.Remove('local_magpie')
@@ -164,6 +168,13 @@ $magpiePlan = $plan | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 $magpiePlan.llm = [pscustomobject]@{local_magpie=$true;provider='deepseek';model_id='bochu/deepseek-flash'}
 $magpiePlan.endpoint = 'http://127.0.0.1:3425/v1/chat/completions'
 Assert-Test (Test-ReportModelAccessConfigured $magpiePlan) 'Local Magpie needs no upstream key'
+$magpiePlan.llm.model_id = 'codex/gpt-6.2-sol'
+Assert-Test (-not (Test-ReportModelAccessConfigured $magpiePlan)) 'Codex must use the OpenAI provider'
+$magpiePlan.llm.provider = 'openai'
+Assert-Test (Test-ReportModelAccessConfigured $magpiePlan) 'Local Codex needs no upstream key'
+$magpiePlan.llm.model_id = 'codex/../other'
+Assert-Test (-not (Test-ReportModelAccessConfigured $magpiePlan)) 'Codex model id must be a single name'
+$magpiePlan.llm.model_id = 'codex/gpt-6.2-sol'
 $magpiePlan.credential_present = $true
 Assert-Test (-not (Test-ReportModelAccessConfigured $magpiePlan)) 'Magpie must not inherit an upstream key'
 $magpiePlan.credential_present = $false

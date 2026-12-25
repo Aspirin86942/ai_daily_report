@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('company', 'openai', 'magpie')][string]$Service,
+    [Parameter(Mandatory = $true)][ValidateSet('company', 'openai', 'magpie', 'codex')][string]$Service,
     [string]$ConfigDirectory,
     [string]$Program,
     [switch]$Apply,
@@ -27,7 +27,8 @@ if ($null -eq $selected) { throw 'MODEL_SERVICE_NOT_CONFIGURED' }
 $selected = $selected.Value
 if (@($selected.PSObject.Properties.Name | Where-Object { $_ -notin @('llm', 'proxy') }).Count) { throw 'MODEL_SERVICE_FIELDS_INVALID' }
 if (-not $selected.llm.provider -or -not $selected.llm.model_id -or -not $selected.llm.base_url) { throw 'MODEL_SERVICE_INCOMPLETE' }
-if ($Service -eq 'magpie') {
+$localService = $Service -in 'magpie', 'codex'
+if ($localService) {
     if (-not $selected.llm.PSObject.Properties['local_magpie'] -or $selected.llm.local_magpie -isnot [bool] -or
         -not $selected.llm.local_magpie) { throw 'MODEL_SERVICE_MAGPIE_REQUIRED' }
 } else {
@@ -94,7 +95,8 @@ try {
     }
     $plan = Get-ReportTaskPlan -ProjectRoot (Split-Path -Parent $Program) -ConfigDirectory $ConfigDirectory -Kind daily
     if (-not $plan.PSObject.Properties['config_fingerprint']) { throw 'MODEL_SERVICE_RUNTIME_TOO_OLD' }
-    if ($Service -eq 'magpie' -and -not (Test-ReportLocalMagpie $plan)) { throw 'MODEL_SERVICE_MAGPIE_REQUIRED' }
+    if ($localService -and -not (Test-ReportLocalMagpie $plan)) { throw 'MODEL_SERVICE_MAGPIE_REQUIRED' }
+    if ($Service -eq 'codex' -and $plan.llm.provider -cne 'openai') { throw 'MODEL_SERVICE_CODEX_REQUIRED' }
     if ($Apply) {
         if (-not (Test-ReportModelAccessConfigured $plan)) {
             $keyName = if ($plan.llm.provider -eq 'openai') { 'OPENAI_API_KEY' } else { 'DEEPSEEK_API_KEY' }
@@ -114,7 +116,12 @@ try {
         if (-not $plan.model_check_verified) { throw 'MODEL_SERVICE_PROBE_REQUIRED: use Apply with CheckModel once to verify this connection.' }
     }
 } finally {
-    foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process') }
+    foreach ($name in $savedEnvironment.Keys) {
+        # PowerShell can bind $null to an empty string, which .NET keeps as a real override.
+        $original = $savedEnvironment[$name]
+        if ($null -eq $original) { $original = [NullString]::Value }
+        [Environment]::SetEnvironmentVariable($name, $original, 'Process')
+    }
     [Console]::OutputEncoding = $previousEncoding
 }
 

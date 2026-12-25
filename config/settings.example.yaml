@@ -16,8 +16,8 @@ llm:
   model_id: "deepseek-chat"
   # API base URL；缺省时 DeepSeek 使用 https://api.deepseek.com。
   base_url: "https://api.deepseek.com"
-  # 本机 Magpie 的 BOCHU DeepSeek 配置见 scripts/model-services.example.json。
-  # 仅在使用该配置时开启，不会转发公司网关的密钥。
+  # 本机 Magpie 的 BOCHU DeepSeek、Codex 配置见 scripts/model-services.example.json。
+  # 只对这两种本机路由开启。上游认证由 Magpie 管理，日报不转发密钥。
   local_magpie: false
   temperature: 0.2
   # 大材料示例将个人摘要及精简请求的输出上限从内置的 2,048 个词元提高到 8,192 个。

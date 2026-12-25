@@ -157,6 +157,52 @@ impl ModelTransport for OpenAiNetwork {
 }
 
 #[test]
+fn magpie_codex_uses_audited_chat_without_upstream_keys_or_remote_routes() {
+    let (dir, _) = fixture();
+    let env = BTreeMap::from([
+        ("DAILY_REPORT_LLM__LOCAL_MAGPIE".into(), "true".into()),
+        ("DAILY_REPORT_LLM__PROVIDER".into(), "openai".into()),
+        (
+            "DAILY_REPORT_LLM__MODEL_ID".into(),
+            "codex/gpt-6.2-sol".into(),
+        ),
+        (
+            "DAILY_REPORT_LLM__BASE_URL".into(),
+            "http://127.0.0.1:3425/v1".into(),
+        ),
+        ("DAILY_REPORT_LLM__REASONING_EFFORT".into(), "low".into()),
+        ("OPENAI_API_KEY".into(), "synthetic-upstream-key".into()),
+    ]);
+    let load = |vars: &BTreeMap<String, String>| AppConfig::load_with_env(dir.path(), None, vars);
+    let mut config = load(&env).unwrap();
+    config.pdf_worker_path = worker_path::pdf_worker();
+    assert!(config.api_key().is_empty());
+    let mut app = App::open(config, now()).unwrap();
+    app.transport = Box::new(OpenAiNetwork(Some("low")));
+    assert_eq!(operations::model_check(&app, now()).unwrap()["calls"], 1);
+    let plan = operations::task_plan_kind(&app.config, "S-1-5-21-123", now(), "daily").unwrap();
+    assert_eq!(plan["model_check_verified"], true);
+    assert_eq!(plan["credential_present"], false);
+    assert_eq!(
+        plan["endpoint"],
+        "http://127.0.0.1:3425/v1/chat/completions"
+    );
+    assert!(!plan.to_string().contains("synthetic-upstream-key"));
+    for (key, value) in [
+        ("LOCAL_MAGPIE", "false"),
+        ("PROVIDER", "deepseek"),
+        ("BASE_URL", "https://example.org/v1"),
+        ("MODEL_ID", "codex/"),
+        ("MODEL_ID", "codex/../other"),
+        ("MODEL_ID", "openai/gpt-6.2-sol"),
+    ] {
+        let mut changed = env.clone();
+        changed.insert(format!("DAILY_REPORT_LLM__{key}"), value.into());
+        assert!(load(&changed).is_err(), "{key}={value}");
+    }
+}
+
+#[test]
 fn openai_model_probe_audits_modern_and_legacy_request_formats() {
     for effort in [None, Some("none"), Some("medium")] {
         let (_dir, mut config) = fixture();

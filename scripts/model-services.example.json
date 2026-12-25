@@ -31,6 +31,22 @@
     },
     "proxy": { "http_proxy": "", "https_proxy": "" }
   },
+  "codex": {
+    "llm": {
+      "provider": "openai",
+      "local_magpie": true,
+      "model_id": "codex/gpt-6.2-sol",
+      "base_url": "http://127.0.0.1:3425/v1",
+      "max_tokens": 32768,
+      "response_format": "json_object",
+      "thinking_mode": null,
+      "thinking_parameter_location": null,
+      "reasoning_effort": "low",
+      "context_window_tokens": 500000,
+      "verified_max_output_tokens": 128000
+    },
+    "proxy": { "http_proxy": "", "https_proxy": "" }
+  },
   "openai": {
     "llm": {
       "provider": "openai",
