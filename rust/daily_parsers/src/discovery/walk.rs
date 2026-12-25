@@ -110,6 +110,11 @@ pub(super) fn visit_files(
                 }
             }
             let issue = match inspected {
+                Ok((EntryAccess::CloudUnavailable, metadata)) if eligible && kind.is_file() => {
+                    // 只把占位文件的目录元数据交给日期筛选，绝不打开目录占位符。
+                    visit(path, &metadata, EntryAccess::CloudUnavailable, report)?;
+                    continue;
+                }
                 Ok((access @ (EntryAccess::Local | EntryAccess::LocalCloud), metadata)) => {
                     if kind.is_dir() {
                         pending.push((path, ancestors.clone()));

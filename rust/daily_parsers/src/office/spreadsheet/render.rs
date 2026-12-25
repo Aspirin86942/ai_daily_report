@@ -330,8 +330,10 @@ fn select_rows<'a>(
             SheetSelection::new(h, ready, columns)
         })
         .collect();
-    // Across the whole workbook take raw signals before ordinary rows, then summaries.
-    // Within a priority give each sheet one turn before its next row.
+    // 证据单元可能先于字符用尽。先给每张表一次选取最佳原始行的机会，
+    // 避免单张表的大量合计字段占满所有名额。合成摘要仍放在所有原始行之后。
+    let dense = choices.iter().map(|s| s.rows.len() + 1).sum::<usize>() >= MAX_CONTENT_UNITS;
+    let mut first: [VecDeque<_>; 4] = Default::default();
     let mut ranks: [VecDeque<_>; 5] = Default::default();
     let mut section = 0;
     for sheet in choices.chunk_by(|left, right| left.heading == right.heading) {
@@ -348,12 +350,18 @@ fn select_rows<'a>(
             }
             section += 1;
         }
-        for (queue, entries) in ranks.iter_mut().zip(candidates) {
-            queue.push_back(entries.into_iter());
+        let mut reserve = dense;
+        for (priority, entries) in candidates.into_iter().enumerate() {
+            let mut entries = entries.into_iter();
+            if reserve && priority < first.len() && !entries.as_slice().is_empty() {
+                first[priority].push_back(entries.by_ref().take(1).collect::<Vec<_>>().into_iter());
+                reserve = false;
+            }
+            ranks[priority].push_back(entries);
         }
     }
     let mut slots = MAX_CONTENT_UNITS - 1;
-    for mut queue in ranks {
+    for mut queue in first.into_iter().chain(ranks) {
         while let Some(mut sheet) = queue.pop_front() {
             let Some((section, index)) = sheet.next() else {
                 continue;
@@ -405,6 +413,37 @@ fn write_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_priority_sheet_leaves_space_for_another_sheets_first_row() {
+        let row = |kind| XlsxRow {
+            text: "123".into(),
+            kind,
+            cells: vec!["123".into()],
+            ranges: vec![],
+            separator: None,
+        };
+        let totals = (0..MAX_CONTENT_UNITS)
+            .map(|_| row(ContentUnitKind::Total))
+            .collect();
+        let input = [
+            ("A".into(), totals, vec![]),
+            ("B".into(), vec![row(ContentUnitKind::TableRow)], vec![]),
+        ];
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        let choices = select_rows(&input, 60000, until, &mut false);
+        assert!(choices[0].rows[0].selected);
+        assert!(choices[1].rows[0].selected);
+        // 标题和两张表的表名也占用证据单元。
+        assert_eq!(
+            choices
+                .iter()
+                .flat_map(|s| &s.rows)
+                .filter(|r| r.selected)
+                .count(),
+            MAX_CONTENT_UNITS - 3
+        );
+    }
 
     #[test]
     fn a_second_section_is_not_a_second_turn_for_the_same_sheet() {

@@ -41,7 +41,7 @@ pub(super) struct Candidate {
     pub ocr: Option<Box<Completed>>,
 }
 
-fn extension_timeout(execution: &ExecutionProfile, extension: &str) -> u64 {
+pub(super) fn extension_timeout(execution: &ExecutionProfile, extension: &str) -> u64 {
     execution
         .file_timeout_by_extension_ms
         .get(extension)

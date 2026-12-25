@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTimeError, UNIX_EPOCH};
 
 mod access;
+#[cfg(windows)]
+mod cloud;
 mod file_identity;
 mod filter;
 mod walk;
@@ -49,7 +51,7 @@ impl DiscoveredFileOut {
 }
 
 pub fn discover_files_with_diagnostics(request: &DiscoveryRequest) -> io::Result<DiscoveryReport> {
-    discover_files_report(request, false, |_| Ok(())).map(|(report, _)| report)
+    discover_files_report(request, false, false, |_| Ok(())).map(|(report, _)| report)
 }
 
 /// The caller can stop waiting for an in-flight filesystem call. The walk checks
@@ -58,7 +60,7 @@ pub fn discover_files_until(
     request: &DiscoveryRequest,
     deadline: Instant,
 ) -> io::Result<DiscoveryReport> {
-    discover_files_report(request, false, |_| {
+    discover_files_report(request, false, false, |_| {
         if Instant::now() >= deadline {
             Err(io::ErrorKind::TimedOut.into())
         } else {
@@ -81,7 +83,16 @@ pub fn discover_with_root_until(
     request: &DiscoveryRequest,
     deadline: Instant,
 ) -> io::Result<(DiscoveryReport, PathBuf)> {
-    discover_files_report(request, true, |path| {
+    discover_for_scan_until(request, deadline, false)
+}
+
+/// Discover cloud file metadata when requested. Only the scheduler may initiate a download.
+pub fn discover_for_scan_until(
+    request: &DiscoveryRequest,
+    deadline: Instant,
+    include_cloud: bool,
+) -> io::Result<(DiscoveryReport, PathBuf)> {
+    discover_files_report(request, true, include_cloud, |path| {
         if Instant::now() >= deadline {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -96,6 +107,7 @@ pub fn discover_with_root_until(
 fn discover_files_report(
     request: &DiscoveryRequest,
     keep_partial: bool,
+    include_cloud: bool,
     check: impl Fn(&Path) -> io::Result<()> + Sync,
 ) -> io::Result<(DiscoveryReport, PathBuf)> {
     validate_window(request)?;
@@ -124,14 +136,22 @@ fn discover_files_report(
     let ignored_patterns = compile_patterns(&request.ignored_patterns)?;
     let excluded_dirs = resolve_excluded_dirs(&request.excluded_dirs, &request.work_dir, &check)?;
     let mut report = DiscoveryReport::default();
-    let observe = |path: &Path, report: &mut DiscoveryReport| -> io::Result<()> {
+    let observe = |path: &Path,
+                   placeholder: Option<&Metadata>,
+                   report: &mut DiscoveryReport|
+     -> io::Result<()> {
         use DiscoveryIssueKind::{AbsolutePath, Canonicalize, ModifiedTime};
         let mut failed = |kind, action: &str, error: io::Error| {
             report.record_issue(kind, path, format!("{action} {}: {error}", path.display()));
             Ok(())
         };
         check(path)?;
-        let resolved_path = match fs::canonicalize(path) {
+        // 枚举阶段只解析父目录，避免打开文件触发系统下载。准入后另行复核文件身份。
+        let resolve = match (placeholder, path.parent(), path.file_name()) {
+            (Some(_), Some(parent), Some(name)) => fs::canonicalize(parent).map(|p| p.join(name)),
+            _ => fs::canonicalize(path),
+        };
+        let resolved_path = match resolve {
             Ok(value) => value,
             Err(error) => return failed(Canonicalize, "cannot canonicalize", error),
         };
@@ -144,7 +164,11 @@ fn discover_files_report(
             return Ok(());
         }
         check(&resolved_path)?;
-        let metadata = match read_candidate_metadata(&resolved_path, path) {
+        let metadata = match placeholder
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| read_candidate_metadata(&resolved_path, path))
+        {
             Ok(value) => value,
             Err(issue) => {
                 report.issues.push(issue);
@@ -205,7 +229,7 @@ fn discover_files_report(
             }
         };
         if in_window {
-            observe(path, report)?;
+            observe(path, None, report)?;
         }
         Ok(())
     };
@@ -219,14 +243,26 @@ fn discover_files_report(
         &check,
         &mut report,
         |path, enumerated, access, report| {
-            #[cfg(not(windows))]
-            let _ = access;
             check(&path)?;
             if !enumerated.is_file() {
                 return Ok(());
             }
+            if access == EntryAccess::CloudUnavailable {
+                if !include_cloud {
+                    report.record_issue(
+                        DiscoveryIssueKind::CloudUnavailable,
+                        &path,
+                        "cloud content unavailable locally; no hydration attempted".into(),
+                    );
+                    return Ok(());
+                }
+                if matches!(metadata_in_window(enumerated, request), Ok(false)) {
+                    return Ok(());
+                }
+                return observe(&path, Some(enumerated), report);
+            }
             if !matches!(metadata_in_window(enumerated, request), Ok(false)) {
-                return observe(&path, report);
+                return observe(&path, None, report);
             }
             #[cfg(windows)]
             {

@@ -96,3 +96,4 @@ scripts/corpus/
 .artifacts/ops-hardening-*/
 .releases/
 config-rust/
+config-rust-cloud/

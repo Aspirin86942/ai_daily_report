@@ -1,6 +1,6 @@
 use super::base::{
-    deserialize_optional_non_null, require_const, require_extension, require_range,
-    require_relative_path, validate_csv_encodings, validate_extension_timeouts, validate_label,
+    deserialize_optional_non_null, require_extension, require_range, require_relative_path,
+    validate_cloud_policy, validate_csv_encodings, validate_extension_timeouts, validate_label,
     validate_values, PdfImageOcrSettings, Validate,
 };
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,7 @@ impl Validate for ScannerSettings {
             validate_values(values, "excluded_dirs", false, validate_label)?;
         }
         if let Some(policy) = &self.cloud_files_policy {
-            require_const(policy, "local_only", "cloud_files_policy")?;
+            validate_cloud_policy(policy)?;
         }
         if let Some(timeouts) = &self.file_timeout_by_extension {
             validate_extension_timeouts(timeouts, "file_timeout_by_extension", 1)?;

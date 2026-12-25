@@ -20,7 +20,7 @@ fn timeout_inside_walk_stops_before_the_next_file_operation() {
     };
     let checks = AtomicUsize::new(0);
     let expired = AtomicBool::new(false);
-    let result = discover_files_report(&request, false, |path| {
+    let result = discover_files_report(&request, false, false, |path| {
         assert!(
             !expired.load(Relaxed),
             "a file operation was attempted after timeout"
@@ -53,7 +53,7 @@ fn partial_walk_retains_verified_files_and_records_the_unvisited_scope() {
         excluded_dirs: vec![],
     };
     let seen_file = AtomicBool::new(false);
-    let (result, root) = discover_files_report(&request, true, |path| {
+    let (result, root) = discover_files_report(&request, true, false, |path| {
         if path == temp.path() && seen_file.load(Relaxed) {
             return Err(io::ErrorKind::TimedOut.into());
         }

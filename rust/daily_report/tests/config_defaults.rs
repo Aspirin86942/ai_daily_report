@@ -31,6 +31,25 @@ fn builtin_limits_and_filename_filters_load() {
 }
 
 #[test]
+fn cloud_downloads_require_opt_in_and_excel_limits_survive_normalization() {
+    use daily_parsers::settings::Validate;
+    let (_, local) = load("paths: {work_dir: work}");
+    let defaults = normalize_scanner_settings(&local.scanner, ReportMode::Daily).unwrap();
+    assert_eq!(defaults.discovery.cloud_files_policy, "local_only");
+    let (_, configured) = load(
+        "paths: {work_dir: work}\nscanner: {cloud_files_policy: on_demand, excel_max_sheets: 16, excel_max_columns: 64}",
+    );
+    let profile = normalize_scanner_settings(&configured.scanner, ReportMode::Daily).unwrap();
+    assert_eq!(profile.discovery.cloud_files_policy, "on_demand");
+    assert_eq!(profile.parse.office.excel_max_sheets, 16);
+    assert_eq!(profile.parse.office.excel_max_columns, 64);
+    profile.discovery.validate().unwrap();
+    let mut invalid = configured.scanner;
+    invalid.cloud_files_policy = Some("always".into());
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
 fn empty_ignore_list_in_an_overlay_respects_the_existing_merge_mode() {
     let (dir, _) = load("paths: {work_dir: work}\nscanner: {ignored_patterns: ['audit.*']}");
     let filters = |overlay| {

@@ -72,6 +72,125 @@ fn by_path(scan: &ScanResult) -> Vec<&ScannedFile> {
     files
 }
 
+#[cfg(windows)]
+fn offline_fixture(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+    fs::write(path, "offline fixture").unwrap();
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Only synthetic files in a temporary NTFS directory, never a user's sync root.
+    assert_ne!(
+        unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+        0
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn on_demand_filters_offline_entries_before_admission_and_reports_unavailable_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({
+            "cloud_files_policy":"on_demand", "max_file_size_mb":1,
+            "allowed_extensions":[".md"], "ignored_patterns":["~$*"], "excluded_dirs":["private"]
+        }),
+        None,
+    );
+    let root = tmp.path().join("input");
+    fs::create_dir(root.join("private")).unwrap();
+    for name in [
+        "a.md",
+        "big.md",
+        "old.md",
+        "~$draft.md",
+        "private/hidden.md",
+        "other.zip",
+    ] {
+        offline_fixture(&root.join(name));
+    }
+    let writable = |file: &str| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(file))
+            .unwrap()
+    };
+    writable("big.md").set_len(1_048_577).unwrap();
+    writable("old.md")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(86400))
+        .unwrap();
+    fs::write(root.join("z.md"), "available").unwrap();
+    let mut req = request();
+    req.start_date = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+    let scan = scanner.build_context(&req).unwrap();
+    let files = by_path(&scan);
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.md", "big.md", "z.md"]
+    );
+    assert_eq!(files[0].parse_status, ParseStatus::Error);
+    assert_eq!(files[1].reason, Some("file_size_policy"));
+    assert!(files[2].excerpt.text.contains("available"));
+    assert!(scan
+        .warnings
+        .iter()
+        .all(|w| w.error_code != ErrorCode::DiscoveryEntryUnreadable));
+    // 没有同步客户端的替身在读取后仍处于脱机状态，不能冒充已可用的材料。
+    assert!(scan
+        .warnings
+        .iter()
+        .any(|w| w.error_code == ErrorCode::SourceGuardUnavailable
+            && w.message
+                .contains("cloud file still unavailable after read")));
+    let local = fixture(tmp.path(), json!({"allowed_extensions":[".md"]}), None);
+    assert_eq!(local.build_context(&req).unwrap().files.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn exhausted_candidate_slots_do_not_request_cloud_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({
+            "cloud_files_policy":"on_demand","max_candidate_files":1
+        }),
+        None,
+    );
+    let root = tmp.path().join("input");
+    fs::write(root.join("a.md"), "first").unwrap();
+    offline_fixture(&root.join("b.md"));
+    let scan = run(&scanner);
+    let files = by_path(&scan);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1].reason, Some("semantic_file_quota_exhausted"));
+    assert!(scan.warnings.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_recall_spends_the_download_quota_but_keeps_a_local_slot_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(
+        tmp.path(),
+        json!({"cloud_files_policy":"on_demand", "max_candidate_files":1}),
+        None,
+    );
+    let root = tmp.path().join("input");
+    offline_fixture(&root.join("a.md"));
+    offline_fixture(&root.join("b.md"));
+    fs::write(root.join("c.md"), "available").unwrap();
+    let scan = run(&scanner);
+    let files = by_path(&scan);
+    assert_eq!(files[0].parse_status, ParseStatus::Error);
+    assert_eq!(files[1].reason, Some("semantic_file_quota_exhausted"));
+    assert!(files[2].excerpt.text.contains("available"));
+    assert_eq!(scan.warnings.len(), 1);
+}
+
 fn assert_same_admission(left: &ScanResult, right: &ScanResult) {
     assert_eq!(left.files.len(), right.files.len());
     assert_eq!(

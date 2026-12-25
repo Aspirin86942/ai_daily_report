@@ -271,6 +271,32 @@ fn strict_doctor_uses_real_same_build_workers_and_checks_packaged_templates() {
     }
 }
 #[test]
+fn model_probe_does_not_retry_invalid_responses() {
+    struct InvalidResponse;
+    impl ModelTransport for InvalidResponse {
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            Ok(HttpResponse {
+                status: 200,
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+    let (_dir, mut config) = fixture();
+    config.llm.invalid_response_retries = 1;
+    config.llm.max_retries = 3;
+    let mut app = App::open(config, now()).unwrap();
+    app.transport = Box::new(InvalidResponse);
+    assert_eq!(
+        operations::model_check(&app, now()).unwrap_err().code,
+        "MODEL_RESPONSE_INVALID"
+    );
+    let runs = app.store.list_runs(None, 10).unwrap();
+    let run_id = runs[0]["run_id"].as_str().unwrap();
+    assert_eq!(app.store.calls(run_id).unwrap().len(), 1);
+    assert_eq!(app.config.llm.invalid_response_retries, 1);
+}
+
+#[test]
 fn explicit_model_probe_is_audited_and_task_plan_requires_current_config_success() {
     let (_dir, config) = fixture();
     let mut app = App::open(config, now()).unwrap();

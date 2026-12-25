@@ -26,6 +26,13 @@ pub trait Validate {
     fn validate(&self) -> Result<(), String>;
 }
 
+pub(super) fn validate_cloud_policy(value: &str) -> Result<(), String> {
+    match value {
+        "local_only" | "on_demand" => Ok(()),
+        _ => Err("cloud_files_policy must be local_only or on_demand".into()),
+    }
+}
+
 pub(super) fn deserialize_optional_non_null<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error>

@@ -103,11 +103,15 @@ pub fn model_check(app: &App, now: DateTime<Utc>) -> Result<Value, ReportError> 
         app.store
             .prepare(&context.run_id, &snapshot, &snapshot.sha256, &[], now)?;
         let started = Instant::now();
+        // 一次显式自检只授权一次请求。保留正式日报的重试策略和原配置指纹。
+        let mut probe_llm = app.config.llm.clone();
+        probe_llm.max_retries = 1;
+        probe_llm.invalid_response_retries = 0;
         let runner = ModelRunner {
             store: &app.store,
             snapshots,
             transport: app.transport.as_ref(),
-            llm: &app.config.llm,
+            llm: &probe_llm,
             allow_new_calls: true,
             run_id: &context.run_id,
             started_at: now,

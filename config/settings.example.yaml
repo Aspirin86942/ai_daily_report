@@ -89,6 +89,7 @@ scanner:
   # 单一目录名排除所有层级的同名目录；路径按扫描根目录解释。
   excluded_dirs: [".git", ".venv", ".uv", "node_modules", "target", "__pycache__"]
   follow_symlinks: false
+  # Windows 可用 on_demand，按日期、格式、大小和候选名额筛选后再交由同步客户端下载。
   cloud_files_policy: "local_only"
   discovery_timeout_seconds: 30
   # 每种真实格式固定一个 Rust 解析器。
@@ -96,6 +97,8 @@ scanner:
   legacy_office_enabled: false
   # 默认使用最多四个处理器。显式设置并发数时沿用指定值。
   excel_max_rows: 500
+  excel_max_sheets: 16
+  excel_max_columns: 64
   pdf_max_pages: 50
   # 只有全部已核实为纯图的 PDF 可进入本机识字。额度按一次扫描合计。
   # pdf_image_ocr: {enabled: true, max_files: 1, max_pages: 3}

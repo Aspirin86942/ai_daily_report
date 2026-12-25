@@ -35,17 +35,17 @@ pub(crate) fn inspect_entry(entry: &fs::DirEntry) -> io::Result<(EntryAccess, fs
 #[cfg(any(windows, test))]
 fn classify(attributes: u32, tag: u32) -> EntryAccess {
     const REPARSE: u32 = 0x400;
+    const PINNED: u32 = 0x80000;
     const NEEDS_RECALL: u32 = 0x1000 | 0x40000 | 0x400000;
-    if attributes & NEEDS_RECALL != 0 {
-        return EntryAccess::CloudUnavailable;
-    }
-    if attributes & REPARSE == 0 {
-        return EntryAccess::Local;
-    }
-    match tag {
-        0xA000000C | 0xA0000003 => EntryAccess::Link,
-        value if value & !0x0000F000 == 0x9000001A => EntryAccess::LocalCloud,
-        _ => EntryAccess::UnknownReparse,
+    // 先区分链接与未知重解析点。同步客户端也可能只在目录枚举中返回按需读取标志。
+    let recall = attributes & NEEDS_RECALL != 0;
+    match (attributes & REPARSE != 0, tag) {
+        (true, 0xA000000C | 0xA0000003) => EntryAccess::Link,
+        (true, value) if value & !0x0000F000 != 0x9000001A => EntryAccess::UnknownReparse,
+        _ if recall => EntryAccess::CloudUnavailable,
+        _ if attributes & PINNED != 0 => EntryAccess::LocalCloud,
+        (true, _) => EntryAccess::LocalCloud,
+        (false, _) => EntryAccess::Local,
     }
 }
 
@@ -174,5 +174,12 @@ mod tests {
         assert_eq!(classify(0x400, 0xA000000C), EntryAccess::Link);
         assert_eq!(classify(0x400, 0xA0000003), EntryAccess::Link);
         assert_eq!(classify(0x400, 0x81234567), EntryAccess::UnknownReparse);
+        // A recall flag alone must not turn a junction or an unknown tag into a download.
+        assert_eq!(classify(0x401400, 0xA0000003), EntryAccess::Link);
+        assert_eq!(classify(0x401400, 0x81234567), EntryAccess::UnknownReparse);
+        assert_eq!(classify(0x400020, 0), EntryAccess::CloudUnavailable);
+        assert_eq!(classify(0x80020, 0), EntryAccess::LocalCloud);
+        assert_eq!(classify(0x480020, 0), EntryAccess::CloudUnavailable);
+        assert_eq!(classify(0x80420, 0xa000000c), EntryAccess::Link);
     }
 }

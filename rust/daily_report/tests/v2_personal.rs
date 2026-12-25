@@ -23,7 +23,15 @@ const FACT: &str = "金额从 100 元变为 120 元，仍待批准，未生效�
 const NEXT: &str = "审批有结论后，再按确认的日期跟进。";
 
 fn fixed_now() -> DateTime<Utc> {
-    "2026-11-22T02:00:00Z".parse().unwrap()
+    // 固定本次测试的日期，避免样例跨过生产环境的 30 天明细保留期。
+    static NOW: std::sync::LazyLock<DateTime<Utc>> = std::sync::LazyLock::new(|| {
+        Utc::now()
+            .date_naive()
+            .and_hms_opt(2, 0, 0)
+            .unwrap()
+            .and_utc()
+    });
+    *NOW
 }
 
 fn loopback(replies: Vec<Option<Value>>) -> (String, JoinHandle<Vec<(String, Value)>>) {
@@ -412,7 +420,10 @@ fn selected_template_override_bytes_and_request_survive_recovery() {
     let app = App::open(config, fixed_now()).unwrap();
     let result = run_daily(request(), &app).unwrap();
     assert_eq!(result.run_id, id);
-    assert!(result.markdown.starts_with("# 2026-11-21 冻结版日报"));
+    let expected_day = (fixed_now() - Days::new(1)).date_naive();
+    assert!(result
+        .markdown
+        .starts_with(&format!("# {expected_day} 冻结版日报")));
     assert_eq!(server.join().unwrap()[0].1, input["plan"]["request"]);
 }
 

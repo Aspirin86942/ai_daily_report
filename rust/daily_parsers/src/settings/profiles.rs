@@ -18,7 +18,7 @@ pub struct DiscoveryProfile {
 
 impl Validate for DiscoveryProfile {
     fn validate(&self) -> Result<(), String> {
-        require_const(&self.cloud_files_policy, "local_only", "cloud_files_policy")?;
+        super::base::validate_cloud_policy(&self.cloud_files_policy)?;
         validate_values(
             &self.allowed_extensions,
             "allowed_extensions",

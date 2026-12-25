@@ -96,9 +96,29 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn prepare_cloud_files(&self, batch: &mut Vec<&mut Candidate>, attempts_left: &mut usize) {
+        // 按候选顺序申请下载。下载失败也消耗一次额度，仍允许后续本地文件补位。
+        batch.retain_mut(|file| {
+            let budget = parse::extension_timeout(&self.profile.execution, &file.file.extension);
+            let until = self
+                .deadline
+                .min(Instant::now() + std::time::Duration::from_millis(budget));
+            let outcome = match file.file.recall_if_needed(self.root, until, attempts_left) {
+                Ok(true) => return true,
+                Ok(false) => Outcome::Omitted("semantic_file_quota_exhausted"),
+                Err(error) => parse::source_error(file, &error),
+            };
+            file.completed = Some(Completed::new(outcome));
+            false
+        });
+    }
+
     pub(super) fn admit(&mut self, files: &mut [Candidate]) {
         let (profile, root, deadline) = (self.profile, self.root, self.deadline);
         let mut slots = files.len().min(profile.max_candidate_files as usize);
+        #[cfg(windows)]
+        let mut attempts_left = slots;
         let office = LazyLock::new(|| parse::OfficeRoutes::new(profile));
         let inspect = |file: &mut Candidate| match source_guard::observe(
             &file.file,
@@ -125,6 +145,14 @@ impl<'a> Scheduler<'a> {
             if batch.is_empty() {
                 return;
             }
+            #[cfg(windows)]
+            let batch = {
+                let mut batch = batch;
+                if profile.discovery.cloud_files_policy == "on_demand" {
+                    self.prepare_cloud_files(&mut batch, &mut attempts_left);
+                }
+                batch
+            };
             if batch.len() >= 8 && Instant::now() < deadline {
                 // Verification can run serially even if the optional pool cannot start.
                 let _ = self.prepare_pool(batch.len());

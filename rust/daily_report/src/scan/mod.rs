@@ -173,36 +173,39 @@ impl Scanner {
         let mut warnings = Vec::new();
         let mut discovery_failed = false;
         let discovery_started = Instant::now();
-        let (found, resolved_root) =
-            match discovery::discover_with_root_until(&discovery_request, discovery_deadline) {
-                Ok((found, resolved)) => {
-                    warnings.extend(found.issues.into_iter().map(|issue| {
-                        let code = if issue.kind == DiscoveryIssueKind::Budget {
-                            ErrorCode::StageDeadlineExhausted
-                        } else {
-                            ErrorCode::DiscoveryEntryUnreadable
-                        };
-                        warning(code, DiagnosticStage::Discovery, issue.message, issue.path)
-                    }));
-                    (found.files, resolved)
-                }
-                Err(error) => {
-                    let code = match error.kind() {
-                        std::io::ErrorKind::TimedOut => ErrorCode::StageDeadlineExhausted,
-                        std::io::ErrorKind::NotFound => ErrorCode::WorkDirNotFound,
-                        std::io::ErrorKind::NotADirectory => ErrorCode::WorkDirNotDirectory,
-                        _ => ErrorCode::DiscoveryEntryUnreadable,
+        let (found, resolved_root) = match discovery::discover_for_scan_until(
+            &discovery_request,
+            discovery_deadline,
+            profile.discovery.cloud_files_policy == "on_demand",
+        ) {
+            Ok((found, resolved)) => {
+                warnings.extend(found.issues.into_iter().map(|issue| {
+                    let code = if issue.kind == DiscoveryIssueKind::Budget {
+                        ErrorCode::StageDeadlineExhausted
+                    } else {
+                        ErrorCode::DiscoveryEntryUnreadable
                     };
-                    discovery_failed = code != ErrorCode::StageDeadlineExhausted;
-                    warnings.push(warning(
-                        code,
-                        DiagnosticStage::Discovery,
-                        error.to_string(),
-                        Some(self.work_dir.clone()),
-                    ));
-                    (Vec::new(), PathBuf::new())
-                }
-            };
+                    warning(code, DiagnosticStage::Discovery, issue.message, issue.path)
+                }));
+                (found.files, resolved)
+            }
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::TimedOut => ErrorCode::StageDeadlineExhausted,
+                    std::io::ErrorKind::NotFound => ErrorCode::WorkDirNotFound,
+                    std::io::ErrorKind::NotADirectory => ErrorCode::WorkDirNotDirectory,
+                    _ => ErrorCode::DiscoveryEntryUnreadable,
+                };
+                discovery_failed = code != ErrorCode::StageDeadlineExhausted;
+                warnings.push(warning(
+                    code,
+                    DiagnosticStage::Discovery,
+                    error.to_string(),
+                    Some(self.work_dir.clone()),
+                ));
+                (Vec::new(), PathBuf::new())
+            }
+        };
         let discovery_ms = parse::elapsed_ms(discovery_started);
         let pdf_path = &self.pdf_worker_path;
         let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
