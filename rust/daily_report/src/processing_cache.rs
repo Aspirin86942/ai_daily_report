@@ -241,6 +241,11 @@ fn control_file(path: &Path) -> Result<fs::File, ReportError> {
     Ok(options.open(path)?)
 }
 
+// 台账与快照使用相同的随机后缀，前缀、目录和大小写规则由各自的所有权判断保留。
+fn valid_stage_suffix(suffix: &str) -> bool {
+    suffix.len() == STAGE_RANDOM_CHARS && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 fn control(path: &str) -> bool {
     #[cfg(windows)]
     let lower = path.to_ascii_lowercase();
@@ -251,9 +256,9 @@ fn control(path: &str) -> bool {
         LEDGER | NEXT | "archive/index.sqlite3" | "archive/index.sqlite3-journal"
     ) || !path.contains('/')
         && (is_lock_filename(path)
-            || path.strip_prefix(RECOVERY_STAGE).is_some_and(|s| {
-                s.len() == STAGE_RANDOM_CHARS && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            }))
+            || path
+                .strip_prefix(RECOVERY_STAGE)
+                .is_some_and(valid_stage_suffix))
 }
 
 fn cache_key(mut key: String) -> String {
@@ -430,9 +435,9 @@ impl CacheQuota {
                 .unwrap_or_default();
             let hash = parse_snapshot_filename(name).map(|(_, hash)| hash);
             if hash.is_none()
-                && !name.strip_prefix(STAGE_PREFIX).is_some_and(|s| {
-                    s.len() == STAGE_RANDOM_CHARS && s.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
+                && !name
+                    .strip_prefix(STAGE_PREFIX)
+                    .is_some_and(valid_stage_suffix)
             {
                 continue;
             }
@@ -1303,11 +1308,8 @@ mod tests {
         let store = SnapshotStore::with_quota(s.snapshots_dir(), 24_576, s.quota.clone()).unwrap();
         let saved = store.put_bytes(&run, "model-response", CONTENT).unwrap();
         let stage = s.snapshots_dir().join(&run).join(".tmp012AbC");
-        let mut held = s.quota.reserve(64).unwrap();
-        held.track_immutable(&stage.with_file_name("absent.json"), &stage)
-            .unwrap();
-        let interrupted = fs::read(root.join(LEDGER)).unwrap();
-        drop((held, store, s));
+        let interrupted = pending_ledger(&s.quota, &stage.with_file_name("absent.json"), &stage);
+        drop((store, s));
         fs::write(root.join(LEDGER), interrupted).unwrap();
         fs::write(&stage, b"unfinished").unwrap();
         let hold = fs::File::options()
@@ -1335,6 +1337,22 @@ mod tests {
             s.quota.remove(&stage).unwrap_err().code,
             "PROCESSING_WRITE_CONFLICT"
         );
+    }
+
+    #[test]
+    fn only_root_ledger_stages_with_the_exact_ascii_suffix_are_controls() {
+        assert!(control(".cache-ledger.next-0aZ123"));
+        assert_eq!(control(".CACHE-LEDGER.NEXT-0aZ123"), cfg!(windows));
+        for key in [
+            ".tmp0aZ123",
+            "snapshots/.cache-ledger.next-0aZ123",
+            ".cache-ledger.next-0aZ12",
+            ".cache-ledger.next-0aZ1234",
+            ".cache-ledger.next-0aZ12_",
+            ".cache-ledger.next-0aZ1é",
+        ] {
+            assert!(!control(key), "{key}");
+        }
     }
 
     #[test]
@@ -1566,6 +1584,13 @@ mod tests {
         );
     }
 
+    // 保存中断时确已落盘的登记。正常释放配额和文件句柄，重开前再写回当时的字节。
+    fn pending_ledger(quota: &Arc<CacheQuota>, target: &Path, stage: &Path) -> Vec<u8> {
+        let mut reservation = quota.reserve(128).unwrap();
+        reservation.track_immutable(target, stage).unwrap();
+        fs::read(quota.root.join(LEDGER)).unwrap()
+    }
+
     #[test]
     fn restart_can_account_for_both_links_at_the_exact_pending_ledger_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -1587,13 +1612,13 @@ mod tests {
             "model-request-{}.json",
             crate::infra::json::digest(CONTENT)
         ));
-        let temporary = folder.join(".tmp123456");
-        let mut reservation = session.quota.reserve(128).unwrap();
-        reservation.track_immutable(&path, &temporary).unwrap();
+        let temporary = folder.join(".tmp0aZ123");
+        let interrupted = pending_ledger(&session.quota, &path, &temporary);
+        assert_eq!(interrupted.len(), 286);
+        drop(session);
+        fs::write(dir.path().join(LEDGER), interrupted).unwrap();
         fs::write(&temporary, CONTENT).unwrap();
         fs::hard_link(&temporary, &path).unwrap();
-        std::mem::forget(reservation);
-        drop(session);
 
         let recovered = acquire();
         assert_eq!(
@@ -1610,26 +1635,43 @@ mod tests {
 
     #[test]
     fn mismatched_pending_links_are_not_recovered_as_owned() {
-        let dir = tempfile::tempdir().unwrap();
-        let quota = open(dir.path());
-        let root = quota.root.join("snapshots");
-        fs::create_dir(&root).unwrap();
-        let path = root.join(format!(
-            "input-{}.json",
-            crate::infra::json::digest(CONTENT)
-        ));
-        let temporary = root.join(".tmp123456");
-        let mut held = quota.reserve(128).unwrap();
-        held.track_immutable(&path, &temporary).unwrap();
-        fs::write(&temporary, b"unverified").unwrap();
-        fs::hard_link(&temporary, &path).unwrap();
-        std::mem::forget(held);
-        drop(quota);
-        let reopened = open(dir.path());
-        assert!(reopened.remove(&temporary).is_err());
-        assert!(reopened.check_snapshot(&path, true).is_err());
-        assert_eq!(fs::read(&temporary).unwrap(), b"unverified");
-        assert_eq!(fs::read(&path).unwrap(), b"unverified");
+        for (name, bytes) in [
+            (".tmp123456", b"unverified".as_slice()),
+            (".tmp0aZ12", CONTENT),
+            (".tmp0aZ1234", CONTENT),
+            (".tmp0aZ12_", CONTENT),
+            (".tmp0aZ1é", CONTENT),
+            (".TMP0aZ123", CONTENT),
+            (".cache-ledger.next-0aZ123", CONTENT),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let quota = open(dir.path());
+            let root = quota.root.join("snapshots");
+            fs::create_dir(&root).unwrap();
+            let path = root.join(format!(
+                "input-{}.json",
+                crate::infra::json::digest(CONTENT)
+            ));
+            let temporary = root.join(name);
+            let interrupted = pending_ledger(&quota, &path, &temporary);
+            drop(quota);
+            fs::write(dir.path().join(LEDGER), interrupted).unwrap();
+            fs::write(&temporary, bytes).unwrap();
+            fs::hard_link(&temporary, &path).unwrap();
+            let reopened = open(dir.path());
+            assert_eq!(
+                reopened.remove(&temporary).unwrap_err().code,
+                "PROCESSING_WRITE_CONFLICT",
+                "{name}"
+            );
+            assert_eq!(
+                reopened.check_snapshot(&path, true).unwrap_err().code,
+                "PROCESSING_WRITE_CONFLICT",
+                "{name}"
+            );
+            assert_eq!(fs::read(&temporary).unwrap(), bytes);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -1789,12 +1831,10 @@ mod tests {
         let s = acquire(0);
         let file = s.snapshots_dir().join(&path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let mut held = s.quota.reserve(128).unwrap();
-        held.track_immutable(&file, &file.with_file_name(".tmp123456"))
-            .unwrap();
-        fs::write(&file, CONTENT).unwrap();
-        std::mem::forget(held);
+        let interrupted = pending_ledger(&s.quota, &file, &file.with_file_name(".tmp123456"));
         drop(s);
+        fs::write(dir.path().join(LEDGER), interrupted).unwrap();
+        fs::write(&file, CONTENT).unwrap();
         for days in [8, 9] {
             let s = acquire(days);
             s.prune_snapshots().unwrap();
