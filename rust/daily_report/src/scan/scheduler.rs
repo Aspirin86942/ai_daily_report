@@ -31,6 +31,7 @@ thread_local! {
     pub(super) static SCAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+const PDF_LANES: usize = 2;
 const WORKING_SET_LIMIT: u64 = 52 * MIB;
 const PDF_WORKING_SET: u64 = 20 * MIB + MIB / 2;
 
@@ -39,7 +40,7 @@ pub(super) struct Scheduler<'a> {
     pdf_path: &'a Path,
     pub(super) profile: &'a NormalizedScannerSettings,
     pub(super) deadline: Instant,
-    pdf_clients: [Mutex<PdfClient>; 2],
+    pdf_clients: [Mutex<PdfClient>; PDF_LANES],
     pub pdf_activity: Arc<PdfActivity>,
     pool: Option<rayon::ThreadPool>,
     page_slots_left: u64,
@@ -411,7 +412,6 @@ impl<'a> Scheduler<'a> {
                 }
             };
             let job = Job {
-                index: *index,
                 query,
                 extract: true,
                 lane: Some(0),
@@ -522,7 +522,7 @@ impl<'a> Scheduler<'a> {
 
         loop {
             let free_lane = budget.lanes.iter().position(|busy| !busy);
-            let idle_workers: [bool; 2] = std::array::from_fn(|lane| {
+            let idle_workers: [bool; PDF_LANES] = std::array::from_fn(|lane| {
                 if !has_pdf || budget.lanes[lane] {
                     return false;
                 }
@@ -532,9 +532,7 @@ impl<'a> Scheduler<'a> {
                 }
                 client.is_running()
             });
-            let resident =
-                idle_workers.iter().filter(|&&running| running).count() as u64 * PDF_WORKING_SET;
-            let plan = |item: &'scope Work, extract, lane: Option<usize>| {
+            let plan = |item: &'scope Work, extract, lane| {
                 let query = item.query(hits, extract);
                 let cached = hits.get(&query.key).is_some();
                 let bytes = if cached {
@@ -542,36 +540,18 @@ impl<'a> Scheduler<'a> {
                 } else {
                     self.estimated_bytes(&files[item.index])
                 };
-                if (!cached && query.pdf_window.is_some() && lane.is_none())
-                    || budget.active == limit
-                    || (!cached
-                        && (budget.active != 0 || resident != 0)
-                        && parent_working_set() + budget.bytes + resident + bytes
-                            - if lane.is_some_and(|lane| idle_workers[lane]) {
-                                PDF_WORKING_SET
-                            } else {
-                                0
-                            }
-                            > WORKING_SET_LIMIT)
-                {
-                    return None;
-                }
-                Some((
-                    item,
-                    Job {
-                        index: item.index,
-                        query,
-                        extract,
-                        lane,
-                        bytes,
-                    },
-                    cached,
-                ))
+                let job = Job {
+                    query,
+                    extract,
+                    lane,
+                    bytes,
+                };
+                budget
+                    .can_start(job, cached, limit, &idle_workers, parent_working_set)
+                    .then_some((item, job, cached))
             };
-            let next_pdf = pdf
+            let next = pdf
                 .front()
-                .filter(|_| budget.extractions == 0 || budget.held < budget.extractions);
-            let next = next_pdf
                 .and_then(|&item| plan(item, budget.extractions > 0, free_lane))
                 .or_else(|| local.front().and_then(|&item| plan(item, false, None)));
             if let Some((item, job, cached)) = next {
@@ -580,14 +560,9 @@ impl<'a> Scheduler<'a> {
                 } else {
                     local.pop_front();
                 }
-                let file = &files[job.index];
+                let file = &files[item.index];
                 if let Some(scope) = scope.filter(|_| !cached && Instant::now() < self.deadline) {
-                    budget.active += 1;
-                    budget.held += u64::from(job.extract);
-                    budget.bytes += job.bytes;
-                    if let Some(lane) = job.lane {
-                        budget.lanes[lane] = true;
-                    }
+                    budget.reserve(job);
                     let done = done.clone();
                     scope.spawn_fifo(move |_| {
                         let result = catch_unwind(AssertUnwindSafe(|| self.execute(file, job)))
@@ -607,17 +582,12 @@ impl<'a> Scheduler<'a> {
                 let result =
                     read_cached(file, job.query, job.extract, hits, self.root, self.deadline)
                         .unwrap_or_else(|| self.execute(file, job));
-                results.push((job.index, budget.finish(item, result)));
+                results.push((item.index, budget.finish(item, result)));
             } else if budget.active != 0 {
                 let (item, job, result) = completed.recv().expect("scoped parser task completed");
-                budget.active -= 1;
-                budget.held -= u64::from(job.extract);
-                budget.bytes -= job.bytes;
-                if let Some(lane) = job.lane {
-                    budget.lanes[lane] = false;
-                }
-                results.push((job.index, budget.finish(item, result)));
-            } else if resident != 0 && (!pdf.is_empty() || !local.is_empty()) {
+                budget.release(job);
+                results.push((item.index, budget.finish(item, result)));
+            } else if idle_workers.contains(&true) && (!pdf.is_empty() || !local.is_empty()) {
                 // Retire idle processes so one large operation can use its full allowance.
                 for lane in 0..self.pdf_clients.len() {
                     self.client(lane).close();
@@ -786,7 +756,6 @@ fn read_cached(
 
 #[derive(Clone, Copy)]
 struct Job<'a> {
-    index: usize,
     query: &'a CacheQuery,
     extract: bool,
     lane: Option<usize>,
@@ -819,11 +788,61 @@ struct WaveBudget {
     held: u64,
     refunded: u64,
     active: usize,
-    lanes: [bool; 2],
+    lanes: [bool; PDF_LANES],
     bytes: u64,
 }
 
 impl WaveBudget {
+    fn can_start(
+        &self,
+        job: Job<'_>,
+        cached: bool,
+        limit: usize,
+        idle_workers: &[bool; PDF_LANES],
+        working_set: impl FnOnce() -> u64,
+    ) -> bool {
+        // 等在途提取结算后再决定下一份 PDF 是否只能分类，缓存同样服从此顺序。
+        if self.active == limit || (job.extract && self.held >= self.extractions) {
+            return false;
+        }
+        if cached {
+            return true;
+        }
+        if job.query.pdf_window.is_some() && job.lane.is_none() {
+            return false;
+        }
+        let resident =
+            idle_workers.iter().filter(|&&running| running).count() as u64 * PDF_WORKING_SET;
+        if self.active == 0 && resident == 0 {
+            return true;
+        }
+        // 本次估计已包含复用的 PDF 进程，其他空闲进程仍占用内存。
+        let reused = if job.lane.is_some_and(|lane| idle_workers[lane]) {
+            PDF_WORKING_SET
+        } else {
+            0
+        };
+        working_set() + self.bytes + resident + job.bytes - reused <= WORKING_SET_LIMIT
+    }
+
+    fn reserve(&mut self, job: Job<'_>) {
+        self.active += 1;
+        self.held += u64::from(job.extract);
+        self.bytes += job.bytes;
+        if let Some(lane) = job.lane {
+            self.lanes[lane] = true;
+        }
+    }
+
+    fn release(&mut self, job: Job<'_>) {
+        self.active -= 1;
+        self.held -= u64::from(job.extract);
+        self.bytes -= job.bytes;
+        if let Some(lane) = job.lane {
+            self.lanes[lane] = false;
+        }
+    }
+
     fn finish(&mut self, item: &Work, mut result: Completed) -> Completed {
         if let Some(window) = &item.body.pdf_window {
             let pages = window.max_pages;
@@ -900,9 +919,8 @@ fn deadline_outcome(file: &Candidate) -> Outcome {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unknown_dispatch_does_not_return_pages_even_with_zero_confirmed_writes() {
-        let work = Work {
+    fn pdf_work() -> Work {
+        Work {
             index: 0,
             body: CacheQuery {
                 key: CacheKey {
@@ -918,7 +936,138 @@ mod tests {
                 }),
             },
             inspection: None,
+        }
+    }
+
+    #[test]
+    fn admission_counts_idle_processes_once_and_keeps_a_route_for_large_files() {
+        let work = pdf_work();
+        let budget = WaveBudget::default();
+        let job = Job {
+            query: &work.body,
+            extract: false,
+            lane: Some(0),
+            bytes: PDF_WORKING_SET + MIB,
         };
+        let threshold = WORKING_SET_LIMIT - PDF_WORKING_SET - job.bytes;
+        for (additional, permitted) in [(0, true), (1, false)] {
+            assert_eq!(
+                budget.can_start(job, false, 1, &[true, true], || threshold + additional),
+                permitted
+            );
+        }
+        // 首个任务独占进程时允许超出目标，否则大文件会永远留在队首。
+        let large = Job {
+            bytes: WORKING_SET_LIMIT + 1,
+            ..job
+        };
+        assert!(budget.can_start(large, false, 1, &[false, false], || panic!("no pressure")));
+        assert!(!budget.can_start(large, false, 1, &[false, true], || 0));
+    }
+
+    #[test]
+    fn cache_bypasses_pdf_lane_and_memory_but_obeys_the_concurrency_limit() {
+        let work = pdf_work();
+        let budget = WaveBudget {
+            active: 2,
+            lanes: [true, true],
+            bytes: WORKING_SET_LIMIT,
+            ..WaveBudget::default()
+        };
+        let job = Job {
+            query: &work.body,
+            extract: false,
+            lane: None,
+            bytes: 0,
+        };
+        for (cached, limit, permitted) in [(false, 3, false), (true, 3, true), (true, 2, false)] {
+            assert_eq!(
+                budget.can_start(job, cached, limit, &[false, false], || panic!(
+                    "unnecessary probe"
+                )),
+                permitted
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_completion_releases_only_its_own_resources() {
+        let work = pdf_work();
+        let local_query = CacheQuery {
+            key: work.body.key.clone(),
+            pdf_window: None,
+        };
+        let pdf = Job {
+            query: &work.body,
+            extract: true,
+            lane: Some(0),
+            bytes: PDF_WORKING_SET,
+        };
+        let local = Job {
+            query: &local_query,
+            extract: false,
+            lane: None,
+            bytes: MIB,
+        };
+        let mut budget = WaveBudget {
+            extractions: 1,
+            ..WaveBudget::default()
+        };
+        let next = Job {
+            lane: Some(1),
+            ..pdf
+        };
+        let idle = [false, false];
+
+        budget.reserve(pdf);
+        assert!(!budget.can_start(next, true, 3, &idle, || 0));
+        let threshold = WORKING_SET_LIMIT - pdf.bytes - local.bytes;
+        assert!(budget.can_start(local, false, 3, &idle, || threshold));
+        assert!(!budget.can_start(local, false, 3, &idle, || threshold + 1));
+        budget.reserve(local);
+        budget.release(local);
+        assert_eq!(
+            (budget.active, budget.held, budget.bytes),
+            (1, 1, pdf.bytes)
+        );
+        assert_eq!(budget.lanes, [true, false]);
+        assert!(!budget.can_start(next, false, 3, &idle, || 0));
+        budget.release(pdf);
+        budget.finish(&work, Completed::new(Outcome::Omitted("not dispatched")));
+        assert_eq!((budget.active, budget.held, budget.bytes), (0, 0, 0));
+        assert_eq!(budget.lanes, [false, false]);
+        assert_eq!((budget.extractions, budget.refunded), (1, 2));
+        assert!(budget.can_start(next, false, 3, &idle, || 0));
+
+        budget.reserve(next);
+        let mut result = cached_pdf(2, None, None, false);
+        result.classification.status = ClassifyStatus::TextInParseWindow;
+        result.extraction_slot = true;
+        budget.release(next);
+        budget.finish(
+            &work,
+            Completed {
+                pdf: Some(Box::new(result)),
+                attempted: true,
+                ..Completed::new(Outcome::Omitted("already extracted"))
+            },
+        );
+        assert_eq!(budget.extractions, 0);
+        assert!(budget.can_start(
+            Job {
+                extract: false,
+                ..pdf
+            },
+            false,
+            1,
+            &idle,
+            || 0
+        ));
+    }
+
+    #[test]
+    fn unknown_dispatch_does_not_return_pages_even_with_zero_confirmed_writes() {
+        let work = pdf_work();
         let mut unknown = cached_pdf(2, None, None, false);
         unknown.classification.status = ClassifyStatus::Unknown;
         for pdf in [None, Some(Box::new(unknown))] {
