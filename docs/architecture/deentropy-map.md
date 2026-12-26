@@ -2,7 +2,7 @@
 
 ## 当前产品与代码入口
 
-本轮以 `86acc72` 为起点，按 `6b17538` 的生产源码和 Cargo 编译目标复核。实际部署需单独读回 Windows 任务及配置。[运行记录](../current-state.md)与[性能复核](performance-20261213.md)保留当时的验收范围。[进度台账](deentropy-progress.md)跟踪源码治理和待确认事项。
+本轮以 `86acc72` 为起点，按 `a0e1443` 的生产源码和 Cargo 编译目标复核。实际部署需单独读回 Windows 任务及配置。[运行记录](../current-state.md)与[性能复核](performance-20261213.md)保留当时的验收范围。[进度台账](deentropy-progress.md)跟踪源码治理和待确认事项。
 
 用户通过 Windows 命令行或计划任务生成个人日报，在 Markdown 正文中查看事项、在独立附件中查看原文与范围。交互契约是 CLI 参数、退出码、JSON 与模板。本仓库的运行入口见 [main.rs](../../rust/daily_report/src/main.rs)，历史部署以[运行状态记录](../current-state.md)为准。
 
@@ -40,12 +40,12 @@ flowchart LR
 | --- | --- | --- |
 | 输入、配置与身份 | `cli` 解析参数，`config` 合并默认值、指定配置和环境变量。`AppConfig::personal_scan` 判定个人模式，`Recovery` 定义个人工作时限、收尾时限和报告锁等待，`scan::config` 生成解析配置 | 配置与恢复指纹由固定样本验证。程序和解析器分别定义身份输入，共用文件校验与哈希规则。解析器变更需配套构建工作进程 |
 | 扫描与解析 | `scan::scheduler` 管理每轮派发预算，`scan::snapshot` 决定回放或重扫，`scan::allocation` 分配摘录，`scan::reason` 定义跨模块的原始缺口原因。`daily_parsers` 定义各格式的提取、范围和持久标签。`pdf_worker` 管理 PDFium | `PdfPageAudit` 核对计划内的页码和首个文字页。协议和缓存分别验证中断与完整性。61 个持久标签按历史样本双向验证 |
-| 权限与外部服务 | `evidence` 判定材料使用范围，`run` 在发送前和生成报告时复核，`publish` 在待发布的详版报告首次写出时再次核验。`config::ModelRoute` 区分本机与网关，`Llm::verified_token_limits` 提供容量信息，`model::plan` 计算请求预算，`model::transport` 执行网络请求，`model::response` 解释响应 | 配置状态、任务计划和请求准入共用容量定义。预览、已发请求、结果未知和权限变化均有独立测试 |
+| 权限与外部服务 | `evidence` 判定材料使用范围，`run` 在发送前和生成报告时复核，`publish` 在待发布的详版报告首次写出时再次核验。`config::ModelRoute` 区分本机与网关，`Llm::verified_token_limits` 提供容量信息，`model::plan` 计算请求预算，`model::transport` 执行网络请求，`model::response` 分类响应，仅使用本地固定文案和 HTTP 状态生成外部错误摘要 | 配置状态、任务计划和请求准入共用容量定义。预览、已发请求、结果未知和权限变化均有独立测试 |
 | 运行与恢复 | `run::personal` 负责编排，`PersonalInput::report_for_run` 按冻结输入 v5、v6、v7 组装结果。`model::personal::step` 选择历史提示词和精简规则，`model::runner` 执行计划。`store` 持久化运行阶段与调用，`snapshots` 拥有快照文件名 | 恢复使用保存的输入和调用台账。已落库待发布的运行优先恢复，历史提示词、正文和附件均有字节校验 |
-| 表现与检索 | `reports` 验证内容，使用 `active_template!` 嵌入模板，负责正文试排、渲染与附件标注。`publish` 协调附件和正文，`search::refresh` 编排同步与重建，`search::storage` 维护索引结构和读写 | `reports` 不依赖 `scan`，`publish` 不依赖 `processing_cache`。历史模板与提示词按版本回放，搜索消费发布的文本与范围 |
+| 表现与检索 | `reports` 验证内容，使用 `active_template!` 嵌入模板，负责正文试排、渲染与附件标注。`publish` 协调附件和正文，`search::refresh` 编排同步与重建，`search::storage` 维护索引结构和读写。存储和附件提取均用 `search::types` 核对来源范围 | `reports` 不依赖 `scan`，`publish` 不依赖 `processing_cache`。历史模板与提示词按版本回放，搜索消费发布的文本与范围 |
 | 数据与并发 | `store` 拥有报告库，`store::queries` 拥有恢复、健康和回滚共用的待处理条件。`scan::cache` 拥有扫描索引，`processing_cache` 拥有临时配额账本、快照目录与处理锁 | 数据库事务、报告字节锁、健康文件独占锁和不可变文件各有自己的生存期。[状态载体与路径](#当前状态所有权) |
 | 错误、日志与运维 | `ReportError::as_json` 统一 CLI 和日志中的错误字段，`ReportError` 给出整次运行的重试建议，`model` 管理步骤内重试，`health` 汇总诊断，`operations` 生成任务定义和日志，`main` 返回退出码 0、1、2 或 3 | PowerShell 比对 Windows 任务的动作与各个触发器，调度替身验证与计划不符的情形 |
-| 测试、构建与历史工具 | Cargo 声明产品入口与依赖。PowerShell 脚本负责打包、校验与任务运维。Python 工具负责构建身份、合成材料和历史文件维护 | 架构检查读取实际编译目标与源码。历史压缩的清单扫描、回退预检及实际处理共用批次计数。去重按组检查 |
+| 测试、构建与历史工具 | Cargo 声明产品入口与依赖。PowerShell 脚本负责打包、校验与任务运维。Python 工具负责构建身份、合成材料和历史文件维护 | 架构检查读取实际编译目标与源码，覆盖条件模块路径、解析身份排除与直接嵌入资源。历史压缩的清单扫描、回退预检及实际处理共用批次计数。去重按组检查 |
 
 模板拥有日报的可见版式。仓库中的 `.archify` 保存有日期的架构图，`outputs` 和受版本管理的 `.artifacts` 保存历史资料。当前产品、离线验收工具及历史资料按各自入口核对。[任务池](deentropy-progress.md)记录已核实的重复与治理结果，[决策记录](deentropy-adr.md)说明兼容边界与待确认事项。
 
@@ -102,7 +102,7 @@ flowchart LR
 | --- | --- | --- |
 | `reports.sqlite3` 中的运行、调用、报告和附件字节 | `store::core::write_transaction` 管理运行、调用与发布等业务写入的提交，`store::queries` 定义待处理条件 | `run::personal` 续跑，`publish` 恢复输出，`health` 通过只读事务核对 |
 | `scan_cache_v4.sqlite3` 中的解析结果、负缓存和扫描快照 | `scan::cache` 校验身份、窗口及页观察，`ScanCache::write_transaction` 统一写入或清理、容量淘汰与提交后检查点 | `scan` 按解析器及配置身份查询。同库可保留新旧记录，健康检查验证索引结构 |
-| `report_search.sqlite3` 派生检索索引 | `search::refresh` 从已保存的报告重建或增量同步，`search::storage` 中的 `IndexUpdate` 管理版本与完整性，`ReportRegistry` 管理报告登记和片段 | `search` 查询片段和位置，报告正文以业务库为准 |
+| `report_search.sqlite3` 派生检索索引 | `search::refresh` 从已保存的报告重建或增量同步，`search::storage` 中的 `IndexUpdate` 管理版本与完整性，`ReportRegistry` 管理报告登记和片段 | v7 的 `context_ranges_revision` 记录范围核验进度，旧写入方修改片段时由触发器清除。报告正文以业务库为准 |
 | `daily_cache` 配额与不可变输入 | `processing_cache` 负责处理锁、数据及台账空间和保留期。`snapshots::SnapshotStore` 核对不可变内容，按每个模型步骤的实际请求和计划计算写入峰值 | `model::runner` 先复用已验证的响应，再按需申请新调用。个人续跑按保存的引用读取。历史 `run_snapshots` 使用原目录规则 |
 | 已发布的 Markdown 正文和附件 | `publish` 先安装不可变附件，再发布正文 | `repair-output` 从业务库恢复，外部修改的文件受冲突检查保护 |
 | 健康结果与调度日志 | `health` 写健康文件，PowerShell 加入任务读回，两者共用健康发布锁。`operations` 写调度事件 | `health_notify.ps1` 读取指定 UTF-8 文件，执行失败与通知失败单独记录 |
@@ -110,7 +110,7 @@ flowchart LR
 
 ### 复核规则归属
 
-`single_source_of_truth_invariants` 按业务领域分为 14 项检查。`6b17538` 导出 105 条具名规则，涉及 50 个生产文件。各组共用一次生产语法树解析，失败时标明断言位置和越界文件。下列 PowerShell 命令导出实际命中的生产文件，路径相对 `rust/`。使用原来的名称作为过滤前缀可运行全部分组，精确运行单组时使用完整测试名。
+`single_source_of_truth_invariants` 按业务领域分为 14 项检查。`a0e1443` 导出 106 条具名规则，涉及 50 个生产文件。各组共用一次生产语法树解析，失败时标明断言位置和越界文件。下列 PowerShell 命令导出实际命中的生产文件，路径相对 `rust/`。使用原来的名称作为过滤前缀可运行全部分组，精确运行单组时使用完整测试名。
 
 ```powershell
 $previousEncoding = [Console]::OutputEncoding
@@ -135,11 +135,11 @@ cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test ar
 
 导出的 `rule` 是规则或持久化标签，`files` 是当前命中的文件。每条规则在[归属测试](../../rust/daily_report/tests/architecture_contracts/single_source_of_truth_invariants.rs)中定义匹配条件和允许范围。扫描与报告各自保留两个同名原因值，PDF 限额涉及协议和请求构造，SQLite 打开方式区分共享连接与扫描缓存。对于这些有多处命中的规则，应按业务语义复核。检查覆盖明确的标记、字段访问、调用和静态 SQL，无法证明运行时拼接的 SQL、任意宏展开和全部类型推导的归属。
 
-105 条规则中有 12 条通过 [Cargo 依赖和源码路径检查](../../rust/daily_report/tests/architecture_contracts.rs)约束外部库的使用范围。检查按产品清单解析普通依赖名和改名，排除开发、构建与纯测试引用。它只能识别显式路径，无法追踪任意内部重导出。模型模块经报告模块访问模板引擎的路径另有依赖图检查。
+106 条规则中有 12 条通过 [Cargo 依赖和源码路径检查](../../rust/daily_report/tests/architecture_contracts.rs)约束外部库的使用范围。检查按产品清单解析普通依赖名和改名，排除开发、构建与纯测试引用。它只能识别显式路径，无法追踪任意内部重导出。模型模块经报告模块访问模板引擎的路径另有依赖图检查。
 
 ### 如何复核当前依赖图
 
-下表按同一口径对照 2026-12-26 的起点 `86acc72` 与验收代码 `6b17538`。四个入口在两次检查中均无环。每对节点只计一次，跨目标引用按调用方顶层模块汇总。每条边保留一个引用位置。明细可用本节命令重新导出，避免在源码中保存会随行号变化的图副本。
+下表按同一口径对照 2026-12-26 的起点 `86acc72` 与验收代码 `a0e1443`。四个入口在两次检查中均无环。每对节点只计一次，跨目标引用按调用方顶层模块汇总。每条边保留一个引用位置。明细可用本节命令重新导出，避免在源码中保存会随行号变化的图副本。
 
 | 编译入口 | 节点 | 目标内直接依赖 | 跨目标显式引用 |
 | --- | ---: | ---: | ---: |
