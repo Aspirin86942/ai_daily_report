@@ -23,9 +23,7 @@ fn has_large_daily(snapshot: &Transaction<'_>) -> rusqlite::Result<bool> {
     {
         return Ok(false);
     }
-    if snapshot.pragma_query_value(None, "encoding", |row| {
-        Ok(row.get_ref(0)?.as_str()? == "UTF-8")
-    })? {
+    if crate::infra::sqlite::uses_utf8(snapshot)? {
         return snapshot.query_one(
             "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE octet_length(raw_json)>=?)",
             [LARGE_DAILY_BYTES as i64],

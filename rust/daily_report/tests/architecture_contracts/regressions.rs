@@ -732,6 +732,25 @@ fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
 }
 
 #[test]
+fn registry_ownership_checks_the_write_target_and_retains_read_only_joins() {
+    for sql in [
+        "REPLACE INTO indexed_reports(a) VALUES (?)",
+        "INSERT OR REPLACE INTO main.[indexed_reports](a) VALUES (?)",
+        "update OR IGNORE INDEXED_REPORTS set raw_sha256=?",
+        "delete FROM indexed_reports WHERE kind=?",
+    ] {
+        assert!(super::writes_indexed_reports(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM indexed_reports",
+        "SELECT * FROM fragments JOIN indexed_reports USING(kind,report_key)",
+        "DELETE FROM indexed_reports_backup",
+    ] {
+        assert!(!super::writes_indexed_reports(sql), "{sql}");
+    }
+}
+
+#[test]
 fn phase_ownership_matches_whole_sets_in_any_order() {
     let expected = &["'generating'", "'prepared'"];
     assert!(super::has_phase_set(

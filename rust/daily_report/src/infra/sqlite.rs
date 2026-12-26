@@ -26,6 +26,13 @@ pub(crate) fn check_db_path(path: &Path, code: &'static str) -> Result<(), Repor
     reject_redirects(path, code).map_err(|error| ReportError::new(code, error.message))
 }
 
+/// SQLite 的 BLOB 偏移和字节长度取决于数据库编码，只有 UTF-8 能直接使用 Rust 字符串偏移。
+pub(crate) fn uses_utf8(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.pragma_query_value(None, "encoding", |row| {
+        Ok(row.get_ref(0)?.as_str()? == "UTF-8")
+    })
+}
+
 pub fn open_read_only_nolock(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         path,

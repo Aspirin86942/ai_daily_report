@@ -2,8 +2,11 @@ use super::{
     terms,
     types::{index_error, source_error, Fragment, IndexSummary, SEARCH_INDEX_ERROR},
 };
-use crate::{infra::sqlite::open_read_write_index, ReportError};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use crate::{
+    infra::sqlite::{open_read_write_index, uses_utf8},
+    ReportError,
+};
+use rusqlite::{params, Connection, OptionalExtension, Statement, Transaction};
 use std::{collections::BTreeMap, path::Path, sync::LazyLock, time::Duration};
 
 const INDEX_VERSION: &str = "7";
@@ -61,7 +64,7 @@ fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, Strin
 
 /// 索引更新始终绑定最初检查过归属的写事务，修订号只在片段及统计全部就绪后写回。
 pub(super) struct IndexUpdate<'a> {
-    pub(super) index: &'a Connection,
+    index: &'a Connection,
     metadata: BTreeMap<String, String>,
     pub(super) force: bool,
     restore_guards: bool,
@@ -94,7 +97,37 @@ impl<'a> IndexUpdate<'a> {
         (value(SOURCE_REVISION), value(CHECKED_REVISION))
     }
 
-    pub(super) fn record_summary(
+    pub(super) fn reports(&self) -> Result<ReportRegistry<'_>, ReportError> {
+        let previous = if self.force {
+            initialize(self.index)?;
+            BTreeMap::new()
+        } else {
+            self.index
+                .prepare("SELECT kind, report_key, raw_sha256 FROM indexed_reports")
+                .map_err(index_error)?
+                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))
+                .map_err(index_error)?
+                .collect::<Result<_, _>>()
+                .map_err(index_error)?
+        };
+        let utf8 = uses_utf8(self.index).map_err(index_error)?;
+        let upsert = self.index.prepare(
+            "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256,fragments=excluded.fragments"
+        ).map_err(index_error)?;
+        Ok(ReportRegistry {
+            update: self,
+            previous,
+            utf8,
+            upsert,
+            summary: IndexSummary {
+                index_rebuilt: self.force,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn record_summary(
         &self,
         mut summary: IndexSummary,
         latest: Option<String>,
@@ -141,6 +174,77 @@ impl<'a> IndexUpdate<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// 一次扫描中未被命中的旧登记留到最后再删除，避免在源库读取失败时提前认定报告已删除。
+pub(super) struct ReportRegistry<'a> {
+    update: &'a IndexUpdate<'a>,
+    previous: BTreeMap<(String, String), String>,
+    utf8: bool,
+    upsert: Statement<'a>,
+    summary: IndexSummary,
+}
+
+impl ReportRegistry<'_> {
+    pub(super) fn sync(
+        &mut self,
+        kind: &str,
+        key: &str,
+        hash: &str,
+        extract: impl FnOnce() -> Vec<Fragment>,
+    ) -> rusqlite::Result<()> {
+        self.summary.source_rows_read += 1;
+        let old = if self.previous.is_empty() {
+            None
+        } else {
+            self.previous.remove(&(kind.to_owned(), key.to_owned()))
+        };
+        if old.as_deref() == Some(hash) {
+            return Ok(());
+        }
+        let index = self.update.index;
+        self.summary.index_rebuilt = true;
+        if old.is_some() {
+            delete_report(index, kind, key)?;
+        }
+        // 未变报告无需提取，内容不可索引的报告也必须保留新哈希和零片段登记。
+        let fragments = extract();
+        self.upsert
+            .execute(params![kind, key, hash, fragments.len() as i64])?;
+        if !fragments.is_empty() {
+            insert_report(index, kind, key, fragments, self.utf8)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        mut self,
+        count: i64,
+        latest: Option<String>,
+        tables: String,
+    ) -> Result<IndexSummary, ReportError> {
+        let index = self.update.index;
+        for (kind, key) in self.previous.into_keys() {
+            self.summary.index_rebuilt = true;
+            delete_report(index, &kind, &key).map_err(index_error)?;
+            index
+                .execute(
+                    "DELETE FROM indexed_reports WHERE kind=?1 AND report_key=?2",
+                    params![kind, key],
+                )
+                .map_err(index_error)?;
+        }
+        if self.update.force {
+            optimize(index).map_err(index_error)?;
+        }
+        self.summary.source_count = count;
+        (self.summary.indexed_fragments, self.summary.skipped_reports) = index.query_one(
+            "SELECT coalesce(sum(fragments),0),count(*) FILTER (WHERE fragments=0) FROM indexed_reports",
+            [],
+            |row| row.try_into(),
+        ).map_err(index_error)?;
+        self.update.record_summary(self.summary, latest, tables)
     }
 }
 
@@ -406,7 +510,7 @@ fn guard_changes(index: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn initialize(index: &Connection) -> Result<(), ReportError> {
+fn initialize(index: &Connection) -> Result<(), ReportError> {
     let available = index
         .query_one("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| {
             r.get::<_, bool>(0)
@@ -469,7 +573,7 @@ pub(super) fn initialize(index: &Connection) -> Result<(), ReportError> {
     Ok(())
 }
 
-pub(super) fn optimize(index: &Connection) -> rusqlite::Result<()> {
+fn optimize(index: &Connection) -> rusqlite::Result<()> {
     for &(table, _, _) in INDEXES {
         index.execute(
             &format!("INSERT INTO {table}({table}) VALUES('optimize')"),
@@ -479,7 +583,7 @@ pub(super) fn optimize(index: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn delete_report(index: &Connection, kind: &str, key: &str) -> rusqlite::Result<()> {
+fn delete_report(index: &Connection, kind: &str, key: &str) -> rusqlite::Result<()> {
     for &(table, view, columns) in INDEXES {
         index
             .prepare_cached(&format!(
@@ -505,7 +609,7 @@ fn ordinary_padding(raw: &str, encoded: &str, has_nul: bool) -> usize {
         - if has_nul { raw.chars().count() } else { 0 }
 }
 
-pub(super) fn insert_report(
+fn insert_report(
     index: &Connection,
     kind: &str,
     key: &str,

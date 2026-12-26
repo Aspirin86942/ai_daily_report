@@ -624,6 +624,63 @@ fn older_row_replacement_and_deletion_refresh_only_its_fragments() {
 }
 
 #[test]
+fn replacement_by_unreadable_text_keeps_a_zero_fragment_registration_until_removal() {
+    let fixture = Fixture::managed();
+    let source = fixture.database();
+    let date = "2026-10-12";
+    Fixture::managed_daily(&source, date, "旧检索记录");
+    fixture.execute(&reindex());
+    let entries = || -> Vec<(String, i64)> {
+        fixture.index().prepare("SELECT raw_sha256,fragments FROM indexed_reports WHERE kind='daily' AND report_key=?").unwrap()
+            .query_map([date], |row| row.try_into()).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let initial = entries();
+    assert_eq!(initial[0].1, 1);
+    let corrupt = || {
+        source
+            .execute(
+                "UPDATE daily_reports SET raw_json='{broken' WHERE date=?",
+                [date],
+            )
+            .unwrap()
+    };
+    corrupt();
+    let result = fixture.execute(&arguments("旧检索记录"));
+    assert_eq!(result["total"], 0);
+    assert_eq!(result["source_rows_read"], 1);
+    assert_eq!(
+        entries(),
+        vec![(
+            "be302461cda285db3ed2d45fb767b23e08ca8808b35a638009937df22b332d73".into(),
+            0
+        )]
+    );
+    assert_eq!(fixture.meta()["skipped_reports"], "1");
+    assert_eq!(
+        fixture.execute(&arguments("旧检索记录"))["source_rows_read"],
+        0
+    );
+    Fixture::managed_daily(&source, date, "旧检索记录");
+    assert_eq!(fixture.execute(&arguments("旧检索记录"))["total"], 1);
+    assert_eq!(entries(), initial);
+    assert_eq!(fixture.meta()["skipped_reports"], "0");
+    corrupt();
+    assert_eq!(fixture.execute(&arguments("旧检索记录"))["total"], 0);
+    assert_eq!(fixture.meta()["skipped_reports"], "1");
+    source
+        .execute("DELETE FROM daily_reports WHERE date=?", [date])
+        .unwrap();
+    assert_eq!(fixture.execute(&arguments("旧检索记录"))["total"], 0);
+    assert!(entries().is_empty());
+    assert_eq!(fixture.meta()["source_count"], "0");
+    assert_eq!(fixture.meta()["skipped_reports"], "0");
+    assert_eq!(
+        fixture.execute(&arguments("旧检索记录"))["source_rows_read"],
+        0
+    );
+}
+
+#[test]
 fn changed_row_counts_and_timestamps_automatically_rebuild() {
     let fixture = Fixture::sample();
     fixture.execute(&arguments("审批"));

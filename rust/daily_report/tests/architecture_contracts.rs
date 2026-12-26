@@ -506,9 +506,34 @@ fn has_phase_set(sql: &str, sorted: &[&str]) -> bool {
     })
 }
 
+fn writes_indexed_reports(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    if !sql.contains("indexed_reports") {
+        return false;
+    }
+    let words: Vec<_> = sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        let before = words[..i].strip_suffix(&["main"]).unwrap_or(&words[..i]);
+        *word == "indexed_reports"
+            && matches!(
+                before,
+                [.., "into"] | [.., "update"] | [.., "update", "or", _] | [.., "delete", "from"]
+            )
+    })
+}
+
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    assert_owners(
+        "indexed report writes",
+        report,
+        &["search/storage.rs"],
+        |tokens| tokens.strings.iter().any(|sql| writes_indexed_reports(sql)),
+    );
     for marker in ["index_meta", "checked_revision", "source_revision"] {
         assert_owners(
             marker,
