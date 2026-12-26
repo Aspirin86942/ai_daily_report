@@ -596,7 +596,7 @@ fn parse_pdf(
         }
     };
     let negative = response.negative_kind();
-    let ocr = matches!(wire.parse.parser_limits, ParserLimits::PdfImageOcr { .. });
+    let ocr = wire.ocr_pages().is_some();
     let scan = PdfScan {
         extraction_slot: extract
             && response.classification.status == ClassifyStatus::TextInParseWindow,

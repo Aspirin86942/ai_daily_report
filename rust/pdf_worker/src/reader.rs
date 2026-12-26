@@ -6,8 +6,7 @@ use crate::{
 use daily_parsers::{
     contract::{
         AuditTextBuilder, ClassifyResult, ClassifyStatus, ContentUnitKind, ParseResult,
-        ParserLimits, PdfPageAudit, PdfPageObservation, SourceRange, SourceRangeUnit,
-        WorkerDiagnostic,
+        PdfPageAudit, PdfPageObservation, SourceRange, SourceRangeUnit, WorkerDiagnostic,
     },
     pdf_wire::{open_pinned_pdfium, InspectAndExtract, PdfResponse},
 };
@@ -136,13 +135,14 @@ impl PdfReader {
         #[cfg(feature = "ocr")]
         let mut image_pages = BTreeMap::new();
         let mut first_text_page = None;
+        let ocr_pages = request.ocr_pages();
         for number in request.inspection_pages(count) {
             let page = inspection.load_page(document, number, state)?;
             let text = page.text()?;
             let raw = text.inside_rect(excerpt::page_bounds(&page));
             let has_text = raw.chars().any(is_valid_text_char);
             let has_image = page_images(&page);
-            if request.extract && matches!(request.parse.parser_limits, ParserLimits::Pdf { .. }) {
+            if request.extract && ocr_pages.is_none() {
                 // All previously inspected pages have no usable text. Keep only the first text page.
                 let formatted = if has_text {
                     excerpt::format_page_text(&page, &text, raw)
@@ -162,10 +162,7 @@ impl PdfReader {
                 has_image,
             });
             #[cfg(feature = "ocr")]
-            if request.extract
-                && matches!(&request.parse.parser_limits,
-                    ParserLimits::PdfImageOcr { selected_pages, .. } if selected_pages.contains(&number))
-            {
+            if request.extract && ocr_pages.is_some_and(|pages| pages.contains(&number)) {
                 image_pages.insert(number, page);
             }
             if has_text {
@@ -182,34 +179,20 @@ impl PdfReader {
         if !request.can_extract(status) {
             return Ok((status, None));
         }
-        if matches!(
-            request.parse.parser_limits,
-            ParserLimits::PdfImageOcr { .. }
-        ) && !inspection.audit.all_pages_are_images(count)
-        {
+        if ocr_pages.is_some() && !inspection.audit.all_pages_are_images(count) {
             return Ok((
                 status,
                 Some(Err(PdfError::OcrIneligible.diagnostic(request))),
             ));
         }
         let pages = request.extraction_pages(count, first_text_page);
-        let excerpt_max_chars = match request.parse.parser_limits {
-            ParserLimits::Pdf {
-                excerpt_max_chars, ..
-            }
-            | ParserLimits::PdfImageOcr {
-                excerpt_max_chars, ..
-            } => excerpt_max_chars,
-        };
+        let excerpt_max_chars = request.excerpt_max_chars();
         let mut builder = AuditTextBuilder::new(excerpt_max_chars, "pdf");
         let extracted = if pages.is_empty()
             || pages.iter().any(|&page| !(1..=count).contains(&page))
         {
             Err(PdfError::Pages)
-        } else if matches!(
-            request.parse.parser_limits,
-            ParserLimits::PdfImageOcr { .. }
-        ) {
+        } else if ocr_pages.is_some() {
             #[cfg(feature = "ocr")]
             {
                 use daily_parsers::contract::OCR_TIMEOUT_MS;

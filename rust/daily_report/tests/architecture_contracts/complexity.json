@@ -3,7 +3,7 @@
   "daily_parsers/src/lib.rs::contract": {"statements":153,"branches":114,"nesting":2},
   "daily_parsers/src/lib.rs::discovery": {"statements":435,"branches":251,"nesting":5},
   "daily_parsers/src/lib.rs::office": {"statements":2105,"branches":1182,"nesting":8},
-  "daily_parsers/src/lib.rs::pdf_wire": {"statements":100,"branches":88,"nesting":2},
+  "daily_parsers/src/lib.rs::pdf_wire": {"statements":103,"branches":87,"nesting":2},
   "daily_parsers/src/lib.rs::settings": {"statements":160,"branches":112,"nesting":3},
   "daily_parsers/src/lib.rs::text": {"statements":686,"branches":359,"nesting":6},
   "daily_report/src/lib.rs::<crate root>": {"statements":5,"branches":0,"nesting":0},
@@ -30,6 +30,6 @@
   "pdf_worker/src/main.rs::error": {"statements":8,"branches":12,"nesting":1},
   "pdf_worker/src/main.rs::excerpt": {"statements":233,"branches":114,"nesting":5},
   "pdf_worker/src/main.rs::ocr": {"statements":92,"branches":44,"nesting":3},
-  "pdf_worker/src/main.rs::reader": {"statements":103,"branches":45,"nesting":4},
+  "pdf_worker/src/main.rs::reader": {"statements":104,"branches":44,"nesting":4},
   "pdf_worker/src/main.rs::source": {"statements":68,"branches":39,"nesting":3}
 }

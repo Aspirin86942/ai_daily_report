@@ -528,6 +528,18 @@ fn writes_indexed_reports(sql: &str) -> bool {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    for variant in ["ParserLimits::Pdf", "ParserLimits::PdfImageOcr"] {
+        assert_owners(
+            variant,
+            "",
+            &[
+                "daily_parsers/src/contract/mod.rs",
+                "daily_parsers/src/pdf_wire.rs",
+                "daily_report/src/scan/parse.rs",
+            ],
+            |tokens| tokens.uses_member(variant, &["daily_parsers::contract", "crate::contract"]),
+        );
+    }
     assert_owners(
         "indexed report writes",
         report,

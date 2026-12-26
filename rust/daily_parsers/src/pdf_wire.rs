@@ -95,6 +95,25 @@ impl InspectAndExtract {
         pdf_sample_pages(page_count, self.inspect_max_pages, &self.policy_version)
     }
 
+    /// 普通 PDF 提取也可以显式选页，只有 OCR 路由需要缓存对应图像页。
+    pub fn ocr_pages(&self) -> Option<&[u64]> {
+        match &self.parse.parser_limits {
+            ParserLimits::Pdf { .. } => None,
+            ParserLimits::PdfImageOcr { selected_pages, .. } => Some(selected_pages),
+        }
+    }
+
+    pub fn excerpt_max_chars(&self) -> u64 {
+        match self.parse.parser_limits {
+            ParserLimits::Pdf {
+                excerpt_max_chars, ..
+            }
+            | ParserLimits::PdfImageOcr {
+                excerpt_max_chars, ..
+            } => excerpt_max_chars,
+        }
+    }
+
     pub fn extraction_pages(&self, page_count: u64, first_text_page: Option<u64>) -> Vec<u64> {
         let (limit, selected) = match &self.parse.parser_limits {
             ParserLimits::Pdf {
@@ -119,9 +138,9 @@ impl InspectAndExtract {
 
     pub fn can_extract(&self, status: ClassifyStatus) -> bool {
         self.extract
-            && match self.parse.parser_limits {
-                ParserLimits::Pdf { .. } => status == ClassifyStatus::TextInParseWindow,
-                ParserLimits::PdfImageOcr { .. } => status == ClassifyStatus::NoTextInParseWindow,
+            && match self.ocr_pages() {
+                None => status == ClassifyStatus::TextInParseWindow,
+                Some(_) => status == ClassifyStatus::NoTextInParseWindow,
             }
     }
 }
@@ -204,10 +223,8 @@ impl PdfResponse {
         if self.extraction.is_some() != request.can_extract(classification.status) {
             return Err("PDF extraction does not match the request".into());
         }
-        if matches!(
-            request.parse.parser_limits,
-            ParserLimits::PdfImageOcr { .. }
-        ) && self.extraction.as_ref().is_some_and(Result::is_ok)
+        if request.ocr_pages().is_some()
+            && self.extraction.as_ref().is_some_and(Result::is_ok)
             && !classification.page_audit.as_ref().is_some_and(|audit| {
                 audit.all_pages_are_images(classification.page_count.unwrap_or(0))
             })
@@ -248,19 +265,11 @@ fn validate_extraction(
     first_text_page: Option<u64>,
 ) -> Result<(), String> {
     parsed.validate()?;
-    let (limit, label) = match request.parse.parser_limits {
-        ParserLimits::Pdf {
-            excerpt_max_chars, ..
-        } => (excerpt_max_chars, None),
-        ParserLimits::PdfImageOcr {
-            excerpt_max_chars, ..
-        } => (excerpt_max_chars, Some(OCR_RANGE_LABEL)),
-    };
     if parsed.file_path != request.parse.file_path
         || parsed.file_type != request.parse.file_type
         || parsed.parser_backend != request.parse.backend
         || parsed.observed_source_version != request.parse.expected_source_version
-        || parsed.content.chars().count() as u64 > limit
+        || parsed.content.chars().count() as u64 > request.excerpt_max_chars()
     {
         return Err("PDF extraction identity or size mismatch".into());
     }
@@ -279,7 +288,7 @@ fn validate_extraction(
         audit,
         &request.extraction_pages(page_count, first_text_page),
         page_count,
-        label,
+        request.ocr_pages().map(|_| OCR_RANGE_LABEL),
     )
 }
 
@@ -340,14 +349,10 @@ impl PdfCommand {
         let Self::InspectAndExtract(request) = self else {
             return HELLO_FRAME_LIMIT;
         };
-        let chars = match request.parse.parser_limits {
-            ParserLimits::Pdf {
-                excerpt_max_chars, ..
-            }
-            | ParserLimits::PdfImageOcr {
-                excerpt_max_chars, ..
-            } if request.extract => excerpt_max_chars.min(MAX_DOCUMENT_EXCERPT_CHARS) as usize,
-            _ => 0,
+        let chars = if request.extract {
+            request.excerpt_max_chars().min(MAX_DOCUMENT_EXCERPT_CHARS) as usize
+        } else {
+            0
         };
         let content_audit = if chars == 0 { 0 } else { MAX_AUDIT_BYTES };
         // One JSON scalar can require six bytes. The path and page observations
@@ -460,6 +465,57 @@ pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_text_pages_do_not_select_ocr_or_increase_the_frame_budget() {
+        let PdfCommand::InspectAndExtract(mut request) = business_request(200, true) else {
+            unreachable!()
+        };
+        let text_limit = business_request(200, true).response_frame_limit();
+        let inspection_limit = business_request(200, false).response_frame_limit();
+        for ocr in [false, true] {
+            let pages = vec![3, 1];
+            request.parse.parser_limits = if ocr {
+                ParserLimits::PdfImageOcr {
+                    max_pages: 2,
+                    excerpt_max_chars: 200,
+                    selected_pages: pages.clone(),
+                }
+            } else {
+                ParserLimits::Pdf {
+                    max_pages: 2,
+                    excerpt_max_chars: 200,
+                    selected_pages: Some(pages.clone()),
+                }
+            };
+            for extract in [false, true] {
+                request.extract = extract;
+                request.validate().unwrap();
+                assert_eq!(request.excerpt_max_chars(), 200);
+                assert_eq!(request.ocr_pages(), ocr.then_some(pages.as_slice()));
+                assert_eq!(request.extraction_pages(3, Some(2)), pages);
+                assert_eq!(
+                    request.can_extract(ClassifyStatus::TextInParseWindow),
+                    extract && !ocr
+                );
+                assert_eq!(
+                    request.can_extract(ClassifyStatus::NoTextInParseWindow),
+                    extract && ocr
+                );
+                assert!(!request.can_extract(ClassifyStatus::Error));
+                let command = PdfCommand::InspectAndExtract(request.clone());
+                assert_eq!(
+                    command.response_frame_limit(),
+                    if extract {
+                        text_limit
+                    } else {
+                        inspection_limit
+                    }
+                );
+            }
+        }
+        assert_eq!(text_limit - inspection_limit, MAX_AUDIT_BYTES + 6 * 200);
+    }
 
     #[test]
     fn selected_pages_must_exist_even_when_they_emit_no_ranges() {
