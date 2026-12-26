@@ -494,6 +494,27 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    // 扫描的额度与 OCR 原因会写入快照和来源审计，日报解释应复用扫描契约。
+    for label in [
+        "semantic_file_quota_exhausted",
+        "pdf_classification_page_quota_exhausted",
+        "pdf_text_extraction_quota_exhausted",
+        "pdf_image_ocr_file_quota_exhausted",
+        "pdf_image_ocr_page_quota_exhausted",
+        "pdf_image_ocr_timeout",
+        "pdf_image_ocr_failed",
+        "pdf_protected",
+    ] {
+        assert_owners(label, report, &["scan/mod.rs"], |tokens| {
+            tokens.strings.contains(label)
+        });
+    }
+    // 选择摘要有两个同名的持久值，只对扫描侧检查其生产位置。
+    for label in ["file_size_policy", "office_content_missing"] {
+        assert_owners(label, "daily_report/src/scan/", &["mod.rs"], |tokens| {
+            tokens.strings.contains(label)
+        });
+    }
     let totals = ["合计", "小计", "总计", "总额"].map(String::from).into();
     assert_owners(
         "Chinese table total labels",

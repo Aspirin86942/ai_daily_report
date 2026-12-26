@@ -45,6 +45,20 @@ pub use daily_parsers::PARSER_CONTENT_IDENTITY;
 pub use evidence::{ScanResult, ScanStats};
 pub use sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile};
 
+/// 解析、调度与日报共用的原始原因值。快照和公开的 ScannedFile 继续使用原字符串。
+pub(crate) mod reason {
+    pub const CANDIDATE_LIMIT: &str = "semantic_file_quota_exhausted";
+    pub const PDF_PAGE_LIMIT: &str = "pdf_classification_page_quota_exhausted";
+    pub const PDF_EXTRACTION_LIMIT: &str = "pdf_text_extraction_quota_exhausted";
+    pub const OFFICE_CONTENT_MISSING: &str = "office_content_missing";
+    pub const FILE_SIZE_POLICY: &str = "file_size_policy";
+    pub const OCR_FILE_LIMIT: &str = "pdf_image_ocr_file_quota_exhausted";
+    pub const OCR_PAGE_LIMIT: &str = "pdf_image_ocr_page_quota_exhausted";
+    pub const OCR_TIMEOUT: &str = "pdf_image_ocr_timeout";
+    pub const OCR_FAILED: &str = "pdf_image_ocr_failed";
+    pub const PDF_PROTECTED: &str = "pdf_protected";
+}
+
 pub type ScannerError = ReportError;
 
 #[derive(Debug, Serialize)]
@@ -468,7 +482,7 @@ fn ordered_files(
                 ocr: None,
             };
             let outcome = if file.file.size_bytes > parse::file_size_limit(profile, backend) {
-                Outcome::Omitted("file_size_policy")
+                Outcome::Omitted(reason::FILE_SIZE_POLICY)
             } else if backend.is_none() {
                 if ParserBackend::is_legacy_extension(&file.file.extension) {
                     Outcome::Omitted("legacy_extension_disabled")

@@ -3,6 +3,7 @@ use super::{
     allocation::range_gaps,
     config::{char_budget, MAX_PARSED_FILE_CHARS},
     parse::{self, Candidate, Completed, Outcome},
+    reason,
     source_guard::file_source_id,
 };
 use crate::infra::json::digest;
@@ -226,7 +227,7 @@ impl ScannedFile {
                 .map(|(_, hash)| hash.clone()),
             excerpt_sha256: digest(excerpt.text.as_bytes()),
             reason,
-            max_file_size_bytes: (reason == Some("file_size_policy")).then(|| {
+            max_file_size_bytes: (reason == Some(reason::FILE_SIZE_POLICY)).then(|| {
                 detected
                     .map(|route| route.max_file_size_bytes)
                     .unwrap_or_else(|| parse::file_size_limit(profile, file.backend))

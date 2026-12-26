@@ -2,6 +2,7 @@ use crate::{
     infra::fs::reject_redirects,
     reports::data::{CoverageGap, ReportSource},
     scan::{
+        reason,
         sources::{ScannedFile, SourceProfile},
         ScanResult,
     },
@@ -61,27 +62,27 @@ pub(super) fn file_gaps<'a>(
     let ocr_budget = ("ocr_budget", "图片内容的识别额度不足，未采纳。");
     let size_message;
     let (code, message, omission) = match file.reason {
-        Some("semantic_file_quota_exhausted") => (
+        Some(reason::CANDIDATE_LIMIT) => (
             "SCAN_FILE_BUDGET",
             "本次扫描的候选文件额度已用完。",
             ("budget", "文件数量达到上限，未进入解析。"),
         ),
-        Some("pdf_classification_page_quota_exhausted") => (
+        Some(reason::PDF_PAGE_LIMIT) => (
             "PDF_CLASSIFICATION_BUDGET",
             "本次扫描的 PDF 分类页数额度已用完。",
             ("budget", "PDF 分类页数达到上限，未采纳。"),
         ),
-        Some("pdf_text_extraction_quota_exhausted") => (
+        Some(reason::PDF_EXTRACTION_LIMIT) => (
             "PDF_EXTRACTION_BUDGET",
             "本次扫描的 PDF 正文提取额度已用完。",
             ("budget", "PDF 正文提取数量达到上限，未采纳。"),
         ),
-        Some("office_content_missing") => (
+        Some(reason::OFFICE_CONTENT_MISSING) => (
             "OFFICE_CONTENT_MISSING",
             "Office 文件仅含包元数据，缺少可提取的文档正文。",
             ("office_content_missing", "缺少可提取的 Office 正文。"),
         ),
-        Some("file_size_policy") => {
+        Some(reason::FILE_SIZE_POLICY) => {
             let limit = file
                 .max_file_size_bytes
                 .map(|n| format!(" {n} 字节"))
@@ -96,18 +97,18 @@ pub(super) fn file_gaps<'a>(
                 ("file_size_policy", "超过单文件大小限制，未读取正文。"),
             )
         }
-        Some("pdf_image_ocr_file_quota_exhausted") => (
+        Some(reason::OCR_FILE_LIMIT) => (
             "OCR_BUDGET",
             "已确认整份 PDF 为纯图，本次扫描的识字文件额度已用完。",
             ocr_budget,
         ),
-        Some("pdf_image_ocr_page_quota_exhausted") => (
+        Some(reason::OCR_PAGE_LIMIT) => (
             "OCR_BUDGET",
             "已确认整份 PDF 为纯图，本次扫描的识字页数额度已用完。",
             ocr_budget,
         ),
-        Some("pdf_image_ocr_timeout") => ("OCR_TIMEOUT", "纯图 PDF 的本地识字已到时限。", fallback),
-        Some("pdf_image_ocr_failed") => (
+        Some(reason::OCR_TIMEOUT) => ("OCR_TIMEOUT", "纯图 PDF 的本地识字已到时限。", fallback),
+        Some(reason::OCR_FAILED) => (
             "OCR_UNAVAILABLE",
             "纯图 PDF 本地识字失败，详见扫描诊断。",
             fallback,
@@ -259,28 +260,4 @@ pub(super) fn personal_notes(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notes_allow_a_bom_and_deduplication_at_the_unicode_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let date = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
-        let path = dir.path().join("2026-11-28.md");
-        let notes = "🦀".repeat(2_000);
-        let mut bytes = format!("\u{feff}{notes}").into_bytes();
-        std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(personal_notes(dir.path(), date, &notes).unwrap(), notes);
-        assert_eq!(
-            personal_notes(dir.path(), date, "a").unwrap_err().code,
-            "USER_INPUT_TOO_LARGE"
-        );
-
-        bytes.push(0xff);
-        std::fs::write(path, bytes).unwrap();
-        assert_eq!(
-            personal_notes(dir.path(), date, "").unwrap_err().code,
-            "USER_INPUT_TOO_LARGE"
-        );
-    }
-}
+mod tests;

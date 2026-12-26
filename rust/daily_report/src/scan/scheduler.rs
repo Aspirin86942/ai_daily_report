@@ -6,6 +6,7 @@ use super::{
     config::{char_budget, MIB},
     parse::{self, Candidate, Completed, Outcome, PdfScan, PDF},
     pdf::{PdfActivity, PdfClient},
+    reason,
     source_guard::{self, Access},
 };
 use crate::{infra::json::digest, ReportError};
@@ -24,7 +25,6 @@ use std::{
 };
 
 pub(super) const REFILL_ROUNDS: u64 = 2;
-const PDF_PAGE_QUOTA: &str = "pdf_classification_page_quota_exhausted";
 
 #[cfg(test)]
 thread_local! {
@@ -107,7 +107,7 @@ impl<'a> Scheduler<'a> {
                 .min(Instant::now() + std::time::Duration::from_millis(budget));
             let outcome = match file.file.recall_if_needed(self.root, until, attempts_left) {
                 Ok(true) => return true,
-                Ok(false) => Outcome::Omitted("semantic_file_quota_exhausted"),
+                Ok(false) => Outcome::Omitted(reason::CANDIDATE_LIMIT),
                 Err(error) => parse::source_error(file, &error),
             };
             file.completed = Some(Completed::new(outcome));
@@ -164,9 +164,7 @@ impl<'a> Scheduler<'a> {
             };
         }
         for file in pending {
-            file.completed = Some(Completed::new(Outcome::Omitted(
-                "semantic_file_quota_exhausted",
-            )));
+            file.completed = Some(Completed::new(Outcome::Omitted(reason::CANDIDATE_LIMIT)));
         }
     }
 
@@ -296,7 +294,7 @@ impl<'a> Scheduler<'a> {
             let outcome = if Instant::now() >= self.deadline {
                 deadline_outcome(candidate)
             } else {
-                Outcome::Omitted(PDF_PAGE_QUOTA)
+                Outcome::Omitted(reason::PDF_PAGE_LIMIT)
             };
             candidate.completed = Some(Completed::new(outcome));
         }
@@ -349,9 +347,9 @@ impl<'a> Scheduler<'a> {
             }
             let pages = pages_left.min(total_pages).min(OCR_PAGES_PER_FILE);
             let reason = if files_left == 0 {
-                "pdf_image_ocr_file_quota_exhausted"
+                reason::OCR_FILE_LIMIT
             } else if pages == 0 {
-                "pdf_image_ocr_page_quota_exhausted"
+                reason::OCR_PAGE_LIMIT
             } else if chars > chars_left {
                 "global_context_budget_exceeded"
             } else {
@@ -426,9 +424,9 @@ impl<'a> Scheduler<'a> {
             let mut result = cached.unwrap_or_else(|| self.execute(file, job));
             if let Outcome::Failed { reason, status, .. } = &mut result.outcome {
                 *reason = if *status == ParseStatus::Timeout {
-                    "pdf_image_ocr_timeout"
+                    reason::OCR_TIMEOUT
                 } else {
-                    "pdf_image_ocr_failed"
+                    reason::OCR_FAILED
                 };
             }
             file.ocr = Some(Box::new(result));

@@ -2,6 +2,7 @@ use super::{
     cache::{CacheKey, CacheQuery, PdfNegative, PdfObservation, PdfWindow},
     config::{exceeds_file_chars, DEFAULT_MAX_FILE_SIZE_BYTES, MAX_PARSED_FILE_CHARS},
     pdf::{PdfClient, PdfClientError},
+    reason,
     source_guard::{observe, source_changed, source_sha256, Access, SourceGuard},
 };
 use crate::infra::json::digest;
@@ -237,10 +238,10 @@ impl Outcome {
         match self {
             Self::Parsed {
                 inspection_only, ..
-            } => inspection_only.then_some("pdf_text_extraction_quota_exhausted"),
+            } => inspection_only.then_some(reason::PDF_EXTRACTION_LIMIT),
             Self::Negative(PdfNegativeKind::NoText) => Some("pdf_window_no_text"),
             Self::Negative(PdfNegativeKind::InvalidPdf) => Some("pdf_damaged"),
-            Self::Negative(PdfNegativeKind::Protected) => Some("pdf_protected"),
+            Self::Negative(PdfNegativeKind::Protected) => Some(reason::PDF_PROTECTED),
             Self::Omitted(reason) | Self::Failed { reason, .. } => Some(reason),
         }
     }
@@ -742,10 +743,10 @@ fn classify_error(diagnostic: WorkerDiagnostic) -> Outcome {
         Ok(ErrorCode::SourceGuardUnavailable) => ("source_guard_unavailable", ParseStatus::Error),
         Ok(ErrorCode::ParserStartFailed) => ("parser_start_failed", ParseStatus::Error),
         Ok(ErrorCode::ProfileRouteInvariant) => ("profile_route_invariant", ParseStatus::Error),
-        Ok(ErrorCode::PdfProtected) => ("pdf_protected", ParseStatus::Error),
-        Ok(ErrorCode::FileTooLarge) => ("file_size_policy", ParseStatus::NotParsed),
+        Ok(ErrorCode::PdfProtected) => (reason::PDF_PROTECTED, ParseStatus::Error),
+        Ok(ErrorCode::FileTooLarge) => (reason::FILE_SIZE_POLICY, ParseStatus::NotParsed),
         _ if diagnostic.message == OFFICE_CONTENT_MISSING_MESSAGE => {
-            ("office_content_missing", ParseStatus::Error)
+            (reason::OFFICE_CONTENT_MISSING, ParseStatus::Error)
         }
         _ => ("parse_failed", ParseStatus::Error),
     };
