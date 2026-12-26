@@ -15,7 +15,7 @@ use crate::{
         locking::ReportLock,
     },
     reports::personal::PersonalReport,
-    snapshots::SnapshotRef,
+    snapshots::{SnapshotRef, PERSONAL_MATERIALS},
     types::{parse_date, snapshot_relative_path, RunContext, RunPhase},
     ReportError,
 };
@@ -567,7 +567,7 @@ impl Store {
                AND generation_id=?9 AND config_fingerprint=?10
                AND NOT EXISTS (SELECT 1 FROM report_model_calls WHERE generation_id=report_runs.generation_id)",
             params![planned.path, planned.sha256, fingerprint, timestamp(now), materials.run_id,
-                materials.snapshot_sha256.as_deref().map(|sha| snapshot_relative_path(&materials.run_id, "personal-materials", sha)),
+                materials.snapshot_sha256.as_deref().map(|sha| snapshot_relative_path(&materials.run_id, PERSONAL_MATERIALS, sha)),
                     materials.snapshot_sha256, materials.input_fingerprint,
                     materials.generation_id, materials.config_fingerprint],
         )?;

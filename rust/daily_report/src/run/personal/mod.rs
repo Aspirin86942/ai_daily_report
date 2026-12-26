@@ -148,11 +148,6 @@ fn execute(
             check_deadline(deadline)?;
         }
         let selection = super::personal_scan::prepare(app, &request)?;
-        let kind = if request.dry_run || selection.materials.is_empty() {
-            "personal-input"
-        } else {
-            "personal-materials"
-        };
         let mut input = new_input(app, request.context.clone(), selection)?;
         if request.dry_run {
             check_deadline(deadline)?;
@@ -169,7 +164,7 @@ fn execute(
             }
         }
         let snapshots = snapshots(app)?;
-        let saved = input.save(&snapshots, kind)?;
+        let saved = input.save(&snapshots, request.dry_run)?;
         let (reference, input) = saved.parts();
         // Commit all approved blocks and their source rows before selecting any model input.
         app.store.prepare_sources(

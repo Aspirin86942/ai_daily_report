@@ -7,7 +7,7 @@ use crate::{
         sqlite::open_read_only,
     },
     processing_cache::{self, MAX_INPUT_BYTES},
-    snapshots::{frozen_version, SnapshotRef, SnapshotStore},
+    snapshots::{frozen_version, SnapshotRef, SnapshotStore, PERSONAL_KINDS},
     ReportError,
 };
 use rusqlite::Connection;
@@ -238,8 +238,8 @@ fn check_pending(connection: &Connection, target: &Target) -> Result<(), ReportE
 }
 
 fn v2_only(root: &Path, run_id: &str, reference: &SnapshotRef) -> bool {
-    if !["personal-input", "personal-materials"]
-        .iter()
+    if !PERSONAL_KINDS
+        .into_iter()
         .any(|kind| reference.matches_kind(run_id, kind))
     {
         return false;
@@ -502,11 +502,19 @@ mod tests {
             MAX_INPUT_BYTES,
         )
         .unwrap();
-        for version in [6, 7] {
+        for (kind, version, v2) in [
+            ("personal-input", 6, false),
+            ("personal-materials", 6, false),
+            ("personal-input-archived", 7, false),
+            ("personal-materials-other", 7, false),
+            ("model-plan", 7, false),
+            ("personal-input", 7, true),
+            ("personal-materials", 7, true),
+        ] {
             let reference = snapshots
                 .put(
                     &active,
-                    "personal-input",
+                    kind,
                     &json!({"version":version,"plan":{"version":version+1}}),
                 )
                 .unwrap();
@@ -516,10 +524,10 @@ mod tests {
                     params![reference.path, reference.sha256, active],
                 )
                 .unwrap();
-            if version == 6 {
+            if !v2 {
                 blocked(&fixture, &active);
             } else {
-                assert!(fixture.check().is_ok());
+                assert!(fixture.check().is_ok(), "{kind} v{version}");
                 fs::write(snapshots.root.join(reference.path), br#"{"version":7}"#).unwrap();
                 blocked(&fixture, &active);
             }

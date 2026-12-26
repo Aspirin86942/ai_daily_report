@@ -23,6 +23,13 @@ use std::{
 
 const REDIRECTED: &str = "SNAPSHOT_PATH_REDIRECTED";
 
+pub(crate) const PERSONAL_INPUT: &str = "personal-input";
+pub(crate) const PERSONAL_MATERIALS: &str = "personal-materials";
+pub(crate) const PERSONAL_KINDS: [&str; 2] = [PERSONAL_INPUT, PERSONAL_MATERIALS];
+const MODEL_REQUEST: &str = "model-request";
+const MODEL_PLAN: &str = "model-plan";
+const MODEL_RESPONSE: &str = "model-response";
+
 pub(crate) fn snapshot_exists(path: &std::path::Path) -> Result<bool, ReportError> {
     match crate::infra::fs::checked_metadata(path, REDIRECTED)? {
         Some(info) if !info.is_file() => Err(ReportError::new(
@@ -99,7 +106,7 @@ impl ModelSnapshots<'_> {
     }
 
     pub fn save_response(mut self, bytes: &[u8]) -> Result<SnapshotRef, ReportError> {
-        let response = SnapshotRef::for_bytes(self.run, "model-response", bytes);
+        let response = SnapshotRef::for_bytes(self.run, MODEL_RESPONSE, bytes);
         self.store
             .install(&response, bytes, self.capacity.as_mut())?;
         self.store.verify(&response, bytes)?;
@@ -143,10 +150,10 @@ impl SnapshotStore {
         plan_bytes: &'a [u8],
         prepare: impl FnOnce() -> Result<(), ReportError>,
     ) -> Result<ModelSnapshots<'a>, ReportError> {
-        let request = SnapshotRef::for_bytes(run, "model-request", request_bytes);
-        let revision = SnapshotRef::for_bytes(run, "model-plan", plan_bytes);
+        let request = SnapshotRef::for_bytes(run, MODEL_REQUEST, request_bytes);
+        let revision = SnapshotRef::for_bytes(run, MODEL_PLAN, plan_bytes);
         // The reply hash is unknown, but its path has the same encoded length.
-        let response = snapshot_relative_path(run, "model-response", &request.sha256);
+        let response = snapshot_relative_path(run, MODEL_RESPONSE, &request.sha256);
         let response_path = self.root.join(response);
         let inputs = [(&request, request_bytes), (&revision, plan_bytes)];
         let mut capacity = if let Some(quota) = &self.quota {
@@ -332,11 +339,15 @@ impl SnapshotStore {
     pub fn read(&self, reference: &SnapshotRef) -> Result<Value, ReportError> {
         let bytes = self.read_bytes(reference)?;
         let filename = reference.path.rsplit('/').next().unwrap_or_default();
-        let frozen = if filename.starts_with("model-plan-") {
+        // 历史读取按带连字符的前缀选解码器。续跑与回滚仍须精确核对种类、运行和哈希。
+        let has_prefix = |kind: &str| {
+            filename
+                .strip_prefix(kind)
+                .is_some_and(|tail| tail.starts_with('-'))
+        };
+        let frozen = if has_prefix(MODEL_PLAN) {
             matches!(frozen_version(&bytes), Some(6..=8))
-        } else if filename.starts_with("personal-input-")
-            || filename.starts_with("personal-materials-")
-        {
+        } else if PERSONAL_KINDS.into_iter().any(has_prefix) {
             matches!(frozen_version(&bytes), Some(5..=7))
         } else {
             false
@@ -378,6 +389,65 @@ mod tests {
             "kind-deadbeef.json".into(),
         ] {
             assert_eq!(parse_snapshot_filename(&name), None);
+        }
+    }
+
+    #[test]
+    fn model_checkpoints_keep_their_original_names_and_exact_hashes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(directory.path().to_owned(), 1024 * 1024).unwrap();
+        let run = crate::types::new_run_id();
+        let staged = store
+            .stage_model(&run, b"request", b"plan", || Ok(()))
+            .unwrap();
+        let check = |reference: &SnapshotRef, kind: &str, bytes: &[u8]| {
+            let sha = digest(bytes);
+            assert_eq!(reference.path, format!("{run}/{kind}-{sha}.json"));
+            assert_eq!(reference.sha256, sha);
+            assert_eq!(store.read_bytes(reference).unwrap(), bytes);
+        };
+        check(&staged.request, "model-request", b"request");
+        check(&staged.revision, "model-plan", b"plan");
+        check(
+            &staged.save_response(b"reply").unwrap(),
+            "model-response",
+            b"reply",
+        );
+    }
+
+    #[test]
+    fn frozen_decoding_matches_historical_prefixes_and_version_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(directory.path().to_owned(), 1024 * 1024).unwrap();
+        let run = crate::types::new_run_id();
+        for (kind, window) in [
+            ("personal-input", Some(5..=7)),
+            ("personal-materials", Some(5..=7)),
+            ("personal-input-archived", Some(5..=7)),
+            ("personal-materials--", Some(5..=7)),
+            ("model-plan", Some(6..=8)),
+            ("model-plan-v2", Some(6..=8)),
+            ("model-request", None),
+            ("model-response", None),
+            ("model-planner", None),
+            ("personal-materials_v2", None),
+            ("personal-inputs", None),
+        ] {
+            for version in 4..=9 {
+                // 冻结 JSON 转义以空字符开头的用户键，普通 JSON 则保留原键。
+                let raw = format!(r#"{{"version":{version},"\u0000key":1}}"#);
+                let reference = store.put_bytes(&run, kind, raw.as_bytes()).unwrap();
+                let value = store.read(&reference).unwrap();
+                let key = if window
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&version))
+                {
+                    "\0\0key"
+                } else {
+                    "\0key"
+                };
+                assert_eq!(value[key], 1, "{kind} v{version}");
+            }
         }
     }
 

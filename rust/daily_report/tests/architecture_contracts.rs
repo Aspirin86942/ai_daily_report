@@ -509,6 +509,18 @@ fn single_source_of_truth_invariants() {
         tokens.field_accesses.contains("snapshot_path")
             && tokens.field_accesses.contains("snapshot_sha256")
     });
+    for kind in [
+        "personal-input",
+        "personal-materials",
+        "model-plan",
+        "model-request",
+        "model-response",
+    ] {
+        let prefix = format!("{kind}-");
+        assert_owners(kind, report, &["snapshots.rs"], |tokens| {
+            tokens.strings.contains(kind) || tokens.strings.contains(&prefix)
+        });
+    }
     // 历史模板保留原样。Rust 发布及检索必须共用解析标题、链接和截断说明的词表。
     for label in [
         "本次读取",

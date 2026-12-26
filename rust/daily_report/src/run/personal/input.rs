@@ -18,7 +18,7 @@ use crate::{
         },
     },
     run::app::App,
-    snapshots::{SnapshotRef, SnapshotStore},
+    snapshots::{SnapshotRef, SnapshotStore, PERSONAL_INPUT, PERSONAL_MATERIALS},
     store::{RunRecord, RunStatus},
     types::{RunContext, RunPhase},
     ReportError,
@@ -144,8 +144,14 @@ impl PersonalInput {
     pub(super) fn save(
         mut self,
         snapshots: &SnapshotStore,
-        kind: &str,
+        dry_run: bool,
     ) -> Result<SavedInput, ReportError> {
+        // 试扫和空材料无需选材，直接冻结最终输入。其余运行先保存全部材料。
+        let kind = if dry_run || self.selection.materials.is_empty() {
+            PERSONAL_INPUT
+        } else {
+            PERSONAL_MATERIALS
+        };
         let materials = to_raw_value(&CanonicalRecords(&self.selection.materials))?;
         let bytes = self.snapshot_bytes(&materials)?;
         let reference = snapshots.put_bytes(&self.context.run_id, kind, &bytes)?;
@@ -518,7 +524,7 @@ impl FrozenPersonalInput {
         } else {
             (None, None)
         };
-        if reference.matches_kind(&input.context.run_id, "personal-materials") {
+        if reference.matches_kind(&input.context.run_id, PERSONAL_MATERIALS) {
             if format == InputFormat::LegacyV5
                 || input.plan.is_some()
                 || run.phase != RunPhase::Prepared
@@ -543,7 +549,7 @@ impl FrozenPersonalInput {
             input.prepare_plan(&app.config.llm, publication.as_ref())?;
             check_deadline(deadline)?;
             let bytes = input.snapshot_bytes(&materials)?;
-            let planned = snapshots.put_bytes(&input.context.run_id, "personal-input", &bytes)?;
+            let planned = snapshots.put_bytes(&input.context.run_id, PERSONAL_INPUT, &bytes)?;
             app.store
                 .freeze_personal_plan(&run, &planned, &input.input_fingerprint, Utc::now())?;
             // Recovery uses the committed final input even if removing the old materials fails.
@@ -574,6 +580,56 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn fixture(now: chrono::DateTime<Utc>) -> (tempfile::TempDir, App) {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::create_dir(root.path().join("work")).unwrap();
+        fs::write(
+            root.path().join("config/settings.yaml"),
+            "paths:\n  work_dir: work\nllm:\n  context_window_tokens: 64000\n  verified_max_output_tokens: 2048\n",
+        )
+        .unwrap();
+        let config = AppConfig::load_with_env(root.path(), None, &BTreeMap::new()).unwrap();
+        let app = App::open(config, now).unwrap();
+        (root, app)
+    }
+
+    #[test]
+    fn first_checkpoint_only_requires_planning_for_nonempty_live_input() {
+        let now = Utc::now();
+        let (_root, app) = fixture(now);
+        let snapshots = super::super::snapshots(&app).unwrap();
+        for (dry_run, empty, kind) in [
+            (true, true, "personal-input"),
+            (true, false, "personal-input"),
+            (false, true, "personal-input"),
+            (false, false, "personal-materials"),
+        ] {
+            let context = RunContext::new(
+                new_run_id(),
+                now,
+                now.date_naive(),
+                app.fingerprint(false).unwrap(),
+            )
+            .unwrap();
+            let selection = if empty {
+                Selection::default()
+            } else {
+                Selection::from_user_note("审批中".into(), now)
+            };
+            let input = new_input(&app, context, selection).unwrap();
+            assert_eq!(input.version, 7);
+            assert_eq!(input.selection.materials.is_empty(), empty);
+            let saved = input.save(&snapshots, dry_run).unwrap();
+            let (reference, input) = saved.parts();
+            assert!(reference.matches_kind(&input.context.run_id, kind));
+            assert_eq!(
+                snapshots.read_bytes(reference).unwrap(),
+                canonical_json(&json!(input)).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn historical_run_reuses_owned_materials_only_when_rendering_no_longer_needs_them() {
@@ -663,17 +719,8 @@ mod tests {
 
     #[test]
     fn frozen_input_preserves_version_pairs_fingerprints_and_error_order() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("config")).unwrap();
-        fs::create_dir(root.path().join("work")).unwrap();
-        fs::write(
-            root.path().join("config/settings.yaml"),
-            "paths:\n  work_dir: work\nllm:\n  context_window_tokens: 64000\n  verified_max_output_tokens: 2048\n",
-        )
-        .unwrap();
-        let config = AppConfig::load_with_env(root.path(), None, &BTreeMap::new()).unwrap();
         let now = Utc::now();
-        let app = App::open(config, now).unwrap();
+        let (_root, app) = fixture(now);
         let snapshots = super::super::snapshots(&app).unwrap();
         let load = |version, plan_version: Option<u32>, prompts: bool, corrupt: bool| {
             let id = new_run_id();
@@ -712,7 +759,8 @@ mod tests {
                 mut reference,
                 mut input,
                 ..
-            } = input.save(&snapshots, "personal-input").unwrap();
+            } = input.save(&snapshots, true).unwrap();
+            assert!(reference.matches_kind(&id, "personal-input"));
             assert_eq!(input.input_fingerprint, fingerprint(&fields).unwrap());
             assert_eq!(
                 snapshots.read_bytes(&reference).unwrap(),
