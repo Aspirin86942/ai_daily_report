@@ -44,6 +44,16 @@ fn resolved_candidate(path: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 impl DiscoveredFileOut {
+    /// 展示字段只有微秒精度，报告时间从发现时保存的纳秒版本还原。
+    pub fn modified_utc(&self) -> Option<DateTime<Utc>> {
+        let (mtime, _) = source_version_parts(&self.source_version)?;
+        let nanos: u128 = mtime.parse().ok()?;
+        DateTime::from_timestamp(
+            (nanos / 1_000_000_000).try_into().ok()?,
+            (nanos % 1_000_000_000) as u32,
+        )
+    }
+
     pub fn still_at_discovered_path(&self, resolved_root: &Path) -> bool {
         resolved_candidate(Path::new(&self.path), resolved_root).is_some_and(|actual| {
             self.file_identity == bootstrap_file_identity_from_text(&contract_path_string(&actual))
@@ -625,8 +635,20 @@ pub fn source_version_from_metadata(metadata: &Metadata) -> io::Result<String> {
     ))
 }
 
+const MTIME_PREFIX: &str = "mtime_ns=";
+const SIZE_SEPARATOR: &str = ":size=";
+
 pub fn build_source_version(mtime_ns: u128, size_bytes: u64) -> String {
-    format!("mtime_ns={mtime_ns}:size={size_bytes}")
+    format!("{MTIME_PREFIX}{mtime_ns}{SIZE_SEPARATOR}{size_bytes}")
+}
+
+// 历史帧只约束数字语法，不限制位宽。需要数值的调用方再做范围校验。
+pub(crate) fn source_version_parts(value: &str) -> Option<(&str, &str)> {
+    let (mtime, size) = value
+        .strip_prefix(MTIME_PREFIX)?
+        .split_once(SIZE_SEPARATOR)?;
+    let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(mtime) && digits(size)).then_some((mtime, size))
 }
 
 #[cfg(test)]

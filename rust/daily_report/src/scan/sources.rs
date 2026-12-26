@@ -191,19 +191,10 @@ impl ScannedFile {
                     },
                 )
             });
-        // Discovery's display timestamp has microsecond precision. Its version retains nanoseconds.
-        let mtime_ns: u128 = file
+        let modified = file
             .file
-            .source_version
-            .strip_prefix("mtime_ns=")
-            .and_then(|version| version.split_once(':'))
-            .and_then(|(ns, _)| ns.parse().ok())
+            .modified_utc()
             .expect("discovery produced a valid modification timestamp");
-        let modified = DateTime::<Utc>::from_timestamp(
-            (mtime_ns / 1_000_000_000) as i64,
-            (mtime_ns % 1_000_000_000) as u32,
-        )
-        .expect("filesystem modification timestamp fits chrono");
         Self {
             relative_path: file.relative_path.clone(),
             parse_status,

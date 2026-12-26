@@ -689,6 +689,47 @@ fn request_for(
 }
 
 #[test]
+fn source_versions_keep_the_wire_grammar_for_both_request_and_result() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sample.xlsx");
+    write_minimal_xlsx(&path);
+    let mut request = request_for(&path, source_version(&path), 1_000_000);
+    let mut response = parse(&request).unwrap();
+    let wide = "9".repeat(80);
+    for version in [
+        "mtime_ns=0:size=00".to_owned(),
+        format!("mtime_ns={wide}:size={wide}"),
+    ] {
+        request.expected_source_version = version.clone();
+        response.observed_source_version = version;
+        request.validate().unwrap();
+        response.validate().unwrap();
+    }
+    for version in [
+        "mtime_ns=:size=1",
+        "mtime_ns=1:size=",
+        "mtime_ns=-1:size=1",
+        "mtime_ns=1:size=+1",
+        "mtime_ns=１:size=2",
+        "mtime_ns=1:size=2:extra=3",
+        "mtime_ns=1:size=2 ",
+        "mtime_ns=1:bytes=2",
+        "mtime=1:size=2",
+    ] {
+        request.expected_source_version = version.to_owned();
+        response.observed_source_version = version.to_owned();
+        assert_eq!(
+            request.validate().unwrap_err(),
+            "invalid expected_source_version"
+        );
+        assert_eq!(
+            response.validate().unwrap_err(),
+            "invalid observed_source_version"
+        );
+    }
+}
+
+#[test]
 fn in_process_request_rejects_drive_relative_or_nul_paths() {
     for path in [r"C:relative.xlsx", r"*:relative.xlsx", "C:\\test\0.xlsx"] {
         let request = request_for_route(

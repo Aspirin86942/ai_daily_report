@@ -341,6 +341,29 @@ fn candidate_metadata_failure_is_a_structured_issue() {
 }
 
 #[test]
+fn version_time_restores_nanoseconds_independently_of_display_precision() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("clock.md"), "x").unwrap();
+    let mut observed = discover_files_with_diagnostics(&local_request(directory.path()))
+        .unwrap()
+        .files
+        .pop()
+        .unwrap();
+    observed.modified_at = "1970-01-01T00:00:00.000000".into();
+    observed.source_version = build_source_version(1_123_456_789, 1);
+    assert_eq!(
+        observed.modified_utc(),
+        DateTime::from_timestamp(1, 123_456_789)
+    );
+    observed.source_version = build_source_version(0, 1);
+    assert_eq!(observed.modified_utc(), Some(DateTime::UNIX_EPOCH));
+    observed.source_version = build_source_version((u64::MAX as u128 + 1) * 1_000_000_000, 1);
+    assert!(observed.modified_utc().is_none());
+    observed.source_version = "mtime_ns=1:bad=1".into();
+    assert!(observed.modified_utc().is_none());
+}
+
+#[test]
 fn source_version_uses_mtime_ns_and_size() {
     assert_eq!(build_source_version(123, 456), "mtime_ns=123:size=456");
 }

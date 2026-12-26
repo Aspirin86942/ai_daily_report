@@ -1,8 +1,8 @@
 //! Typed parser input, output and source ranges.
-use crate::discovery::lower_extension;
+use crate::discovery::{lower_extension, source_version_parts};
 use crate::settings::{
-    require_range as validate_range, require_source_version, validate_text_window,
-    MAX_DOCUMENT_EXCERPT_CHARS, MAX_INPUT_FILE_BYTES, MAX_PDF_PAGES,
+    require_range as validate_range, validate_text_window, MAX_DOCUMENT_EXCERPT_CHARS,
+    MAX_INPUT_FILE_BYTES, MAX_PDF_PAGES,
 };
 use crate::settings::{OfficeParseProfile, Validate};
 pub use crate::settings::{PdfPageAudit, PdfPageObservation, SourceGuardKind, OCR_RANGE_LABEL};
@@ -198,7 +198,8 @@ impl<L> ParseRequest<L> {
             MAX_INPUT_FILE_BYTES,
             "max_file_size_bytes",
         )?;
-        require_source_version(&self.expected_source_version, "expected_source_version")?;
+        source_version_parts(&self.expected_source_version)
+            .ok_or("invalid expected_source_version")?;
         if self.backend.supports(&self.file_type) && self.backend.lane() == lane {
             Ok(())
         } else {
@@ -316,7 +317,8 @@ impl ParseResult {
         }
         validate_absolute_path(&self.file_path, "file_path")?;
         validate_extension(&self.file_type, "file_type")?;
-        require_source_version(&self.observed_source_version, "observed_source_version")?;
+        source_version_parts(&self.observed_source_version)
+            .ok_or("invalid observed_source_version")?;
         if self.matches_route() {
             Ok(())
         } else {

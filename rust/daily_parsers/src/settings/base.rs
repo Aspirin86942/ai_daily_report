@@ -123,24 +123,6 @@ pub(super) fn require_extension(value: &str, field: &str) -> Result<(), String> 
     }
 }
 
-pub(crate) fn require_source_version(value: &str, field: &str) -> Result<(), String> {
-    let Some((mtime, size)) = value
-        .strip_prefix("mtime_ns=")
-        .and_then(|rest| rest.split_once(":size="))
-    else {
-        return Err(format!("invalid {field}"));
-    };
-    if !mtime.is_empty()
-        && !size.is_empty()
-        && mtime.bytes().all(|byte| byte.is_ascii_digit())
-        && size.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        Ok(())
-    } else {
-        Err(format!("invalid {field}"))
-    }
-}
-
 pub(super) fn require_relative_path(value: &str, field: &str) -> Result<(), String> {
     let bytes = value.as_bytes();
     let drive_prefixed = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
