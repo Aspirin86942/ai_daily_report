@@ -1,6 +1,8 @@
 use super::{
-    attachment, terms,
-    types::{index_error, source_error, Fragment, IndexSummary, SEARCH_INDEX_ERROR},
+    terms,
+    types::{
+        index_error, source_error, valid_location, Fragment, IndexSummary, SEARCH_INDEX_ERROR,
+    },
 };
 use crate::{
     infra::sqlite::{open_read_write_index, uses_utf8},
@@ -110,7 +112,7 @@ pub(super) fn valid_locations(index: &Connection) -> rusqlite::Result<bool> {
     let mut select = index.prepare("SELECT location FROM fragments WHERE location IS NOT NULL")?;
     let mut rows = select.query([])?;
     while let Some(row) = rows.next()? {
-        if !attachment::valid_location(row.get_ref(0)?.as_str()?) {
+        if !valid_location(row.get_ref(0)?.as_str()?) {
             return Ok(false);
         }
     }

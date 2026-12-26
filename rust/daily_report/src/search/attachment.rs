@@ -1,9 +1,10 @@
-use super::{terms, types::Fragment};
+use super::{
+    terms,
+    types::{validated_ranges, Fragment},
+};
 use crate::reports::data::{EvidenceRef, RawContext, ReportSource};
 use crate::reports::personal::material::{original_link, Caption, CaptionKind};
 use crate::reports::personal::{material, source_label, PersonalReport};
-use daily_parsers::contract::SourceRange;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -89,24 +90,6 @@ fn visible_contexts(
             .context_entries()
             .filter(move |entry| visible(entry.text))
     })
-}
-
-// v5 的上下文只作辅助定位。先逐项核验半开区间，避免倒序范围下溢，
-// 也避免空行合并到相邻行后恰好与已发布的范围文字一致。
-fn validated_ranges(value: &Value) -> Option<Vec<SourceRange>> {
-    if value.is_null() {
-        return Some(Vec::new());
-    }
-    let ranges = Vec::<SourceRange>::deserialize(value).ok()?;
-    ranges
-        .iter()
-        .all(|r| r.validate().is_ok())
-        .then_some(ranges)
-}
-
-pub(super) fn valid_location(encoded: &str) -> bool {
-    serde_json::from_str::<Value>(encoded)
-        .is_ok_and(|location| validated_ranges(&location["source_ranges"]).is_some())
 }
 
 fn context_literal<'a>(

@@ -1,5 +1,7 @@
 use crate::{types::SearchKind, ReportError};
 use chrono::NaiveDate;
+use daily_parsers::contract::SourceRange;
+use serde::Deserialize;
 use serde_json::Value;
 use std::ops::Deref;
 
@@ -52,6 +54,24 @@ pub(super) struct Fragment {
     pub(super) sources: String,
     pub(super) location: Option<Value>,
     pub(super) literals: String,
+}
+
+// v5 的上下文只作辅助定位。先逐项核验半开区间，避免倒序范围下溢，
+// 也避免空行合并到相邻行后恰好与已发布的范围文字一致。
+pub(super) fn validated_ranges(value: &Value) -> Option<Vec<SourceRange>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let ranges = Vec::<SourceRange>::deserialize(value).ok()?;
+    ranges
+        .iter()
+        .all(|r| r.validate().is_ok())
+        .then_some(ranges)
+}
+
+pub(super) fn valid_location(encoded: &str) -> bool {
+    serde_json::from_str::<Value>(encoded)
+        .is_ok_and(|location| validated_ranges(&location["source_ranges"]).is_some())
 }
 
 pub(super) fn index_error(error: impl std::fmt::Display) -> ReportError {

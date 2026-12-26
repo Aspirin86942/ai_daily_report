@@ -423,6 +423,16 @@ fn daily_report_and_parsers_layer_boundaries() {
             "daily_report::publish -> processing_cache ({location})"
         ));
     }
+    // 索引存储仅使用片段契约与检索编码。附件解析和报告解释由提取端负责。
+    for (target, location) in &daily_report.submodule_edges["search::storage"] {
+        if target.starts_with("search::")
+            && !matches!(target.as_str(), "search::terms" | "search::types")
+        {
+            violations.push(format!(
+                "daily_report::search::storage -> {target} ({location})"
+            ));
+        }
+    }
     // reports::environment 仍可公开使用。模型选材只应取试排结果，不能通过重导出获取引擎。
     for (module, targets) in &daily_report.submodule_edges {
         if module != "model" && !module.starts_with("model::") {
