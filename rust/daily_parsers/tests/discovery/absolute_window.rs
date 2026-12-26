@@ -1,3 +1,4 @@
+use super::redirect;
 use chrono::{DateTime, NaiveDate, Utc};
 use daily_parsers::discovery::{
     archived_path_allowed, discover_files_until, discover_files_with_diagnostics,
@@ -38,13 +39,7 @@ fn discovered_root_is_not_reassigned_when_a_parent_link_changes() {
     assert!(file.still_at_discovered_path(&resolved));
     fs::rename(&logical, dir.path().join("prior")).unwrap();
     assert!(!file.still_at_discovered_path(&resolved));
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&other, &logical).unwrap();
-    #[cfg(windows)]
-    if let Err(error) = std::os::windows::fs::symlink_dir(&other, &logical) {
-        assert_eq!(error.raw_os_error(), Some(1314));
-        return;
-    }
+    redirect::symlink_directory(&other, &logical);
     assert!(!file.still_at_discovered_path(&resolved));
 }
 
@@ -61,13 +56,7 @@ fn same_size_and_time_under_an_excluded_directory_cannot_replace_an_admission() 
     let actual = root.canonicalize().unwrap();
     let source = root.join("source");
     fs::rename(&source, root.join("prior")).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join(".git"), &source).unwrap();
-    #[cfg(windows)]
-    if let Err(error) = std::os::windows::fs::symlink_dir(root.join(".git"), &source) {
-        assert_eq!(error.raw_os_error(), Some(1314));
-        return;
-    }
+    redirect::symlink_directory(&root.join(".git"), &source);
     let file = &report.files[0];
     assert!(std::path::Path::new(&file.path)
         .canonicalize()
@@ -91,13 +80,7 @@ fn excluded_directory_link_does_not_report_a_coverage_gap() {
     let outside = tempfile::tempdir().unwrap();
     write_at(outside.path(), "ignored.md", "2026-10-11T01:00:00Z");
     let link = root.path().join("node_modules");
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(outside.path(), &link);
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(outside.path(), &link);
-    if linked.is_err() {
-        return;
-    }
+    redirect::symlink_directory(outside.path(), &link);
     let mut input = request(root.path());
     input.excluded_dirs.push("node_modules".into());
     let result = discover_files_with_diagnostics(&input).unwrap();
@@ -392,14 +375,7 @@ fn missing_exclusions_match_both_spellings_of_an_aliased_root() {
     let real = temp.path().join("real");
     let alias = temp.path().join("alias");
     fs::create_dir(&real).unwrap();
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(&real, &alias);
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&real, &alias);
-    if let Err(error) = linked {
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        return;
-    }
+    redirect::symlink_directory(&real, &alias);
     for (root, other) in [(&alias, &real), (&real, &alias)] {
         let rules =
             ArchivedPathFilter::new(&[".md".into()], &[], &[other.join("old/secrets")]).unwrap();
@@ -571,15 +547,7 @@ fn archived_filter_owns_rules_and_resolves_exclusions_on_each_call() {
         .allows(&root.join("policy/current/a.md"), &root.join("other"))
         .unwrap());
     fs::create_dir(root.join("policy")).unwrap();
-    #[cfg(windows)]
-    let linked =
-        std::os::windows::fs::symlink_dir(root.join("reports"), root.join("policy/current"));
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(root.join("reports"), root.join("policy/current"));
-    if let Err(error) = linked {
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        return;
-    }
+    redirect::symlink_directory(&root.join("reports"), &root.join("policy/current"));
     assert!(!filter.allows(&path, root).unwrap());
     assert!(!filter.allows(&historical, root).unwrap());
     fs::rename(root.join("policy/current"), root.join("policy/previous")).unwrap();
@@ -617,28 +585,43 @@ fn expired_active_walk_does_not_even_stat_a_missing_root() {
 }
 
 #[test]
+fn directory_redirection_is_checked_even_when_link_creation_needs_a_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_at(outside.path(), "real/外部/other.md", "2026-10-11T10:00:00Z");
+    fs::create_dir(dir.path().join("nested")).unwrap();
+    let link = dir.path().join("nested/outside");
+    redirect::link_directory(&outside.path().join("real/外部"), &link);
+    let mut input = request(dir.path());
+    for (follow, kind) in [
+        (false, DiscoveryIssueKind::LinkExcluded),
+        (true, DiscoveryIssueKind::OutsideRoot),
+    ] {
+        input.follow_symlinks = follow;
+        let report = discover_files_with_diagnostics(&input).unwrap();
+        assert!(report.files.is_empty());
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].kind, kind);
+    }
+}
+
+#[test]
 fn links_are_diagnosed_and_cannot_escape_the_root() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     write_at(outside.path(), "outside.md", "2026-10-11T10:00:00Z");
     let target = outside.path().join("outside.md");
     let link = dir.path().join("link.md");
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(target, link);
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(target, link);
-    // Windows accounts without developer mode may not create symlinks.
-    if linked.is_err() {
-        return;
-    }
-    let mut input = request(dir.path());
-    let report = discover_files_with_diagnostics(&input).unwrap();
-    assert!(report.files.is_empty());
-    assert_eq!(report.issues[0].kind, DiscoveryIssueKind::LinkExcluded);
-    input.follow_symlinks = true;
-    let report = discover_files_with_diagnostics(&input).unwrap();
-    assert!(report.files.is_empty());
-    assert_eq!(report.issues[0].kind, DiscoveryIssueKind::OutsideRoot);
+    redirect::check_file_redirect(&target, &link, || {
+        let mut input = request(dir.path());
+        let report = discover_files_with_diagnostics(&input).unwrap();
+        assert!(report.files.is_empty());
+        assert_eq!(report.issues[0].kind, DiscoveryIssueKind::LinkExcluded);
+        input.follow_symlinks = true;
+        let report = discover_files_with_diagnostics(&input).unwrap();
+        assert!(report.files.is_empty());
+        assert_eq!(report.issues[0].kind, DiscoveryIssueKind::OutsideRoot);
+    });
 }
 
 #[cfg(windows)]

@@ -1,6 +1,6 @@
-#[cfg(windows)]
-#[path = "support/redirect.rs"]
-mod redirect;
+#[cfg(any(windows, unix))]
+#[path = "../../test_support/redirect.rs"]
+pub mod redirect;
 
 use ai_daily_report::{
     cli::Format,
@@ -1997,24 +1997,13 @@ fn redirected_databases_are_rejected_before_search_or_reindex() {
         };
         let target = fixture.directory.path().join("original.sqlite3");
         fs::rename(&path, &target).unwrap();
-        let before = fs::read(&target).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-        #[cfg(windows)]
-        if let Err(error) = std::os::windows::fs::symlink_file(&target, &path) {
-            // A directory junction at the database name exercises the same reparse-point guard
-            // on Windows installations without permission to create file symlinks.
-            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
-            let directory = fixture.directory.path().join("junction-target");
-            fs::create_dir(&directory).unwrap();
-            redirect::link_directory(&directory, &path);
-        }
-        for args in [arguments("审批"), reindex()] {
-            let error = search::execute(&fixture.config, &args).unwrap_err();
-            assert_eq!(error.code, code);
-            assert!(error.message.contains("重定向"), "{error}");
-        }
-        assert_eq!(fs::read(target).unwrap(), before);
+        redirect::check_file_redirect(&target, &path, || {
+            for args in [arguments("审批"), reindex()] {
+                let error = search::execute(&fixture.config, &args).unwrap_err();
+                assert_eq!(error.code, code);
+                assert!(error.message.contains("重定向"), "{error}");
+            }
+        });
     }
 }
 

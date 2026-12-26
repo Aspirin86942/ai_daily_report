@@ -1,6 +1,6 @@
 #[cfg(any(windows, unix))]
-#[path = "support/redirect.rs"]
-mod redirect;
+#[path = "../../test_support/redirect.rs"]
+pub mod redirect;
 
 use ai_daily_report::{
     config::AppConfig,

@@ -246,14 +246,7 @@ mod tests {
         std::fs::create_dir(&excluded).unwrap();
         assert!(policy.permits(&path));
         std::fs::rename(&excluded, work.join("policy/other")).unwrap();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&selected, &excluded);
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&selected, &excluded);
-        if let Err(e) = linked {
-            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
-            return;
-        }
+        crate::test_redirect::symlink_directory(&selected, &excluded);
         assert!(!policy.permits(&path));
         std::fs::rename(&excluded, work.join("policy/moved")).unwrap();
         assert!(policy.permits(&path));

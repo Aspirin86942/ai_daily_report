@@ -17,6 +17,10 @@ pub mod snapshots;
 pub mod store;
 pub mod types;
 
+#[cfg(all(test, any(windows, unix)))]
+#[path = "../../test_support/redirect.rs"]
+pub mod test_redirect;
+
 pub(crate) const MODEL_TIMEOUT: &str = "MODEL_TIMEOUT";
 pub(crate) const MODEL_CONNECT_TIMEOUT: &str = "MODEL_CONNECT_TIMEOUT";
 pub(crate) const MODEL_CONNECTION_FAILED: &str = "MODEL_CONNECTION_FAILED";

@@ -1,3 +1,7 @@
+#[cfg(any(windows, unix))]
+#[path = "../../test_support/redirect.rs"]
+pub mod redirect;
+
 use ai_daily_report::{processing_cache::ProcessingSession, snapshots::SnapshotStore};
 use chrono::Utc;
 use std::{
@@ -76,15 +80,12 @@ fn ledger_rejects_a_redirect_and_recovers_an_interrupted_regular_stage() {
     let next = root.join(".cache-ledger.next");
     let external = dir.path().join("external");
     fs::write(&external, b"preserve").unwrap();
-    #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_file(&external, &next);
-    #[cfg(unix)]
-    let linked = std::os::unix::fs::symlink(&external, &next);
-    if linked.is_ok() {
-        assert!(session.quota.write(&root.join("item"), b"abc").is_err());
-        assert_eq!(fs::read(&external).unwrap(), b"preserve");
-        fs::remove_file(&next).unwrap();
-    }
+    redirect::check_file_redirect(&external, &next, || {
+        let error = session.quota.write(&root.join("item"), b"abc").unwrap_err();
+        assert_eq!(error.code, "PROCESSING_PATH_REDIRECTED");
+    });
+    // 将重定向本身移回测试临时目录，兼容文件符号链接与目录联接。
+    fs::rename(&next, dir.path().join("tested-redirect")).unwrap();
     session.quota.write(&root.join("item"), b"abc").unwrap();
     drop(session);
     fs::write(&next, b"{\"unfinished\":").unwrap();

@@ -1,7 +1,7 @@
 //! 健康报告原子 UTF-8 落盘：显式路径与 log_dir 日期文件名。
 #[cfg(any(windows, unix))]
-#[path = "support/redirect.rs"]
-mod redirect;
+#[path = "../../test_support/redirect.rs"]
+pub mod redirect;
 
 use ai_daily_report::{config::AppConfig, health, health::HealthCheck, health::HealthReport};
 use serde_json::json;
