@@ -52,7 +52,7 @@ impl DiscoveredFileOut {
 }
 
 pub fn discover_files_with_diagnostics(request: &DiscoveryRequest) -> io::Result<DiscoveryReport> {
-    discover_files_report(request, false, false, |_| Ok(())).map(|(report, _)| report)
+    discover_files_report(request, DiscoveryMode::Strict, |_| Ok(())).map(|(report, _)| report)
 }
 
 /// The caller can stop waiting for an in-flight filesystem call. The walk checks
@@ -61,7 +61,7 @@ pub fn discover_files_until(
     request: &DiscoveryRequest,
     deadline: Instant,
 ) -> io::Result<DiscoveryReport> {
-    discover_files_report(request, false, false, |_| {
+    discover_files_report(request, DiscoveryMode::Strict, |_| {
         if Instant::now() >= deadline {
             Err(io::ErrorKind::TimedOut.into())
         } else {
@@ -93,7 +93,7 @@ pub fn discover_for_scan_until(
     deadline: Instant,
     include_cloud: bool,
 ) -> io::Result<(DiscoveryReport, PathBuf)> {
-    discover_files_report(request, true, include_cloud, |path| {
+    discover_files_report(request, DiscoveryMode::Partial { include_cloud }, |path| {
         if Instant::now() >= deadline {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -105,135 +105,30 @@ pub fn discover_for_scan_until(
     })
 }
 
+#[derive(Clone, Copy)]
+enum DiscoveryMode {
+    Strict,
+    Partial { include_cloud: bool },
+}
+
 fn discover_files_report(
     request: &DiscoveryRequest,
-    keep_partial: bool,
-    include_cloud: bool,
+    mode: DiscoveryMode,
     check: impl Fn(&Path) -> io::Result<()> + Sync,
 ) -> io::Result<(DiscoveryReport, PathBuf)> {
     let window = DiscoveryWindow::from_request(request)?;
-    check(&request.work_dir)?;
-    let root_access = access::inspect(&request.work_dir).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            io::Error::new(
-                error.kind(),
-                format!("work_dir does not exist: {}", request.work_dir.display()),
-            )
-        } else {
-            error
-        }
-    })?;
-    if !matches!(root_access, EntryAccess::Local | EntryAccess::LocalCloud) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "work_dir is unavailable locally or is a link/unknown reparse point",
-        ));
-    }
-    check(&request.work_dir)?;
-    validate_work_dir(&request.work_dir)?;
-    check(&request.work_dir)?;
-    let resolved_root = fs::canonicalize(&request.work_dir)?;
-
+    let resolved_root = resolve_work_dir(&request.work_dir, &check)?;
     let ignored_patterns = compile_patterns(&request.ignored_patterns)?;
     let excluded_dirs = resolve_excluded_dirs(&request.excluded_dirs, &request.work_dir, &check)?;
     let mut report = DiscoveryReport::default();
-    let observe = |path: &Path,
-                   placeholder: Option<&Metadata>,
-                   report: &mut DiscoveryReport|
-     -> io::Result<()> {
-        use DiscoveryIssueKind::{AbsolutePath, Canonicalize, ModifiedTime};
-        let mut failed = |kind, action: &str, error: io::Error| {
-            report.record_issue(kind, path, format!("{action} {}: {error}", path.display()));
-            Ok(())
-        };
-        check(path)?;
-        // 枚举阶段只解析父目录，避免打开文件触发系统下载。准入后另行复核文件身份。
-        let resolve = match (placeholder, path.parent(), path.file_name()) {
-            (Some(_), Some(parent), Some(name)) => fs::canonicalize(parent).map(|p| p.join(name)),
-            _ => fs::canonicalize(path),
-        };
-        let resolved_path = match resolve {
-            Ok(value) => value,
-            Err(error) => return failed(Canonicalize, "cannot canonicalize", error),
-        };
-        if !resolved_path.starts_with(&resolved_root) {
-            report.record_issue(
-                DiscoveryIssueKind::OutsideRoot,
-                path,
-                "resolved candidate is outside work_dir".to_string(),
-            );
-            return Ok(());
-        }
-        check(&resolved_path)?;
-        let metadata = match placeholder
-            .cloned()
-            .map(Ok)
-            .unwrap_or_else(|| read_candidate_metadata(&resolved_path, path))
-        {
-            Ok(value) => value,
-            Err(issue) => {
-                report.issues.push(issue);
-                return Ok(());
-            }
-        };
-        if !metadata.is_file() {
-            return Ok(());
-        }
-        let (modified_local, mtime_ns) = match observed_file_time(&metadata) {
-            Ok(value) => value,
-            Err(error) => return failed(ModifiedTime, "cannot read modified time", error),
-        };
-        if !window.contains(modified_local.to_utc()) {
-            return Ok(());
-        }
-
-        let size_bytes = metadata.len();
-        check(path)?;
-        let discovered_path = match absolute_discovered_path(path) {
-            Ok(value) => value,
-            Err(error) => {
-                return failed(AbsolutePath, "cannot build absolute discovered path", error)
-            }
-        };
-        let resolved_path_text = contract_path_string(&resolved_path);
-        let discovered_path_text = contract_path_string(&discovered_path);
-        report.files.push(DiscoveredFileOut {
-            file_identity: bootstrap_file_identity_from_text(&resolved_path_text),
-            path: discovered_path_text,
-            extension: lower_extension(&discovered_path),
-            modified_at: modified_local
-                .naive_local()
-                .format("%Y-%m-%dT%H:%M:%S%.6f")
-                .to_string(),
-            size_bytes,
-            source_version: build_source_version(mtime_ns, size_bytes),
-        });
-        Ok(())
+    let observer = CandidateObserver {
+        root: &resolved_root,
+        window,
+        check: &check,
+        mode,
     };
     #[cfg(windows)]
-    let recheck = |path: &Path, report: &mut DiscoveryReport| -> io::Result<()> {
-        check(path)?;
-        // NTFS can report the old timestamp after a write through another hard link.
-        let modified = access::current_write_time(path);
-        check(path)?;
-        let in_window = if let Some(modified) = modified {
-            window.contains(modified)
-        } else {
-            let actual = read_candidate_metadata(path, path);
-            check(path)?;
-            match actual {
-                Ok(actual) => window.may_include(&actual),
-                Err(issue) => {
-                    report.issues.push(issue);
-                    return Ok(());
-                }
-            }
-        };
-        if in_window {
-            observe(path, None, report)?;
-        }
-        Ok(())
-    };
+    let recheck = |path: &Path, report: &mut DiscoveryReport| observer.recheck(path, report);
     #[cfg(windows)]
     let mut batch = walk::RecheckBatch::default();
     let walked = walk::visit_files(
@@ -249,21 +144,10 @@ fn discover_files_report(
                 return Ok(());
             }
             if access == EntryAccess::CloudUnavailable {
-                if !include_cloud {
-                    report.record_issue(
-                        DiscoveryIssueKind::CloudUnavailable,
-                        &path,
-                        "cloud content unavailable locally; no hydration attempted".into(),
-                    );
-                    return Ok(());
-                }
-                if !window.may_include(enumerated) {
-                    return Ok(());
-                }
-                return observe(&path, Some(enumerated), report);
+                return observer.observe_placeholder(&path, enumerated, report);
             }
-            if window.may_include(enumerated) {
-                return observe(&path, None, report);
+            if observer.window.may_include(enumerated) {
+                return observer.observe(&path, None, report);
             }
             #[cfg(windows)]
             {
@@ -280,7 +164,7 @@ fn discover_files_report(
     #[cfg(windows)]
     let walked = walked.and_then(|()| batch.flush(&mut report, &check, &recheck));
     if let Err(error) = walked {
-        if !keep_partial || error.kind() != io::ErrorKind::TimedOut {
+        if matches!(mode, DiscoveryMode::Strict) || error.kind() != io::ErrorKind::TimedOut {
             return Err(error);
         }
         report.record_issue(
@@ -301,6 +185,138 @@ fn discover_files_report(
             .then(left.message.cmp(&right.message))
     });
     Ok((report, resolved_root))
+}
+
+// 每轮候选文件共享同一根目录、已验证窗口和时限检查。并行复核只写各自的报告。
+struct CandidateObserver<'a, Check> {
+    root: &'a Path,
+    window: DiscoveryWindow,
+    check: &'a Check,
+    mode: DiscoveryMode,
+}
+
+impl<Check: Fn(&Path) -> io::Result<()>> CandidateObserver<'_, Check> {
+    fn observe_placeholder(
+        &self,
+        path: &Path,
+        metadata: &Metadata,
+        report: &mut DiscoveryReport,
+    ) -> io::Result<()> {
+        if !matches!(
+            self.mode,
+            DiscoveryMode::Partial {
+                include_cloud: true
+            }
+        ) {
+            report.record_cloud_unavailable(path);
+            return Ok(());
+        }
+        if self.window.may_include(metadata) {
+            self.observe(path, Some(metadata), report)?;
+        }
+        Ok(())
+    }
+
+    fn observe(
+        &self,
+        path: &Path,
+        placeholder: Option<&Metadata>,
+        report: &mut DiscoveryReport,
+    ) -> io::Result<()> {
+        use DiscoveryIssueKind::{AbsolutePath, Canonicalize, ModifiedTime};
+        let mut failed = |kind, action: &str, error: io::Error| {
+            report.record_issue(kind, path, format!("{action} {}: {error}", path.display()));
+            Ok(())
+        };
+        (self.check)(path)?;
+        // 枚举阶段只解析父目录，避免打开文件触发系统下载。准入后另行复核文件身份。
+        let resolve = match (placeholder, path.parent(), path.file_name()) {
+            (Some(_), Some(parent), Some(name)) => fs::canonicalize(parent).map(|p| p.join(name)),
+            _ => fs::canonicalize(path),
+        };
+        let resolved_path = match resolve {
+            Ok(value) => value,
+            Err(error) => return failed(Canonicalize, "cannot canonicalize", error),
+        };
+        if !resolved_path.starts_with(self.root) {
+            report.record_issue(
+                DiscoveryIssueKind::OutsideRoot,
+                path,
+                "resolved candidate is outside work_dir".to_string(),
+            );
+            return Ok(());
+        }
+        (self.check)(&resolved_path)?;
+        let metadata = match placeholder
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| read_candidate_metadata(&resolved_path, path))
+        {
+            Ok(value) => value,
+            Err(issue) => {
+                report.issues.push(issue);
+                return Ok(());
+            }
+        };
+        if !metadata.is_file() {
+            return Ok(());
+        }
+        let (modified_local, mtime_ns) = match observed_file_time(&metadata) {
+            Ok(value) => value,
+            Err(error) => return failed(ModifiedTime, "cannot read modified time", error),
+        };
+        if !self.window.contains(modified_local.to_utc()) {
+            return Ok(());
+        }
+
+        let size_bytes = metadata.len();
+        (self.check)(path)?;
+        let discovered_path = match absolute_discovered_path(path) {
+            Ok(value) => value,
+            Err(error) => {
+                return failed(AbsolutePath, "cannot build absolute discovered path", error)
+            }
+        };
+        let resolved_path_text = contract_path_string(&resolved_path);
+        let discovered_path_text = contract_path_string(&discovered_path);
+        report.files.push(DiscoveredFileOut {
+            file_identity: bootstrap_file_identity_from_text(&resolved_path_text),
+            path: discovered_path_text,
+            extension: lower_extension(&discovered_path),
+            modified_at: modified_local
+                .naive_local()
+                .format("%Y-%m-%dT%H:%M:%S%.6f")
+                .to_string(),
+            size_bytes,
+            source_version: build_source_version(mtime_ns, size_bytes),
+        });
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn recheck(&self, path: &Path, report: &mut DiscoveryReport) -> io::Result<()> {
+        (self.check)(path)?;
+        // NTFS can report the old timestamp after a write through another hard link.
+        let modified = access::current_write_time(path);
+        (self.check)(path)?;
+        let in_window = if let Some(modified) = modified {
+            self.window.contains(modified)
+        } else {
+            let actual = read_candidate_metadata(path, path);
+            (self.check)(path)?;
+            match actual {
+                Ok(actual) => self.window.may_include(&actual),
+                Err(issue) => {
+                    report.issues.push(issue);
+                    return Ok(());
+                }
+            }
+        };
+        if in_window {
+            self.observe(path, None, report)?;
+        }
+        Ok(())
+    }
 }
 
 fn read_candidate_metadata(
@@ -342,10 +358,29 @@ fn deduplicate_resolved_aliases(
     });
 }
 
-fn validate_work_dir(work_dir: &Path) -> io::Result<()> {
+fn resolve_work_dir(
+    work_dir: &Path,
+    check: &impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let missing = || format!("work_dir does not exist: {}", work_dir.display());
+    check(work_dir)?;
+    let root_access = access::inspect(work_dir).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(error.kind(), missing())
+        } else {
+            error
+        }
+    })?;
+    if !matches!(root_access, EntryAccess::Local | EntryAccess::LocalCloud) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "work_dir is unavailable locally or is a link/unknown reparse point",
+        ));
+    }
+    check(work_dir)?;
     let metadata = fs::metadata(work_dir).map_err(|error| {
         let message = if error.kind() == io::ErrorKind::NotFound {
-            format!("work_dir does not exist: {}", work_dir.display())
+            missing()
         } else {
             format!(
                 "work_dir is not accessible: {}: {error}",
@@ -362,7 +397,8 @@ fn validate_work_dir(work_dir: &Path) -> io::Result<()> {
         ));
     }
 
-    Ok(())
+    check(work_dir)?;
+    fs::canonicalize(work_dir)
 }
 
 fn resolve_excluded_dirs(

@@ -64,6 +64,14 @@ pub struct DiscoveryReport {
 }
 
 impl DiscoveryReport {
+    pub(super) fn record_cloud_unavailable(&mut self, path: &Path) {
+        self.record_issue(
+            DiscoveryIssueKind::CloudUnavailable,
+            path,
+            "cloud content unavailable locally; no hydration attempted".into(),
+        );
+    }
+
     pub(super) fn record_issue(&mut self, kind: DiscoveryIssueKind, path: &Path, message: String) {
         self.issues.push(path_issue(kind, path, message));
     }

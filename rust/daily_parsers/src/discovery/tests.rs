@@ -1,26 +1,30 @@
 use super::{filter::has_allowed_extension, *};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-#[test]
-fn timeout_inside_walk_stops_before_the_next_file_operation() {
-    let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("report.md");
-    fs::write(&file, "source").unwrap();
-    let date = Local::now().date_naive();
-    let request = DiscoveryRequest {
-        work_dir: temp.path().into(),
-        start_date: date,
-        end_date: date,
+// 非时间边界测试以全部本地日期为窗口，跨午夜执行也能观测刚写入的文件。
+fn local_request(root: &Path) -> DiscoveryRequest {
+    DiscoveryRequest {
+        work_dir: root.into(),
+        start_date: NaiveDate::MIN,
+        end_date: NaiveDate::MAX,
         window_start_utc: None,
         window_end_utc: None,
         follow_symlinks: false,
         allowed_extensions: vec![".md".into()],
         ignored_patterns: vec![],
         excluded_dirs: vec![],
-    };
+    }
+}
+
+#[test]
+fn timeout_inside_walk_stops_before_the_next_file_operation() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("report.md");
+    fs::write(&file, "source").unwrap();
+    let request = local_request(temp.path());
     let checks = AtomicUsize::new(0);
     let expired = AtomicBool::new(false);
-    let result = discover_files_report(&request, false, false, |path| {
+    let result = discover_files_report(&request, DiscoveryMode::Strict, |path| {
         assert!(
             !expired.load(Relaxed),
             "a file operation was attempted after timeout"
@@ -36,32 +40,128 @@ fn timeout_inside_walk_stops_before_the_next_file_operation() {
 }
 
 #[test]
+fn discovery_only_keeps_partial_results_on_timeout_during_traversal() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("report.md");
+    fs::write(&file, "temporary").unwrap();
+    let mut request = local_request(temp.path());
+    for fail_at in 0..3 {
+        let checked = AtomicUsize::new(0);
+        let error = discover_files_report(
+            &request,
+            DiscoveryMode::Partial {
+                include_cloud: false,
+            },
+            |path| {
+                assert_eq!(path, temp.path());
+                if checked.fetch_add(1, Relaxed) == fail_at {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+    let error = discover_files_report(
+        &request,
+        DiscoveryMode::Partial {
+            include_cloud: false,
+        },
+        |path| {
+            if path == file {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    request.work_dir = file.clone();
+    let error = discover_files_with_diagnostics(&request).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        format!("work_dir is not a directory: {}", file.display())
+    );
+}
+
+#[test]
+fn cloud_observation_uses_only_the_enumerated_metadata_and_keeps_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let sample = temp.path().join("sample.md");
+    fs::write(&sample, "source").unwrap();
+    let metadata = fs::metadata(sample).unwrap();
+    // 该路径没有实体文件。若尝试打开占位文件、解析整条路径或重新取时间，测试就会失败。
+    let path = temp.path().join("missing-placeholder.md");
+    let check = |_: &Path| Ok(());
+    let observe = |mode, dates| {
+        let observer = CandidateObserver {
+            root: &root,
+            window: DiscoveryWindow::Local(dates),
+            check: &check,
+            mode,
+        };
+        let mut report = DiscoveryReport::default();
+        observer
+            .observe_placeholder(&path, &metadata, &mut report)
+            .unwrap();
+        report
+    };
+    let excluded = NaiveDate::MIN..=NaiveDate::MIN;
+    for mode in [
+        DiscoveryMode::Strict,
+        DiscoveryMode::Partial {
+            include_cloud: false,
+        },
+    ] {
+        let report = observe(mode, excluded.clone());
+        assert!(report.files.is_empty());
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].kind, DiscoveryIssueKind::CloudUnavailable);
+        assert_eq!(
+            report.issues[0].message,
+            "cloud content unavailable locally; no hydration attempted"
+        );
+    }
+    let cloud = DiscoveryMode::Partial {
+        include_cloud: true,
+    };
+    assert_eq!(observe(cloud, excluded), DiscoveryReport::default());
+    let admitted = observe(cloud, NaiveDate::MIN..=NaiveDate::MAX);
+    assert!(admitted.issues.is_empty());
+    assert_eq!(admitted.files.len(), 1);
+    assert_eq!(admitted.files[0].path, contract_path_string(&path));
+    assert_eq!(admitted.files[0].size_bytes, metadata.len());
+    assert!(!path.exists());
+}
+
+#[test]
 fn partial_walk_retains_verified_files_and_records_the_unvisited_scope() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("report.md");
     fs::write(&file, "test material").unwrap();
-    let date = Local::now().date_naive();
     let request = DiscoveryRequest {
-        work_dir: temp.path().into(),
-        start_date: date,
-        end_date: date,
-        window_start_utc: None,
-        window_end_utc: None,
-        follow_symlinks: false,
         allowed_extensions: vec![".MD".into()],
-        ignored_patterns: vec![],
-        excluded_dirs: vec![],
+        ..local_request(temp.path())
     };
     let seen_file = AtomicBool::new(false);
-    let (result, root) = discover_files_report(&request, true, false, |path| {
-        if path == temp.path() && seen_file.load(Relaxed) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if path == file {
-            seen_file.store(true, Relaxed);
-        }
-        Ok(())
-    })
+    let (result, root) = discover_files_report(
+        &request,
+        DiscoveryMode::Partial {
+            include_cloud: false,
+        },
+        |path| {
+            if path == temp.path() && seen_file.load(Relaxed) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if path == file {
+                seen_file.store(true, Relaxed);
+            }
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(result.files.len(), 1);
     assert_eq!(root, fs::canonicalize(temp.path()).unwrap());
@@ -212,20 +312,9 @@ fn discovery_request_defaults_missing_or_null_excluded_dirs() {
 
 #[test]
 fn discover_files_rejects_missing_work_dir() {
-    let today = Local::now().date_naive();
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
-    let request = DiscoveryRequest {
-        work_dir: missing,
-        start_date: today,
-        end_date: today,
-        window_start_utc: None,
-        window_end_utc: None,
-        follow_symlinks: false,
-        allowed_extensions: vec![".md".to_string()],
-        ignored_patterns: vec![],
-        excluded_dirs: vec![],
-    };
+    let request = local_request(&missing);
 
     let error = match discover_files_with_diagnostics(&request) {
         Ok(_) => panic!("missing work_dir must not be treated as an empty scan"),
@@ -305,17 +394,10 @@ fn discover_files_includes_file_symlink_and_emits_stable_contract() {
     std::fs::write(&regular, "regular").unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    let today = Local::now().date_naive();
     let request = DiscoveryRequest {
-        work_dir: work_dir.clone(),
-        start_date: today,
-        end_date: today,
-        window_start_utc: None,
-        window_end_utc: None,
         follow_symlinks: true,
         allowed_extensions: vec![".md".to_string(), ".txt".to_string()],
-        ignored_patterns: vec![],
-        excluded_dirs: vec![],
+        ..local_request(&work_dir)
     };
 
     let files = discover_files_with_diagnostics(&request).unwrap().files;
@@ -358,17 +440,9 @@ fn discover_files_keeps_symlink_path_when_target_suffix_differs() {
     std::fs::write(&target, "linked text").unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    let today = Local::now().date_naive();
     let request = DiscoveryRequest {
-        work_dir,
-        start_date: today,
-        end_date: today,
-        window_start_utc: None,
-        window_end_utc: None,
         follow_symlinks: true,
-        allowed_extensions: vec![".md".to_string()],
-        ignored_patterns: vec![],
-        excluded_dirs: vec![],
+        ..local_request(&work_dir)
     };
 
     let files = discover_files_with_diagnostics(&request).unwrap().files;

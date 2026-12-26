@@ -153,10 +153,10 @@ pub(super) fn visit_files(
                 Ok((EntryAccess::Link, _)) => {
                     (DiscoveryIssueKind::LinkExcluded, "link traversal disabled")
                 }
-                Ok((EntryAccess::CloudUnavailable, _)) => (
-                    DiscoveryIssueKind::CloudUnavailable,
-                    "cloud content unavailable locally; no hydration attempted",
-                ),
+                Ok((EntryAccess::CloudUnavailable, _)) => {
+                    report.record_cloud_unavailable(&path);
+                    continue;
+                }
                 Ok((EntryAccess::UnknownReparse, _)) => (
                     DiscoveryIssueKind::UnknownReparse,
                     "unknown reparse tag excluded",
