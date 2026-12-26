@@ -166,8 +166,8 @@ struct ChartValue {
 #[derive(Default)]
 struct Series {
     name: String,
-    formats: BTreeMap<String, String>,
-    points: BTreeMap<u32, BTreeMap<String, ChartValue>>,
+    formats: BTreeMap<&'static str, String>,
+    points: BTreeMap<u32, BTreeMap<&'static str, ChartValue>>,
 }
 
 // Only the fixed-decimal percentage subset is presented as a display value.
@@ -225,6 +225,32 @@ fn simple_percentage(raw: &str, format: &str) -> Option<String> {
 }
 
 impl Series {
+    fn append_point(
+        &mut self,
+        role: &'static str,
+        index: Option<u32>,
+        value: &str,
+        format: Option<String>,
+    ) -> bool {
+        let Some(index) = index else { return false };
+        // 上限约束不同点位的数量。达到上限仍须补全已有点的值、类别和多级标签。
+        if self.points.len() >= 4096 && !self.points.contains_key(&index) {
+            return false;
+        }
+        let field = self
+            .points
+            .entry(index)
+            .or_default()
+            .entry(role)
+            .or_default();
+        if !field.raw.is_empty() {
+            field.raw.push_str(" / ");
+        }
+        field.raw.push_str(value);
+        field.format = format;
+        true
+    }
+
     fn emit(
         &self,
         plot: &str,
@@ -273,8 +299,45 @@ impl Series {
     }
 }
 
-// Use actual pt/@idx for every role. An absent category or value stays absent.
-// Formula references, linked workbooks, axis ticks and data labels are outside these paths.
+enum SeriesElement<'a> {
+    End(&'a str),
+    Name,
+    Format(&'static str),
+    Point(&'static str),
+}
+
+// 只接受图表系列下明确支持的缓存路径，避免把公式、坐标轴和数据标签当成实际数据。
+fn series_element(path: &[String]) -> Option<SeriesElement<'_>> {
+    let [space, chart, area, plot, ser, tail @ ..] = path else {
+        return None;
+    };
+    if space != "chartSpace"
+        || chart != "chart"
+        || area != "plotArea"
+        || !plot.ends_with("Chart")
+        || ser != "ser"
+    {
+        return None;
+    }
+    let [role, trail @ ..] = tail else {
+        return Some(SeriesElement::End(plot));
+    };
+    if role == "tx" {
+        return (trail == ["v"] || trail == ["strRef", "strCache", "pt", "v"])
+            .then_some(SeriesElement::Name);
+    }
+    let &(role, _) = CHART_ROLES.iter().find(|&&(key, _)| key == role)?;
+    if trail == ["numRef", "numCache", "formatCode"] || trail == ["numLit", "formatCode"] {
+        return Some(SeriesElement::Format(role));
+    }
+    (trail == ["numRef", "numCache", "pt", "v"]
+        || trail == ["strRef", "strCache", "pt", "v"]
+        || trail == ["numLit", "pt", "v"]
+        || trail == ["strLit", "pt", "v"]
+        || trail == ["multiLvlStrRef", "multiLvlStrCache", "lvl", "pt", "v"])
+    .then_some(SeriesElement::Point(role))
+}
+
 fn render_chart(
     xml: &[u8],
     deadline: Instant,
@@ -327,73 +390,20 @@ fn render_chart(
                 value.push_str(&unescape_text(ev).ok()?);
             }
             Event::End(_) => {
-                if let [space, chart, area, plot, ser, tail @ ..] = path.as_slice() {
-                    if space == "chartSpace"
-                        && chart == "chart"
-                        && area == "plotArea"
-                        && plot.ends_with("Chart")
-                        && ser == "ser"
-                    {
-                        match tail {
-                            [] => {
-                                ordinal += 1;
-                                limited |= series.emit(plot, ordinal, out, range);
-                                series = Series::default();
-                            }
-                            tags if tags == ["tx", "v"]
-                                || tags == ["tx", "strRef", "strCache", "pt", "v"] =>
-                            {
-                                series.name = value.clone()
-                            }
-                            [role, trail @ ..]
-                                if CHART_ROLES.iter().any(|&(key, _)| key == role)
-                                    && (trail == ["numRef", "numCache", "formatCode"]
-                                        || trail == ["numLit", "formatCode"]) =>
-                            {
-                                series
-                                    .formats
-                                    .insert(role.clone(), std::mem::take(&mut value));
-                            }
-                            [role, trail @ ..]
-                                if CHART_ROLES.iter().any(|&(key, _)| key == role)
-                                    && (trail == ["numRef", "numCache", "pt", "v"]
-                                        || trail == ["strRef", "strCache", "pt", "v"]
-                                        || trail == ["numLit", "pt", "v"]
-                                        || trail == ["strLit", "pt", "v"]
-                                        || trail
-                                            == [
-                                                "multiLvlStrRef",
-                                                "multiLvlStrCache",
-                                                "lvl",
-                                                "pt",
-                                                "v",
-                                            ]) =>
-                            {
-                                if let Some(index) = point {
-                                    if series.points.len() < 4096
-                                        || series.points.contains_key(&index)
-                                    {
-                                        let field = series
-                                            .points
-                                            .entry(index)
-                                            .or_default()
-                                            .entry(role.clone())
-                                            .or_default();
-                                        if !field.raw.is_empty() {
-                                            field.raw.push_str(" / ");
-                                        }
-                                        field.raw.push_str(&value);
-                                        field.format = point_format.take();
-                                    } else {
-                                        limited = true;
-                                    }
-                                } else {
-                                    limited = true;
-                                }
-                            }
-                            _ => {}
-                        }
+                match series_element(&path) {
+                    Some(SeriesElement::End(plot)) => {
+                        ordinal += 1;
+                        limited |= series.emit(plot, ordinal, out, range);
+                        series = Series::default();
                     }
+                    Some(SeriesElement::Name) => series.name.clone_from(&value),
+                    Some(SeriesElement::Format(role)) => {
+                        series.formats.insert(role, std::mem::take(&mut value));
+                    }
+                    Some(SeriesElement::Point(role)) => {
+                        limited |= !series.append_point(role, point, &value, point_format.take());
+                    }
+                    None => {}
                 }
                 if path.pop()?.as_str() == "pt" {
                     point = None;
@@ -404,4 +414,97 @@ fn render_chart(
         }
     }
     Some(limited || ordinal == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fmt::Write, time::Duration};
+
+    fn render(series: &str) -> (String, bool) {
+        let chart = format!(
+            r#"<chartSpace xmlns="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                <chart><plotArea><bubbleChart>{series}</bubbleChart></plotArea></chart>
+            </chartSpace>"#
+        );
+        let range = SourceRange::new(SourceRangeUnit::Slide, 3, 4, Some("chart1.xml".into()));
+        let mut out = AuditTextBuilder::new(1_000_000, "pptx");
+        out.read(range.clone());
+        let limited = render_chart(
+            chart.as_bytes(),
+            Instant::now() + Duration::from_secs(10),
+            &mut out,
+            &range,
+        )
+        .unwrap();
+        let (text, audit, clipped) = out.finish();
+        assert!(!clipped);
+        audit.validate(&text).unwrap();
+        for unit in audit.content_units.unwrap() {
+            assert_eq!(unit.kind, ContentUnitKind::Slide);
+            assert_eq!(unit.ranges, std::slice::from_ref(&range));
+        }
+        (text, limited)
+    }
+
+    #[test]
+    fn chart_roles_use_only_supported_paths_and_share_indices_within_each_series() {
+        let xml = r#"
+            <ser><tx><v>A&amp;B</v></tx>
+              <cat><multiLvlStrRef><multiLvlStrCache>
+                <lvl><pt idx="7"><v>甲</v></pt></lvl><lvl><pt idx="7"><v>乙</v></pt></lvl>
+              </multiLvlStrCache></multiLvlStrRef></cat>
+              <xVal><numLit><pt idx="7"><v>2</v></pt></numLit></xVal>
+              <yVal><numRef><f>ignored</f><numCache><formatCode>0%</formatCode>
+                <pt idx="7" formatCode="0.0%"><v>0.125</v></pt>
+              </numCache></numRef></yVal>
+              <bubbleSize><numLit><pt idx="7"><v>4</v></pt></numLit></bubbleSize>
+              <dLbls><numLit><pt idx="7"><v>ignored</v></pt></numLit></dLbls>
+              <val xmlns="urn:other"><numLit><pt idx="7"><v>ignored</v></pt></numLit></val>
+              <val><pt idx="7"><v>ignored</v></pt></val>
+            </ser>
+            <ser><val><strLit><pt idx="7"><v><![CDATA[下一项]]></v></pt></strLit></val></ser>"#;
+        let (text, limited) = render(xml);
+        assert!(!limited);
+        assert_eq!(text, "图表 bubbleChart，系列 A&B，点 7，类别 甲 / 乙，X 2，Y 0.125，缓存格式码 0%，数据点格式码 0.0%，按格式码显示值 12.5%，气泡大小 4\n图表 bubbleChart，系列 2，点 7，缓存值 下一项");
+    }
+
+    #[test]
+    fn chart_expired_deadline_reports_a_gap_before_reading_or_emitting() {
+        let range = SourceRange::new(SourceRangeUnit::Slide, 3, 4, None);
+        let mut out = AuditTextBuilder::new(100, "pptx");
+        let xml = br#"<chartSpace xmlns="http://schemas.openxmlformats.org/drawingml/2006/chart"><chart><plotArea><barChart><ser/></barChart></plotArea></chart></chartSpace>"#;
+        assert_eq!(
+            render_chart(xml, Instant::now(), &mut out, &range),
+            Some(true)
+        );
+        let (text, audit, clipped) = out.finish();
+        assert!(text.is_empty() && !clipped);
+        assert!(audit.content_units.unwrap().is_empty());
+    }
+
+    #[test]
+    fn chart_missing_indices_never_reuse_previous_values() {
+        let (text, limited) = render(
+            r#"<ser><val><numLit>
+            <pt idx="1"><v>42</v></pt><pt><v>3</v></pt><pt idx="-1"><v>4</v></pt>
+            </numLit></val></ser>"#,
+        );
+        assert!(limited);
+        assert_eq!(text, "图表 bubbleChart，系列 1，点 1，缓存值 42");
+    }
+
+    #[test]
+    fn chart_capacity_rejects_only_new_indices_and_preserves_late_roles() {
+        let mut xml = String::from("<ser><val><numLit>");
+        for index in 0..=4096 {
+            write!(xml, r#"<pt idx="{index}"><v>{index}</v></pt>"#).unwrap();
+        }
+        xml.push_str(r#"</numLit></val><cat><strRef><strCache><pt idx="0"><v>补录</v></pt></strCache></strRef></cat></ser>"#);
+        let (text, limited) = render(&xml);
+        assert!(limited);
+        assert_eq!(text.lines().count(), 4096);
+        assert!(text.starts_with("图表 bubbleChart，系列 1，点 0，类别 补录，缓存值 0\n"));
+        assert!(text.ends_with("点 4095，缓存值 4095"));
+    }
 }
