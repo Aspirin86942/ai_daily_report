@@ -17,6 +17,7 @@ mod worker_path;
 
 use self::{
     cache::ScanCache,
+    evidence::DiscoveryAudit,
     parse::{Candidate, Completed, Outcome, PDF},
     pdf::{pdf_worker_identity, PdfClient},
     scheduler::Scheduler,
@@ -186,43 +187,8 @@ impl Scanner {
             .min(started + Duration::from_millis(profile.execution.discovery_timeout_ms));
         let mut cache = ScanCache::open(&self.cache_dir, deadline)?;
         let root = discovery_request.work_dir.as_path();
-        let mut warnings = Vec::new();
-        let mut discovery_failed = false;
-        let discovery_started = Instant::now();
-        let (found, resolved_root) = match discovery::discover_for_scan_until(
-            &discovery_request,
-            discovery_deadline,
-            profile.discovery.allows_cloud_downloads(),
-        ) {
-            Ok((found, resolved)) => {
-                warnings.extend(found.issues.into_iter().map(|issue| {
-                    let code = if issue.kind == DiscoveryIssueKind::Budget {
-                        ErrorCode::StageDeadlineExhausted
-                    } else {
-                        ErrorCode::DiscoveryEntryUnreadable
-                    };
-                    warning(code, DiagnosticStage::Discovery, issue.message, issue.path)
-                }));
-                (found.files, resolved)
-            }
-            Err(error) => {
-                let code = match error.kind() {
-                    std::io::ErrorKind::TimedOut => ErrorCode::StageDeadlineExhausted,
-                    std::io::ErrorKind::NotFound => ErrorCode::WorkDirNotFound,
-                    std::io::ErrorKind::NotADirectory => ErrorCode::WorkDirNotDirectory,
-                    _ => ErrorCode::DiscoveryEntryUnreadable,
-                };
-                discovery_failed = code != ErrorCode::StageDeadlineExhausted;
-                warnings.push(warning(
-                    code,
-                    DiagnosticStage::Discovery,
-                    error.to_string(),
-                    Some(self.work_dir.clone()),
-                ));
-                (Vec::new(), PathBuf::new())
-            }
-        };
-        let discovery_ms = parse::elapsed_ms(discovery_started);
+        let (found, resolved_root, discovery) =
+            self.discover(&discovery_request, discovery_deadline);
         let pdf_path = &self.pdf_worker_path;
         let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
         let mut files = ordered_files(found, root, &mut scheduler);
@@ -254,19 +220,14 @@ impl Scanner {
             &mut files,
             &mut cache,
             pdf_identity.as_deref(),
-            warnings.is_empty().then_some(&discovery_request),
+            discovery.warnings.is_empty().then_some(&discovery_request),
         )?;
         let scan = evidence::Scan {
             files: &files,
             observed_at,
-            profile,
-            warnings,
+            discovery,
             scheduler: &scheduler,
-            discovery_failed,
-            snapshot_hit: execution.snapshot_hit,
-            discovery_ms,
-            parse_ms: execution.parse_ms,
-            snapshot_ms: execution.snapshot_ms,
+            execution: &execution,
         };
         let mut result = match benchmark {
             Some(files) => evidence::assemble::<true>(scan, files),
@@ -289,6 +250,50 @@ impl Scanner {
         result.stats.cache_commit_ms = parse::elapsed_ms(commit_started);
         result.stats.total_duration_ms = parse::elapsed_ms(started);
         Ok(result)
+    }
+
+    fn discover(
+        &self,
+        request: &DiscoveryRequest,
+        deadline: Instant,
+    ) -> (Vec<discovery::DiscoveredFileOut>, PathBuf, DiscoveryAudit) {
+        let mut audit = DiscoveryAudit::default();
+        let discovery_started = Instant::now();
+        let (found, resolved_root) = match discovery::discover_for_scan_until(
+            request,
+            deadline,
+            self.daily_profile.discovery.allows_cloud_downloads(),
+        ) {
+            Ok((found, resolved)) => {
+                audit.warnings.extend(found.issues.into_iter().map(|issue| {
+                    let code = if issue.kind == DiscoveryIssueKind::Budget {
+                        ErrorCode::StageDeadlineExhausted
+                    } else {
+                        ErrorCode::DiscoveryEntryUnreadable
+                    };
+                    warning(code, DiagnosticStage::Discovery, issue.message, issue.path)
+                }));
+                (found.files, resolved)
+            }
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::TimedOut => ErrorCode::StageDeadlineExhausted,
+                    std::io::ErrorKind::NotFound => ErrorCode::WorkDirNotFound,
+                    std::io::ErrorKind::NotADirectory => ErrorCode::WorkDirNotDirectory,
+                    _ => ErrorCode::DiscoveryEntryUnreadable,
+                };
+                audit.failed = code != ErrorCode::StageDeadlineExhausted;
+                audit.warnings.push(warning(
+                    code,
+                    DiagnosticStage::Discovery,
+                    error.to_string(),
+                    Some(self.work_dir.clone()),
+                ));
+                (Vec::new(), PathBuf::new())
+            }
+        };
+        audit.elapsed_ms = parse::elapsed_ms(discovery_started);
+        (found, resolved_root, audit)
     }
 
     pub fn doctor(&self) -> Result<ScannerDoctorReport, ScannerError> {

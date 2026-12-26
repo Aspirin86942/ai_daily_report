@@ -320,6 +320,56 @@ fn scanner_validates_configuration_and_request_before_scanning() {
 }
 
 #[test]
+fn discovery_root_errors_and_deadline_keep_distinct_verdicts_without_a_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(temp.path(), json!({}), None);
+    let missing = temp.path().join("missing");
+    let ordinary_file = temp.path().join("not-a-directory");
+    fs::write(&ordinary_file, "file").unwrap();
+    for (path, deadline, code, status) in [
+        (
+            &missing,
+            false,
+            ErrorCode::WorkDirNotFound,
+            EngineStatus::Error,
+        ),
+        (
+            &ordinary_file,
+            false,
+            // 已存在的普通文件由发现层返回 InvalidInput，不能改变历史诊断码。
+            ErrorCode::DiscoveryEntryUnreadable,
+            EngineStatus::Error,
+        ),
+        (
+            &missing,
+            true,
+            ErrorCode::StageDeadlineExhausted,
+            EngineStatus::Partial,
+        ),
+    ] {
+        config.work_dir.clone_from(path);
+        let mut scanner = Scanner::open(config.clone()).unwrap();
+        if deadline {
+            // 仅在配置校验后注入已经耗尽的阶段预算，避免依赖本机目录遍历速度。
+            scanner.daily_profile.execution.discovery_timeout_ms = 0;
+        }
+        let scan = scanner.build_context_at(&request(), OBSERVED_AT).unwrap();
+        assert_eq!(scan.status, status);
+        assert_eq!(scan.warnings.len(), 1);
+        let warning = &scan.warnings[0];
+        assert_eq!(warning.error_code, code);
+        assert_eq!(warning.stage, DiagnosticStage::Discovery);
+        assert_eq!(warning.file_path.as_deref(), path.to_str());
+        assert!(warning.retryable && warning.backend.is_none());
+        assert!(scan.files.is_empty());
+        assert!(!scan.stats.snapshot_hit);
+        assert_eq!(scan.stats.parse_cache_all_hit, None);
+        assert_eq!(scan.stats.parse_attempt_count, 0);
+        assert!(!config.scan_db_path.try_exists().unwrap());
+    }
+}
+
+#[test]
 fn discovery_uses_default_custom_or_empty_filename_filters() {
     let tmp = tempfile::tempdir().unwrap();
     let names = [
@@ -764,14 +814,14 @@ fn assembled_candidate(
         evidence::Scan {
             files: std::slice::from_ref(file),
             observed_at: OBSERVED_AT,
-            profile,
-            warnings: Vec::new(),
+            discovery: DiscoveryAudit::default(),
             scheduler: &scheduler,
-            discovery_failed: false,
-            snapshot_hit: false,
-            discovery_ms: 0,
-            parse_ms: 0,
-            snapshot_ms: 0,
+            execution: &snapshot::ScanExecution {
+                snapshot_hit: false,
+                snapshot_ms: 0,
+                parse_ms: 0,
+                snapshot: None,
+            },
         },
         &mut traces,
     );
@@ -1428,6 +1478,7 @@ fn discovery_gaps_disable_snapshot_reads_and_writes_but_keep_verified_file_hits(
     let link = input.join("redirect");
     crate::test_redirect::link_directory(&outside, &link);
     let partial = run(&scanner);
+    assert_eq!(partial.status, EngineStatus::Partial);
     assert!(partial
         .warnings
         .iter()

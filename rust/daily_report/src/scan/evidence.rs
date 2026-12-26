@@ -3,12 +3,11 @@ use super::{
     config::char_budget,
     parse::{self, Candidate},
     scheduler::Scheduler,
+    snapshot::ScanExecution,
     sources::{FileObservation, ScanBenchFile, ScannedFile, SourceProfile},
 };
 use chrono::{DateTime, Utc};
-use daily_parsers::settings::{
-    Diagnostic, EngineStatus, NormalizedScannerSettings, RefillRoundAudit,
-};
+use daily_parsers::settings::{Diagnostic, EngineStatus, RefillRoundAudit};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -41,17 +40,20 @@ pub struct ScanStats {
     pub cache_commit_ms: u64,
 }
 
+// 发现阶段的缺口决定清单是否完整。单文件解析和缓存提交的告警需另行处理。
+#[derive(Default)]
+pub(super) struct DiscoveryAudit {
+    pub warnings: Vec<Diagnostic>,
+    pub failed: bool,
+    pub elapsed_ms: u64,
+}
+
 pub(super) struct Scan<'a> {
     pub files: &'a [Candidate],
     pub observed_at: DateTime<Utc>,
-    pub profile: &'a NormalizedScannerSettings,
-    pub warnings: Vec<Diagnostic>,
+    pub discovery: DiscoveryAudit,
     pub scheduler: &'a Scheduler<'a>,
-    pub discovery_failed: bool,
-    pub snapshot_hit: bool,
-    pub discovery_ms: u64,
-    pub parse_ms: u64,
-    pub snapshot_ms: u64,
+    pub execution: &'a ScanExecution,
 }
 
 pub(super) fn assemble<const BENCHMARK: bool>(
@@ -77,21 +79,22 @@ pub(super) fn assemble<const BENCHMARK: bool>(
             }
         })
         .collect();
-    let budget = char_budget(scan.profile);
+    let profile = scan.scheduler.profile;
+    let budget = char_budget(profile);
     let excerpts = allocate_excerpts(
         &excerpt_inputs,
         budget as usize,
-        &scan.profile.parse.excerpt_priority_paths,
+        &profile.parse.excerpt_priority_paths,
     );
-    let mut warnings = scan.warnings;
+    let mut warnings = scan.discovery.warnings;
     let mut stats = ScanStats {
-        snapshot_hit: scan.snapshot_hit,
+        snapshot_hit: scan.execution.snapshot_hit,
         parse_cache_lookup_count: scan.scheduler.lookup_count,
         classification_cache_lookup_count: scan.scheduler.pdf_lookup_count,
         refunded_classification_pages: scan.scheduler.pages_refunded,
-        discovery_ms: scan.discovery_ms,
-        snapshot_lookup_ms: scan.snapshot_ms,
-        parse_ms: scan.parse_ms,
+        discovery_ms: scan.discovery.elapsed_ms,
+        snapshot_lookup_ms: scan.execution.snapshot_ms,
+        parse_ms: scan.execution.parse_ms,
         reserved_chars: budget,
         ..Default::default()
     };
@@ -102,7 +105,7 @@ pub(super) fn assemble<const BENCHMARK: bool>(
     let mut parse_hits = 0;
     for (index, (file, excerpt)) in scan.files.iter().zip(excerpts).enumerate() {
         let observation = FileObservation::new(file);
-        let source = observation.source(excerpt, scan.profile);
+        let source = observation.source(excerpt, profile);
         if BENCHMARK {
             benchmark.push(observation.benchmark(&excerpt_inputs[index]));
         }
@@ -116,9 +119,9 @@ pub(super) fn assemble<const BENCHMARK: bool>(
     warnings.truncate(100_000);
     let lookups = stats.parse_cache_lookup_count;
     stats.parse_cache_all_hit = (lookups != 0).then_some(parse_hits == lookups);
-    let source_profile = SourceProfile::new(scan.profile, scan.observed_at);
+    let source_profile = SourceProfile::new(profile, scan.observed_at);
     stats.allocation_ms = allocation_started.map_or(0, parse::elapsed_ms);
-    let status = if scan.discovery_failed {
+    let status = if scan.discovery.failed {
         EngineStatus::Error
     } else if warnings.is_empty() {
         EngineStatus::Ok
