@@ -1723,6 +1723,94 @@ fn scan_test_worker() -> PathBuf {
         .unwrap_or_else(worker_path::pdf_worker)
 }
 
+#[test]
+fn pdf_identity_failure_only_marks_pending_pdfs_and_respects_zero_page_budget() {
+    for pages in [0, 4] {
+        let tmp = tempfile::tempdir().unwrap();
+        let scanner = fixture(
+            tmp.path(),
+            json!({
+                "max_workers": 1, "max_file_size_mb": 1,
+                "max_total_pdf_classification_pages": pages,
+            }),
+            None,
+        );
+        let root = tmp.path().join("input");
+        fs::write(root.join("a.pdf"), b"placeholder").unwrap();
+        fs::write(root.join("b.pdf"), b"placeholder").unwrap();
+        File::create_new(root.join("large.pdf"))
+            .unwrap()
+            .set_len(config::MIB + 1)
+            .unwrap();
+        fs::write(root.join("note.md"), "available text").unwrap();
+        let (scan, _) = run_benchmark(&scanner);
+        let files = by_path(&scan);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[2].reason, Some(reason::FILE_SIZE_POLICY));
+        assert!(files[3].excerpt.text.contains("available text"));
+        assert_eq!(scan.stats.parse_attempt_count, 1);
+        assert_eq!(scan.stats.classify_attempt_count, 0);
+        if pages == 0 {
+            assert!(scan.warnings.is_empty());
+            assert!(files[..2]
+                .iter()
+                .all(|f| f.reason == Some(reason::PDF_PAGE_LIMIT)));
+        } else {
+            assert_eq!(scan.warnings.len(), 2);
+            assert!(scan.warnings.iter().all(|entry| {
+                entry.error_code == ErrorCode::ParserStartFailed
+                    && entry.retryable
+                    && entry.message.starts_with("SCANNER_PDF_IDENTITY_FAILED:")
+            }));
+            assert!(files[..2]
+                .iter()
+                .all(|f| f.reason == Some("parser_start_failed")));
+        }
+        // 自检必须核对配套文件，即使这次扫描的页预算为零。
+        assert_eq!(
+            scanner.doctor().unwrap_err().code,
+            "SCANNER_PDF_IDENTITY_FAILED"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(windows),
+    ignore = "requires the pinned PDFium next to the matching worker"
+)]
+fn pdf_identity_verifies_both_files_and_preserves_the_cache_key_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("fixture-worker");
+    let dll = tmp.path().join("pdfium.dll");
+    fs::copy(scan_test_worker().with_file_name("pdfium.dll"), &dll).unwrap();
+    let mut cached = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // 只验证身份，不启动临时文件。不同长度也能在低精度时间戳的卷上触发重新验证。
+    for bytes in [b"old".as_slice(), b"replacement".as_slice()] {
+        fs::write(&worker, bytes).unwrap();
+        let expected = sha256_hex(
+            &serde_json::to_vec(&(
+                sha256_hex(bytes),
+                daily_parsers::pdf_wire::pinned_pdfium_sha256(),
+            ))
+            .unwrap(),
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                verify_pdf_identity(&worker, &mut cached, deadline).unwrap(),
+                expected
+            );
+        }
+    }
+    let expired = verify_pdf_identity(&worker, &mut cached, Instant::now()).unwrap_err();
+    assert_eq!(expired.code, "IO_FAILED");
+    fs::write(&dll, b"unverified DLL").unwrap();
+    let mismatch = verify_pdf_identity(&worker, &mut cached, deadline).unwrap_err();
+    assert_eq!(mismatch.code, "SCANNER_PDF_IDENTITY_FAILED");
+    assert!(mismatch.message.contains("PDFIUM_VERSION_MISMATCH"));
+}
+
 #[cfg(windows)]
 #[test]
 fn real_pdf_reservations_refund_only_before_dispatch_on_access_denial() {

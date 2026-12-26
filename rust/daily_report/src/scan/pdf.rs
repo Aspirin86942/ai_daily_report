@@ -41,7 +41,7 @@ pub(crate) enum PdfClientError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PdfWorkerIdentity {
+pub(super) struct PdfWorkerIdentity {
     pub worker_sha256: String,
     pub pdfium_sha256: String,
 }
@@ -52,7 +52,7 @@ pub(crate) const PDF_WORKER_FILENAME: &str = if std::env::consts::EXE_SUFFIX.is_
     "ai-daily-pdf-worker.exe"
 };
 
-pub(crate) fn pdf_worker_identity(worker_path: &Path) -> Result<PdfWorkerIdentity, PdfClientError> {
+pub(super) fn pdf_worker_identity(worker_path: &Path) -> Result<PdfWorkerIdentity, PdfClientError> {
     let path = worker_path.canonicalize().map_err(PdfClientError::Start)?;
     let worker_sha256 = reader_sha256(File::open(&path).map_err(PdfClientError::Start)?)
         .map_err(PdfClientError::Start)?;

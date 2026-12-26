@@ -27,6 +27,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use daily_parsers::{
     contract::ParserBackend,
     discovery::{self, file_identity_sha256, DiscoveryIssueKind, DiscoveryRequest},
+    pdf_wire::PDFIUM_FILENAME,
     settings::{
         Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
         ReportMode, ScannerSettings,
@@ -189,32 +190,14 @@ impl Scanner {
         let root = discovery_request.work_dir.as_path();
         let (found, resolved_root, discovery) =
             self.discover(&discovery_request, discovery_deadline);
-        let pdf_path = &self.pdf_worker_path;
-        let mut scheduler = Scheduler::new(&resolved_root, profile, dispatch_deadline, pdf_path);
+        let mut scheduler = Scheduler::new(
+            &resolved_root,
+            profile,
+            dispatch_deadline,
+            &self.pdf_worker_path,
+        );
         let mut files = ordered_files(found, root, &mut scheduler);
-        let mut pending_pdfs = files
-            .iter_mut()
-            .filter(|file| file.backend == Some(PDF) && file.completed.is_none())
-            .peekable();
-        let pdf_identity =
-            if profile.max_total_pdf_classification_pages > 0 && pending_pdfs.peek().is_some() {
-                match verify_pdf_identity(pdf_path, &mut verified_pdf, dispatch_deadline) {
-                    Ok(identity) => Some(identity),
-                    Err(error) => {
-                        for file in pending_pdfs {
-                            file.completed = Some(Completed::new(parse::failed(
-                                file,
-                                ErrorCode::ParserStartFailed,
-                                error.to_string(),
-                                true,
-                            )));
-                        }
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+        let pdf_identity = self.prepare_pdfs(&mut files, &mut verified_pdf, dispatch_deadline);
         // 发现不完整时仍可验证单文件缓存，但不能把局部清单当作完整快照。
         let execution = scheduler.scan_or_replay(
             &mut files,
@@ -296,14 +279,45 @@ impl Scanner {
         (found, resolved_root, audit)
     }
 
+    fn prepare_pdfs(
+        &self,
+        files: &mut [Candidate],
+        current: &mut Option<VerifiedPdf>,
+        deadline: Instant,
+    ) -> Option<String> {
+        if self.daily_profile.max_total_pdf_classification_pages == 0 {
+            return None;
+        }
+        // 保留已被大小、权限或候选额度拒绝的原因。校验失败只影响本次待解析的 PDF。
+        let mut pending = files
+            .iter_mut()
+            .filter(|file| file.backend == Some(PDF) && file.completed.is_none())
+            .peekable();
+        pending.peek()?;
+        match verify_pdf_identity(&self.pdf_worker_path, current, deadline) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                let message = error.to_string();
+                for file in pending {
+                    file.completed = Some(Completed::new(parse::failed(
+                        file,
+                        ErrorCode::ParserStartFailed,
+                        message.clone(),
+                        true,
+                    )));
+                }
+                None
+            }
+        }
+    }
+
     pub fn doctor(&self) -> Result<ScannerDoctorReport, ScannerError> {
         let deadline = Instant::now() + Duration::from_secs(30);
         self.check_ocr()?;
         ScanCache::open(&self.cache_dir, deadline)?.initialize()?;
         ScanCache::check(&self.cache_dir, deadline)?;
         let worker_path = &self.pdf_worker_path;
-        let identity = pdf_worker_identity(worker_path)
-            .map_err(|error| ReportError::new("SCANNER_PDF_IDENTITY_FAILED", error.to_string()))?;
+        let identity = pdf_worker_identity(worker_path).map_err(pdf_identity_failure)?;
         PdfClient::new(worker_path.clone(), &self.daily_profile, Default::default())
             .check(deadline)
             .map_err(|error| ReportError::new("SCANNER_PDF_HANDSHAKE_FAILED", error.to_string()))?;
@@ -469,19 +483,21 @@ fn priority(folded: &str, extension: &str) -> u64 {
     }
 }
 
+fn pdf_identity_failure(error: impl ToString) -> ScannerError {
+    ReportError::new("SCANNER_PDF_IDENTITY_FAILED", error.to_string())
+}
+
 fn verify_pdf_identity(
     path: &Path,
     current: &mut Option<VerifiedPdf>,
     deadline: Instant,
 ) -> Result<String, ScannerError> {
     source_guard::check_deadline(deadline)?;
-    let path = path
-        .canonicalize()
-        .map_err(|error| ReportError::new("SCANNER_PDF_IDENTITY_FAILED", error.to_string()))?;
+    let path = path.canonicalize().map_err(pdf_identity_failure)?;
     let stamps = || {
         let stamp =
             |path: &Path| file_identity_sha256(&File::open(path).ok()?).map(|(_, hash)| hash);
-        Some((stamp(&path)?, stamp(&path.with_file_name("pdfium.dll"))?))
+        Some((stamp(&path)?, stamp(&path.with_file_name(PDFIUM_FILENAME))?))
     };
     let before = stamps();
     if let Some(cached) = current
@@ -490,12 +506,10 @@ fn verify_pdf_identity(
     {
         return Ok(cached.identity.clone());
     }
-    let identity = pdf_worker_identity(&path)
-        .map_err(|error| ReportError::new("SCANNER_PDF_IDENTITY_FAILED", error.to_string()))?;
+    let identity = pdf_worker_identity(&path).map_err(pdf_identity_failure)?;
     source_guard::check_deadline(deadline)?;
     if before != stamps() {
-        return Err(ReportError::new(
-            "SCANNER_PDF_IDENTITY_FAILED",
+        return Err(pdf_identity_failure(
             "PDF bundle changed during verification",
         ));
     }

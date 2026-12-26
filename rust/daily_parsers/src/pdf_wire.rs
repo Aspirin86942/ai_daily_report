@@ -20,6 +20,7 @@ use std::{
 };
 
 pub const PDF_PROTOCOL_VERSION: u16 = 1;
+pub const PDFIUM_FILENAME: &str = "pdfium.dll";
 pub const MAX_REQUEST_FRAME: usize = 512 * 1024;
 const MAX_RESPONSE_FRAME: usize = 64 * 1024 * 1024;
 const HELLO_FRAME_LIMIT: usize = 16 * 1024;
@@ -441,7 +442,7 @@ pub fn pinned_pdfium_sha256() -> &'static str {
 /// Keep the returned file alive until the pinned DLL is loaded.
 pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
     let directory = program_dir.canonicalize()?;
-    let path = directory.join("pdfium.dll").canonicalize()?;
+    let path = directory.join(PDFIUM_FILENAME).canonicalize()?;
     if path.parent() != Some(directory.as_path()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
