@@ -50,6 +50,30 @@ fn run_benchmark(scanner: &Scanner) -> (ScanResult, Vec<ScanBenchFile>) {
         .unwrap();
     assert_scan_result(&scan);
     assert_eq!(scan.files.len(), observed.len());
+    assert_eq!(
+        scan.stats.parse_attempt_count,
+        observed
+            .iter()
+            .filter(|trace| trace.parse_attempted)
+            .count() as u64
+    );
+    assert_eq!(
+        scan.stats.classify_attempt_count,
+        pdf_runtime(&observed).filter(|pdf| pdf.attempted).count() as u64
+    );
+    for (file, trace) in scan.files.iter().zip(&observed) {
+        if !trace.parse_attempted || file.parse_status == ParseStatus::NotParsed {
+            assert_eq!(trace.parse_duration_ms, 0);
+        }
+        let error = trace
+            .final_diagnostic
+            .as_ref()
+            .map(|entry| entry.error_code);
+        assert_eq!(
+            file.pdf_error_code,
+            error.filter(|_| file.extension == ".pdf")
+        );
+    }
     (scan, observed)
 }
 
@@ -571,7 +595,8 @@ fn office_admission_reports_actual_parser_on_damaged_xlsx_named_xls() {
     let scanner = fixture(temp.path(), json!({}), None);
     fs::write(temp.path().join("input/broken.xls"), workbook).unwrap();
     for _ in 0..2 {
-        let scan = run(&scanner);
+        let (scan, traces) = run_benchmark(&scanner);
+        assert_eq!(traces[0].final_diagnostic.as_ref(), scan.warnings.first());
         let file = &scan.files[0];
         assert_eq!(file.parse_status, ParseStatus::Error);
         assert_eq!(
@@ -623,7 +648,14 @@ fn office_admission_rejects_oversized_non_xlsx_under_an_xlsx_name() {
         .unwrap()
         .set_len(51 * config::MIB)
         .unwrap();
-    let scan = run(&scanner);
+    let (scan, traces) = run_benchmark(&scanner);
+    assert!(traces[0].parse_attempted);
+    assert_eq!(
+        traces[0].diagnostic_code.as_deref(),
+        Some(ErrorCode::FileTooLarge.as_str())
+    );
+    assert!(traces[0].final_diagnostic.is_none());
+    assert!(scan.warnings.is_empty());
     let file = &scan.files[0];
     assert_eq!(file.reason, Some("file_size_policy"));
     assert_eq!(file.max_file_size_bytes, Some(50 * config::MIB));
@@ -700,7 +732,7 @@ fn file_timeout_cache_reparses_only_affected_extensions() {
     check(&settings, &[], false);
 }
 
-fn timeout_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate {
+fn single_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate {
     let profile = &scanner.daily_profile;
     let request = discovery_request(&request(), profile, &scanner.work_dir).unwrap();
     fs::write(request.work_dir.join(name), content).unwrap();
@@ -711,6 +743,160 @@ fn timeout_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate
     ordered_files(found.files, &request.work_dir, &mut scheduler)
         .pop()
         .unwrap()
+}
+
+// 仅注入已完成的处理结果。无需启用 OCR 或加载模型文件。
+fn assembled_candidate(
+    scanner: &Scanner,
+    file: &Candidate,
+    lookups: u64,
+) -> (ScanResult, ScanBenchFile) {
+    let profile = &scanner.daily_profile;
+    let mut scheduler = Scheduler::new(
+        Path::new(&scanner.work_dir),
+        profile,
+        Instant::now() + Duration::from_secs(5),
+        &scanner.pdf_worker_path,
+    );
+    scheduler.lookup_count = lookups;
+    let mut traces = Vec::new();
+    let scan = evidence::assemble::<true>(
+        evidence::Scan {
+            files: std::slice::from_ref(file),
+            observed_at: OBSERVED_AT,
+            profile,
+            warnings: Vec::new(),
+            scheduler: &scheduler,
+            discovery_failed: false,
+            snapshot_hit: false,
+            discovery_ms: 0,
+            parse_ms: 0,
+            snapshot_ms: 0,
+        },
+        &mut traces,
+    );
+    (scan, traces.pop().unwrap())
+}
+
+fn cached_image_observation() -> Box<parse::PdfScan> {
+    Box::new(parse::PdfScan {
+        classification: daily_parsers::contract::ClassifyResult {
+            status: ClassifyStatus::NoTextInParseWindow,
+            page_count: Some(1),
+            result_examined_pages: Some(1),
+            page_audit: None,
+            diagnostic: None,
+        },
+        charged_pages: 2,
+        extraction_slot: false,
+        requests: 0,
+        document_opens: 0,
+        page_reads: 0,
+    })
+}
+
+fn cached_image_candidate(scanner: &Scanner) -> Candidate {
+    use daily_parsers::pdf_wire::PdfNegativeKind;
+    let mut file = single_candidate(scanner, "image.pdf", &pdf(&[None]));
+    file.completed = Some(Completed {
+        reused: true,
+        pdf: Some(cached_image_observation()),
+        ..Completed::new(Outcome::Negative(PdfNegativeKind::NoText))
+    });
+    file
+}
+
+#[test]
+fn cached_native_and_ocr_results_count_as_two_distinct_hits() {
+    use daily_parsers::{contract::ParseResult, settings::OCR_BACKEND};
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let mut file = cached_image_candidate(&scanner);
+    let result = ParseResult {
+        file_path: file.file.path.clone(),
+        file_type: ".pdf".into(),
+        content: "synthetic image text".into(),
+        evidence_audit: None,
+        parser_backend: PDF,
+        worker_lane: PDF.lane(),
+        truncated: false,
+        duration_ms: 37,
+        observed_source_version: file.file.source_version.clone(),
+    };
+    file.ocr = Some(Box::new(Completed {
+        reused: true,
+        pdf: Some(cached_image_observation()),
+        ..Completed::new(Outcome::Parsed {
+            result: Box::new(result),
+            source_sha256: "ab".repeat(32),
+            inspection_only: false,
+        })
+    }));
+    let (scan, trace) = assembled_candidate(&scanner, &file, 2);
+    assert_eq!(scan.stats.parse_cache_all_hit, Some(true));
+    assert_eq!(scan.stats.classify_attempt_count, 0);
+    assert_eq!(scan.stats.parse_attempt_count, 0);
+    assert!(scan.warnings.is_empty());
+    assert_eq!(trace.parse_duration_ms, 0);
+    assert_eq!(trace.pdf_runtime.unwrap().requests, 0);
+    assert_eq!(scan.files[0].parser_backend, OCR_BACKEND);
+    assert!(scan.files[0].unverified);
+    assert_eq!(scan.files[0].excerpt.text, "synthetic image text");
+}
+
+#[test]
+fn cached_native_classification_survives_a_synthetic_ocr_timeout() {
+    use daily_parsers::{contract::ClassifyResult, settings::OCR_BACKEND};
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let mut file = cached_image_candidate(&scanner);
+    let mut timeout = parse::failed(
+        &file,
+        ErrorCode::ParserTimeout,
+        "PDF_OCR_TIMEOUT".into(),
+        true,
+    );
+    if let Outcome::Failed { reason, .. } = &mut timeout {
+        *reason = reason::OCR_TIMEOUT;
+    }
+    file.ocr = Some(Box::new(Completed {
+        attempted: true,
+        duration_ms: 17,
+        pdf: Some(Box::new(parse::PdfScan {
+            classification: ClassifyResult {
+                status: ClassifyStatus::Unknown,
+                page_count: None,
+                result_examined_pages: None,
+                page_audit: None,
+                diagnostic: None,
+            },
+            charged_pages: 1,
+            extraction_slot: false,
+            requests: 1,
+            document_opens: 0,
+            page_reads: 0,
+        })),
+        ..Completed::new(timeout)
+    }));
+    let (scan, trace) = assembled_candidate(&scanner, &file, 2);
+    assert_eq!(scan.status, EngineStatus::Partial);
+    assert_eq!(scan.stats.parse_cache_all_hit, Some(false));
+    assert_eq!(scan.stats.classify_attempt_count, 0);
+    assert_eq!(scan.stats.parse_attempt_count, 1);
+    assert!(trace.parse_attempted);
+    assert_eq!(trace.parse_duration_ms, 17);
+    assert_eq!(trace.final_diagnostic.as_ref(), scan.warnings.first());
+    let runtime = trace.pdf_runtime.unwrap();
+    assert_eq!(runtime.status, ClassifyStatus::NoTextInParseWindow);
+    assert!(runtime.reused && !runtime.attempted);
+    assert_eq!(runtime.requests, 1);
+    let source = &scan.files[0];
+    assert_eq!(source.pdf_charged_pages, Some(2));
+    assert_eq!(source.parse_status, ParseStatus::Timeout);
+    assert_eq!(source.parser_backend, OCR_BACKEND);
+    assert_eq!(source.reason, Some(reason::OCR_TIMEOUT));
+    assert_eq!(source.pdf_error_code, Some(ErrorCode::ParserTimeout));
+    assert_eq!(source.ocr_tag.as_deref(), Some("PDF_OCR_TIMEOUT"));
 }
 
 #[test]
@@ -775,7 +961,7 @@ fn source_checks_fill_only_free_slots_in_order_after_errors() {
 fn file_timeout_cache_keeps_dispatch_deadline_local_to_each_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(tmp.path(), json!({}), None);
-    let file = timeout_candidate(&scanner, "report.md", b"Amount 120.\n");
+    let file = single_candidate(&scanner, "report.md", b"Amount 120.\n");
     let profile = &scanner.daily_profile;
     let root = &Path::new(&scanner.work_dir).canonicalize().unwrap();
     let attempt = |deadline| {
@@ -796,7 +982,7 @@ fn file_timeout_cache_caps_only_ocr_within_pdf_queries() {
 
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(tmp.path(), json!({}), None);
-    let file = timeout_candidate(&scanner, "image.pdf", &pdf(&[None]));
+    let file = single_candidate(&scanner, "image.pdf", &pdf(&[None]));
     let keys = |timeout_ms| {
         let mut profile = scanner.daily_profile.clone();
         profile

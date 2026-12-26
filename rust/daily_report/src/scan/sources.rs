@@ -1,6 +1,6 @@
 pub(crate) use super::allocation::{range_spans, ranges_for, AllocatedExcerpt, ExcerptBlock};
 use super::{
-    allocation::range_gaps,
+    allocation::{range_gaps, ExcerptInput},
     config::{char_budget, MAX_PARSED_FILE_CHARS},
     parse::{self, Candidate, Completed, Outcome},
     reason,
@@ -12,12 +12,13 @@ use crate::{
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{
-        ClassifyStatus, ContentUnit, ParsedContentAudit, SourceGuardKind, SourceRange,
-        SourceRangeUnit, WorkerLane,
+        ClassifyStatus, ContentUnit, ParsedContentAudit, ParserBackend, SourceGuardKind,
+        SourceRange, SourceRangeUnit, WorkerDiagnostic, WorkerLane,
     },
     pdf_wire::PdfNegativeKind,
     settings::{
-        Diagnostic, ErrorCode, NormalizedScannerSettings, ParseStatus, PdfPageAudit, OCR_BACKEND,
+        Diagnostic, DiagnosticStage, ErrorCode, NormalizedScannerSettings, ParseStatus,
+        PdfPageAudit, OCR_BACKEND,
     },
     PARSER_CONTENT_IDENTITY,
 };
@@ -118,24 +119,95 @@ pub struct ScanBenchFile {
     pub pdf_runtime: Option<PdfRuntime>,
 }
 
-impl ScannedFile {
-    pub(super) fn new(
-        file: &Candidate,
-        native: &Completed,
-        mut excerpt: AllocatedExcerpt,
-        parse_attempted: bool,
-        error_code: Option<ErrorCode>,
-        profile: &NormalizedScannerSettings,
-    ) -> Self {
+// 每个文件只在组装时借用一次原生结果和最终结果。分类与页数属于原生阶段，
+// 最终状态、诊断和耗时来自实际选中的结果。两次查询分别参与命中统计。
+pub(super) struct FileObservation<'a> {
+    file: &'a Candidate,
+    native: &'a Completed,
+    completed: &'a Completed,
+    status: ParseStatus,
+    failed: bool,
+    pub parse_attempted: bool,
+    pub classify_attempted: bool,
+    pub cache_hits: u64,
+    pub diagnostic: Option<Diagnostic>,
+}
+
+impl<'a> FileObservation<'a> {
+    pub fn new(file: &'a Candidate) -> Self {
+        let native = file.completed.as_ref().expect("native scan completed");
         let completed = file.result();
+        let status = completed.outcome.status();
+        let failed = matches!(status, ParseStatus::Error | ParseStatus::Timeout);
+        let parse_attempted = completed.attempted
+            && (file.ocr.is_some()
+                || completed.pdf.as_ref().is_none_or(|pdf| {
+                    pdf.extraction_slot
+                        && pdf.classification.status == ClassifyStatus::TextInParseWindow
+                }));
+        Self {
+            file,
+            native,
+            completed,
+            status,
+            failed,
+            parse_attempted,
+            classify_attempted: native.pdf.is_some() && native.attempted,
+            cache_hits: file.results().filter(|result| result.reused).count() as u64,
+            diagnostic: completed.diagnostic().filter(|_| failed).map(diagnostic),
+        }
+    }
+
+    pub fn benchmark(&self, input: &ExcerptInput<'_>) -> ScanBenchFile {
+        let completed = self.completed;
+        let ocr_pdf = self
+            .file
+            .ocr
+            .as_ref()
+            .and_then(|complete| complete.pdf.as_ref());
+        ScanBenchFile {
+            input_chars: input.content_chars as u64,
+            content_sha256: digest(input.content.as_bytes()),
+            parse_duration_ms: if self.parse_attempted
+                && self.status != ParseStatus::NotParsed
+                && !(completed.reused && completed.obtained().is_some())
+            {
+                completed.duration_ms
+            } else {
+                0
+            },
+            diagnostic_code: completed.diagnostic().map(|error| error.error_code.clone()),
+            final_diagnostic: self.diagnostic.clone(),
+            source_guard_kind: self.file.guard.as_ref().map(|guard| guard.kind),
+            parse_attempted: self.parse_attempted,
+            pdf_runtime: self.native.pdf.as_ref().map(|pdf| PdfRuntime {
+                status: pdf.classification.status,
+                examined_pages: pdf.classification.result_examined_pages,
+                page_count: pdf.classification.page_count,
+                reused: self.native.reused,
+                attempted: self.native.attempted,
+                requests: pdf.requests + ocr_pdf.map_or(0, |ocr| ocr.requests),
+                native_document_opens: pdf.document_opens
+                    + ocr_pdf.map_or(0, |ocr| ocr.document_opens),
+                native_page_reads: pdf.page_reads + ocr_pdf.map_or(0, |ocr| ocr.page_reads),
+            }),
+        }
+    }
+
+    pub fn source(
+        &self,
+        mut excerpt: AllocatedExcerpt,
+        profile: &NormalizedScannerSettings,
+    ) -> ScannedFile {
+        let file = self.file;
+        let completed = self.completed;
         let parsed = completed.obtained();
-        let parse_status = completed.outcome.status();
-        let failed = matches!(parse_status, ParseStatus::Error | ParseStatus::Timeout);
+        let worker_diagnostic = completed.diagnostic();
         let no_text = matches!(
             completed.outcome,
             Outcome::Negative(PdfNegativeKind::NoText)
         );
-        let pdf = native.pdf.as_ref();
+        let pdf = self.native.pdf.as_ref();
         let classification = pdf.map(|pdf| &pdf.classification);
         let pdf_page_audit = classification.and_then(|result| result.page_audit.as_ref());
         if let Some(page_count) = classification.and_then(|result| result.page_count) {
@@ -160,19 +232,19 @@ impl ScannedFile {
             || (no_text
                 && classification
                     .is_some_and(|result| result.page_count > result.result_examined_pages));
-        let detected = completed.diagnostic().and_then(|diagnostic| {
+        let detected = worker_diagnostic.and_then(|diagnostic| {
             file.office_routes
                 .iter()
                 .find(|route| Some(route.backend.as_str()) == diagnostic.backend.as_deref())
         });
         let (parser_backend, worker_lane) =
-            if file.ocr.is_some() && (parsed.is_some() || parse_attempted) {
+            if file.ocr.is_some() && (parsed.is_some() || self.parse_attempted) {
                 (OCR_BACKEND, WorkerLane::RustPdfProcessV3.as_str())
             } else if no_text {
                 ("pdf_metadata_v2", WorkerLane::RustCore.as_str())
             } else if let Some((result, _)) = parsed {
                 (result.parser_backend.as_str(), result.worker_lane.as_str())
-            } else if parse_attempted && failed {
+            } else if self.parse_attempted && self.failed {
                 let backend = detected
                     .map(|route| route.backend)
                     .or(file.backend)
@@ -186,7 +258,7 @@ impl ScannedFile {
             .reason()
             .or_else(|| excerpt.truncated.then_some("excerpt_character_budget"))
             .or_else(|| {
-                (parse_status == ParseStatus::Success && excerpt.text.is_empty()).then_some(
+                (self.status == ParseStatus::Success && excerpt.text.is_empty()).then_some(
                     if parser_backend == OCR_BACKEND {
                         "pdf_image_ocr_empty"
                     } else {
@@ -198,16 +270,16 @@ impl ScannedFile {
             .file
             .modified_utc()
             .expect("discovery produced a valid modification timestamp");
-        Self {
+        ScannedFile {
             relative_path: file.relative_path.clone(),
-            parse_status,
+            parse_status: self.status,
             parser_backend,
             worker_lane,
             parse_truncated,
             pdf_charged_pages: pdf.map(|pdf| pdf.charged_pages),
             pdf_page_audit: pdf_page_audit.cloned(),
             pdf_error_code: if file.file.extension == ".pdf" {
-                error_code
+                self.diagnostic.as_ref().map(|error| error.error_code)
             } else {
                 None
             },
@@ -225,8 +297,7 @@ impl ScannedFile {
                     .map(|route| route.max_file_size_bytes)
                     .unwrap_or_else(|| parse::file_size_limit(profile, file.backend))
             }),
-            ocr_tag: completed
-                .diagnostic()
+            ocr_tag: worker_diagnostic
                 .filter(|d| d.message.starts_with("PDF_OCR_"))
                 .map(|d| d.message.clone()),
             unverified: parser_backend == OCR_BACKEND && parsed.is_some(),
@@ -241,7 +312,30 @@ impl ScannedFile {
             excerpt,
         }
     }
+}
 
+fn diagnostic(error: &WorkerDiagnostic) -> Diagnostic {
+    let code = error.error_code.parse().unwrap_or(ErrorCode::ParserFailed);
+    let backend = if !error.retryable
+        && matches!(code, ErrorCode::ParserFailed | ErrorCode::PdfProtected)
+        && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
+        && error.message.contains("FPDF_ERR_")
+    {
+        Some("pdf_classifier".into())
+    } else {
+        error.backend.clone()
+    };
+    Diagnostic {
+        error_code: code,
+        stage: DiagnosticStage::Parse,
+        message: error.message.chars().take(4096).collect(),
+        retryable: error.retryable,
+        file_path: error.file_path.clone(),
+        backend,
+    }
+}
+
+impl ScannedFile {
     pub fn pdf_pages(&self) -> Option<&PdfPageAudit> {
         self.pdf_page_audit.as_ref()
     }

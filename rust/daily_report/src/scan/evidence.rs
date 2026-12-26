@@ -3,16 +3,11 @@ use super::{
     config::char_budget,
     parse::{self, Candidate},
     scheduler::Scheduler,
-    sources::{PdfRuntime, ScanBenchFile, ScannedFile, SourceProfile},
+    sources::{FileObservation, ScanBenchFile, ScannedFile, SourceProfile},
 };
-use crate::infra::json::digest;
 use chrono::{DateTime, Utc};
-use daily_parsers::{
-    contract::{ClassifyStatus, ParserBackend, WorkerDiagnostic},
-    settings::{
-        Diagnostic, DiagnosticStage, EngineStatus, ErrorCode, NormalizedScannerSettings,
-        ParseStatus, RefillRoundAudit,
-    },
+use daily_parsers::settings::{
+    Diagnostic, EngineStatus, NormalizedScannerSettings, RefillRoundAudit,
 };
 use std::time::Instant;
 
@@ -106,65 +101,16 @@ pub(super) fn assemble<const BENCHMARK: bool>(
     }
     let mut parse_hits = 0;
     for (index, (file, excerpt)) in scan.files.iter().zip(excerpts).enumerate() {
-        let completed = file.result();
-        let native = file.completed.as_ref().expect("native scan completed");
-        let pdf = native.pdf.as_ref();
-        let ocr = file.ocr.is_some();
-        parse_hits += u64::from(native.reused) + u64::from(ocr && completed.reused);
-        let parse_attempted = completed.attempted
-            && (ocr
-                || completed.pdf.as_ref().is_none_or(|pdf| {
-                    pdf.extraction_slot
-                        && pdf.classification.status == ClassifyStatus::TextInParseWindow
-                }));
-        let status = completed.outcome.status();
-        let worker_diagnostic = completed.diagnostic();
-        let diagnostic = worker_diagnostic
-            .filter(|_| matches!(status, ParseStatus::Error | ParseStatus::Timeout))
-            .map(diagnostic);
-        let source = ScannedFile::new(
-            file,
-            native,
-            excerpt,
-            parse_attempted,
-            diagnostic.as_ref().map(|error| error.error_code),
-            scan.profile,
-        );
+        let observation = FileObservation::new(file);
+        let source = observation.source(excerpt, scan.profile);
         if BENCHMARK {
-            let input = &excerpt_inputs[index];
-            let ocr_pdf = file.ocr.as_ref().and_then(|complete| complete.pdf.as_ref());
-            benchmark.push(ScanBenchFile {
-                input_chars: input.content_chars as u64,
-                content_sha256: digest(input.content.as_bytes()),
-                parse_duration_ms: if parse_attempted
-                    && status != ParseStatus::NotParsed
-                    && !(completed.reused && completed.obtained().is_some())
-                {
-                    completed.duration_ms
-                } else {
-                    0
-                },
-                diagnostic_code: worker_diagnostic.map(|error| error.error_code.clone()),
-                final_diagnostic: diagnostic.clone(),
-                source_guard_kind: file.guard.as_ref().map(|guard| guard.kind),
-                parse_attempted,
-                pdf_runtime: pdf.map(|pdf| PdfRuntime {
-                    status: pdf.classification.status,
-                    examined_pages: pdf.classification.result_examined_pages,
-                    page_count: pdf.classification.page_count,
-                    reused: native.reused,
-                    attempted: native.attempted,
-                    requests: pdf.requests + ocr_pdf.map_or(0, |ocr| ocr.requests),
-                    native_document_opens: pdf.document_opens
-                        + ocr_pdf.map_or(0, |ocr| ocr.document_opens),
-                    native_page_reads: pdf.page_reads + ocr_pdf.map_or(0, |ocr| ocr.page_reads),
-                }),
-            });
+            benchmark.push(observation.benchmark(&excerpt_inputs[index]));
         }
-        warnings.extend(diagnostic);
+        parse_hits += observation.cache_hits;
         stats.rendered_chars += source.excerpt.chars as u64;
-        stats.parse_attempt_count += u64::from(parse_attempted);
-        stats.classify_attempt_count += u64::from(pdf.is_some() && native.attempted);
+        stats.parse_attempt_count += u64::from(observation.parse_attempted);
+        stats.classify_attempt_count += u64::from(observation.classify_attempted);
+        warnings.extend(observation.diagnostic);
         files.push(source);
     }
     warnings.truncate(100_000);
@@ -186,26 +132,5 @@ pub(super) fn assemble<const BENCHMARK: bool>(
         peak_pdf_requests_in_flight: scan.scheduler.pdf_activity.peak(),
         files,
         source_profile,
-    }
-}
-
-fn diagnostic(error: &WorkerDiagnostic) -> Diagnostic {
-    let code = error.error_code.parse().unwrap_or(ErrorCode::ParserFailed);
-    let backend = if !error.retryable
-        && matches!(code, ErrorCode::ParserFailed | ErrorCode::PdfProtected)
-        && error.backend.as_deref() == Some(ParserBackend::RustPdfiumV3.as_str())
-        && error.message.contains("FPDF_ERR_")
-    {
-        Some("pdf_classifier".into())
-    } else {
-        error.backend.clone()
-    };
-    Diagnostic {
-        error_code: code,
-        stage: DiagnosticStage::Parse,
-        message: error.message.chars().take(4096).collect(),
-        retryable: error.retryable,
-        file_path: error.file_path.clone(),
-        backend,
     }
 }
