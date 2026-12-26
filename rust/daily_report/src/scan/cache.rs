@@ -3,7 +3,7 @@ use crate::{
     types::SCAN_CACHE_FILENAME,
     ReportError,
 };
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -228,26 +228,39 @@ impl ScanCache {
             storage::check_paths(&self.path, false)?;
             None
         };
-        let mut connection =
+        let connection =
             storage::open_verified(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         let day = now_ms.div_euclid(86_400_000);
         refresh_timeout(&connection, deadline)?;
         storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes / 2, deadline)?;
+        self.write_transaction(connection, |tx| {
+            if installed.is_some() && batch.entries.is_empty() {
+                sql(
+                    deadline,
+                    tx.pragma_update(None, "application_id", storage::APPLICATION_ID),
+                )?;
+            }
+            storage::write_entries(tx, deadline, &batch.hits, batch.entries, day, now_ms)?;
+            storage::touch_snapshots(tx, &self.snapshot_access, day, deadline)?;
+            if let Some(snapshot) = batch.snapshot {
+                storage::write_snapshot(tx, deadline, snapshot, day, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    // 两个入口的写前检查点阈值不同。变更与淘汰必须同事务，提交后才能再检查 WAL。
+    fn write_transaction(
+        &self,
+        mut connection: Connection,
+        change: impl FnOnce(&Transaction<'_>) -> Result<(), ReportError>,
+    ) -> Result<(), ReportError> {
+        let deadline = self.deadline;
         let tx = sql(
             deadline,
             connection.transaction_with_behavior(TransactionBehavior::Immediate),
         )?;
-        if installed.is_some() && batch.entries.is_empty() {
-            sql(
-                deadline,
-                tx.pragma_update(None, "application_id", storage::APPLICATION_ID),
-            )?;
-        }
-        storage::write_entries(&tx, deadline, &batch.hits, batch.entries, day, now_ms)?;
-        storage::touch_snapshots(&tx, &self.snapshot_access, day, deadline)?;
-        if let Some(snapshot) = batch.snapshot {
-            storage::write_snapshot(&tx, deadline, snapshot, day, now_ms)?;
-        }
+        change(&tx)?;
         storage::evict(&tx, &self.path, self.max_bytes, deadline)?;
         refresh_timeout(&tx, deadline)?;
         sql(deadline, tx.commit())?;
@@ -282,20 +295,11 @@ impl ScanCache {
         self.session = Arc::new(());
         self.snapshot_access.clear();
         storage::check_paths(&self.path, false)?;
-        let mut connection =
+        let connection =
             storage::open_verified(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE, deadline)?;
         storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes, deadline)?;
         refresh_timeout(&connection, deadline)?;
-        let tx = sql(
-            deadline,
-            connection.transaction_with_behavior(TransactionBehavior::Immediate),
-        )?;
-        storage::prune_snapshots(&tx, deadline)?;
-        storage::evict(&tx, &self.path, self.max_bytes, deadline)?;
-        refresh_timeout(&tx, deadline)?;
-        sql(deadline, tx.commit())?;
-        storage::checkpoint_if_needed(&connection, &self.path, self.max_bytes, deadline)?;
-        Ok(())
+        self.write_transaction(connection, |tx| storage::prune_snapshots(tx, deadline))
     }
 
     fn verify_hits(&self, hits: &CacheHits) -> Result<(), ReportError> {

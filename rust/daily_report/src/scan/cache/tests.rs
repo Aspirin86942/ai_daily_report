@@ -1244,6 +1244,104 @@ fn initializes_empty_schema_only_on_explicit_request() {
 }
 
 #[test]
+fn failed_eviction_rolls_back_replacements_and_cleanup_together_with_snapshot_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let item = parsed(dir, key("p"), "first", false);
+    let query = item.query.clone();
+    let manifest = snapshot(vec![CacheReference::Parse(query.key.clone())]);
+    open(dir)
+        .commit_at(
+            CacheBatch {
+                parsed: vec![item],
+                snapshot: Some(manifest.clone()),
+                ..CacheBatch::default()
+            },
+            TODAY,
+        )
+        .unwrap();
+    let replacement = || CacheBatch {
+        parsed: vec![parsed(dir, query.key.clone(), "replacement", false)],
+        ..CacheBatch::default()
+    };
+    let assert_capacity_error = |error: ReportError| {
+        assert_eq!(error.code, "SCAN_CACHE_INVALID");
+        assert_eq!(error.message, "扫描缓存无法在大小上限内提交");
+    };
+
+    // 即使淘汰所有行也不可能放下 SQLite 文件，强制在事务末尾失败。
+    let mut cache = open(dir);
+    cache.max_bytes = 1;
+    assert_capacity_error(cache.commit_at(replacement(), TOMORROW).unwrap_err());
+    let mut cache = open(dir);
+    let hits = cache.lookup([&query]).unwrap();
+    assert_eq!(parsed_value(&hits, &query.key).result.content, "first");
+    assert!(lookup_snapshot(&mut cache, &manifest, &hits)
+        .unwrap()
+        .is_some());
+
+    // 正常替换使旧快照失效。清理先裁剪该快照，再次淘汰失败时两种删除都要回滚。
+    cache.commit_at(replacement(), TOMORROW).unwrap();
+    let mut cache = open(dir);
+    assert!(cache.read_snapshot(&manifest.key).unwrap().is_some());
+    let prior = cache.lookup([&query]).unwrap();
+    assert_eq!(
+        lookup_snapshot(&mut cache, &manifest, &prior).unwrap(),
+        None
+    );
+    cache.max_bytes = 1;
+    assert_capacity_error(cache.cleanup().unwrap_err());
+    assert_eq!(
+        cache.verify_hits(&prior).unwrap_err().code,
+        "SCAN_CACHE_INVALID"
+    );
+    drop(cache);
+    let cache = open(dir);
+    assert!(cache.read_snapshot(&manifest.key).unwrap().is_some());
+    let hits = cache.lookup([&query]).unwrap();
+    assert_eq!(
+        parsed_value(&hits, &query.key).result.content,
+        "replacement"
+    );
+}
+
+#[test]
+fn a_busy_post_commit_checkpoint_does_not_undo_the_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let batch = |value: &str| CacheBatch {
+        parsed: vec![parsed(dir, key("p"), &value.repeat(192 * 1024), false)],
+        ..CacheBatch::default()
+    };
+    open(dir).commit_at(batch("a"), TODAY).unwrap();
+    let reader = direct(dir);
+    let busy: i64 = reader
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    reader.execute_batch("BEGIN").unwrap();
+    let first_char = || {
+        reader
+            .query_row(
+                "SELECT substr(content_text, 1, 1) FROM parse_cache WHERE file_id='p'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(first_char(), "a");
+    // 等长替换不增加活动页，提交新 WAL 后才超限。读者持有旧快照，禁止此时截断 WAL。
+    let mut cache = open(dir);
+    cache.max_bytes = storage::disk_len(&cache.path).unwrap() + 64 * 1024;
+    let error = cache.commit_at(batch("b"), TOMORROW).unwrap_err();
+    assert_eq!(error.code, "SCAN_CACHE_BUSY");
+    assert_eq!(error.message, "SQLite 读事务阻止了扫描缓存检查点");
+    assert_eq!(first_char(), "a");
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(first_char(), "b");
+}
+
+#[test]
 fn evicts_by_access_day_under_combined_database_and_wal_budget() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
