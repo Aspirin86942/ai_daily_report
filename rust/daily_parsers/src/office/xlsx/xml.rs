@@ -415,6 +415,84 @@ impl<'a> WorksheetXml<'a> {
     }
 }
 
+// 行号属于工作表，列去重标记属于本次物理读取。显式单元格可为未编号的行确定行号，
+// 所以只在行结束时登记行号，不能在开始标签出现时就判定重复。
+#[derive(Default)]
+struct SheetPositions {
+    rows_read: usize,
+    number: u64,
+    anchor: Option<u64>,
+    last_column: usize,
+    seen_rows: Vec<u64>,
+    seen_columns: Vec<u32>,
+}
+
+impl SheetPositions {
+    fn begin_row(&mut self, address: Option<&str>) -> Result<(), &'static str> {
+        self.anchor = address
+            .map(|v| {
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=MAX_SHEET_ROWS).contains(n))
+                    .ok_or("invalid worksheet row number")
+            })
+            .transpose()?;
+        self.number = self.anchor.unwrap_or(self.number + 1);
+        self.rows_read += 1;
+        self.last_column = 0;
+        Ok(())
+    }
+
+    // 限额外的单元格也会推进位置并校验行号，但不占用列标记，也不因重复丢弃可见数据。
+    fn next_column(
+        &mut self,
+        address: Option<&str>,
+        limit: usize,
+    ) -> Result<(usize, bool), &'static str> {
+        let column = if let Some(address) = address {
+            let (column, row) = cell_position(address).ok_or("invalid worksheet cell reference")?;
+            if self.anchor.is_some_and(|n| n != row) {
+                return Err("worksheet row disagrees with cell reference");
+            }
+            self.number = row;
+            self.anchor = Some(row);
+            column
+        } else {
+            self.last_column + 1
+        };
+        self.last_column = column;
+        if column > limit {
+            return Ok((column, false));
+        }
+        if column >= self.seen_columns.len() {
+            self.seen_columns.resize(column + 1, 0);
+        }
+        let stamp = self.rows_read as u32;
+        let previous = std::mem::replace(&mut self.seen_columns[column], stamp);
+        Ok((column, previous == stamp))
+    }
+
+    fn finish_row(&mut self, empty: bool) -> Result<Option<(u64, bool)>, &'static str> {
+        if self.number > MAX_SHEET_ROWS {
+            // 超出网格的隐式自闭合行只标记截断，成对标签仍按原契约报错。
+            return if empty {
+                Ok(None)
+            } else {
+                Err("invalid worksheet row number")
+            };
+        }
+        let index = self.number as usize - 1;
+        if index / 64 >= self.seen_rows.len() {
+            self.seen_rows.resize(index / 64 + 1, 0);
+        }
+        let word = &mut self.seen_rows[index / 64];
+        let bit = 1 << (index % 64);
+        let duplicate = *word & bit != 0;
+        *word |= bit;
+        Ok(Some((self.number, duplicate)))
+    }
+}
+
 pub(super) fn visit_sheet_rows(
     input: &[u8],
     row_limit: usize,
@@ -424,10 +502,7 @@ pub(super) fn visit_sheet_rows(
     mut sink: impl FnMut(u64, &[Cell<'_>]) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let mut xml = WorksheetXml::new(input, deadline, partial_at);
-    let mut read_count = 0;
-    let mut current_row_number = 0;
-    let mut row_anchor = None;
-    let mut last_column = 0;
+    let mut positions = SheetPositions::default();
     let mut row = Vec::new();
     let mut row_start = None;
     let mut skip_row = false;
@@ -435,8 +510,6 @@ pub(super) fn visit_sheet_rows(
     let mut formula = false;
     let mut truncated = false;
     let mut in_data = false;
-    let mut seen_rows = Vec::<u64>::new();
-    let mut seen_columns = Vec::<u32>::new();
     if xml.clock.expired(0, true) {
         return Ok(true);
     }
@@ -477,7 +550,7 @@ pub(super) fn visit_sheet_rows(
                     truncated |= row_start.is_none();
                     continue;
                 }
-                if read_count >= row_limit {
+                if positions.rows_read >= row_limit {
                     truncated = true;
                     break;
                 }
@@ -485,17 +558,7 @@ pub(super) fn visit_sheet_rows(
                 closed = empty;
                 skip_row = false;
                 let [address] = attributes(&e, [b"r"], false)?;
-                row_anchor = address
-                    .map(|v| {
-                        v.parse::<u64>()
-                            .ok()
-                            .filter(|n| (1..=MAX_SHEET_ROWS).contains(n))
-                            .ok_or("invalid worksheet row number")
-                    })
-                    .transpose()?;
-                current_row_number = row_anchor.unwrap_or(current_row_number + 1);
-                read_count += 1;
-                last_column = 0;
+                positions.begin_row(address.as_deref())?;
                 row.clear();
             }
             Event::End(e)
@@ -510,28 +573,10 @@ pub(super) fn visit_sheet_rows(
                     && xml.spreadsheet_tag(&e) =>
             {
                 let [address, kind] = attributes(&e, [b"r", b"t"], false)?;
-                let column_index = if let Some(address) = address {
-                    let (column, row) =
-                        cell_position(&address).ok_or("invalid worksheet cell reference")?;
-                    if row_anchor.is_some_and(|n| n != row) {
-                        return Err("worksheet row disagrees with cell reference".into());
-                    }
-                    current_row_number = row;
-                    row_anchor = Some(row);
-                    column
-                } else {
-                    last_column + 1
-                };
-                last_column = column_index;
+                let (column_index, duplicate) =
+                    positions.next_column(address.as_deref(), col_limit)?;
+                skip_row |= duplicate;
                 truncated |= column_index > col_limit;
-                if column_index <= col_limit {
-                    if column_index >= seen_columns.len() {
-                        seen_columns.resize(column_index + 1, 0);
-                    }
-                    let stamp = &mut seen_columns[column_index];
-                    skip_row |= *stamp == read_count as u32;
-                    *stamp = read_count as u32;
-                }
                 let capture = !skip_row && column_index <= col_limit;
                 if !empty {
                     current_cell = Some(Cell {
@@ -577,26 +622,16 @@ pub(super) fn visit_sheet_rows(
         }
         if closed {
             row_start = None;
-            if current_row_number > MAX_SHEET_ROWS {
-                if empty {
-                    truncated = true;
-                    continue;
-                }
-                return Err("invalid worksheet row number".into());
-            }
-            let index = current_row_number as usize - 1;
-            if index / 64 >= seen_rows.len() {
-                seen_rows.resize(index / 64 + 1, 0);
-            }
-            let word = &mut seen_rows[index / 64];
-            let bit = 1 << (index % 64);
-            skip_row |= *word & bit != 0;
-            *word |= bit;
+            let Some((number, duplicate)) = positions.finish_row(empty)? else {
+                truncated = true;
+                continue;
+            };
+            skip_row |= duplicate;
             if skip_row {
                 truncated = true;
                 row.clear();
             }
-            if (skip_row || !row.is_empty()) && !sink(current_row_number, &row)? {
+            if (skip_row || !row.is_empty()) && !sink(number, &row)? {
                 return Ok(true);
             }
         }

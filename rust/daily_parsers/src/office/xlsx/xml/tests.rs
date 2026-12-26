@@ -24,6 +24,63 @@ fn last_worksheet_address_survives_but_out_of_grid_addresses_are_rejected() {
 }
 
 #[test]
+fn sheet_positions_follow_physical_order_and_keep_ambiguous_rows_empty() {
+    let xml = br#"<worksheet><sheetData>
+      <row r="2"><c r="A2"><v>1</v></c><c r="A2"/></row>
+      <row><c><v>2</v></c><c/><c r="C7"><v>3</v></c></row>
+      <row><c r="XFD8"/><c r="XFD8"/><c><v>9</v></c><c r="B8"><v>4</v></c></row>
+      <row r="7"><c><v>5</v></c></row>
+      <row r="64"/><row><c><v>6</v></c></row><row r="64"/>
+    </sheetData></worksheet>"#;
+    let mut rows = Vec::new();
+    let truncated = visit_sheet_rows(xml, 7, 3, None, None, |number, cells| {
+        rows.push((
+            number,
+            cells.iter().map(|cell| cell.column).collect::<Vec<_>>(),
+        ));
+        Ok(true)
+    })
+    .unwrap();
+    assert!(truncated);
+    assert_eq!(
+        rows,
+        [
+            (2, vec![]),
+            (7, vec![1, 3]),
+            (8, vec![2]),
+            (7, vec![]),
+            (65, vec![1]),
+            (64, vec![]),
+        ]
+    );
+}
+
+#[test]
+fn sheet_positions_preserve_limit_and_address_error_order() {
+    let scan = |rows: &str, limit| {
+        let xml = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        visit_sheet_rows(xml.as_bytes(), limit, 2, None, None, |_, _| Ok(true))
+    };
+    let tail = "<row r='1048576'/><row r='0'/>";
+    assert_eq!(scan(tail, 1), Ok(true));
+    assert_eq!(scan(tail, 2).unwrap_err(), "invalid worksheet row number");
+    assert_eq!(scan("<row r='1048576'/><row/>", 2), Ok(true));
+    assert_eq!(
+        scan("<row r='1048576'/><row></row>", 2).unwrap_err(),
+        "invalid worksheet row number"
+    );
+    for conflict in [
+        "<row r='4'><c r='C3'/></row>",
+        "<row><c r='A2'/><c r='B3'/></row>",
+    ] {
+        assert_eq!(
+            scan(conflict, 1).unwrap_err(),
+            "worksheet row disagrees with cell reference"
+        );
+    }
+}
+
+#[test]
 fn extension_cells_neither_erase_a_real_row_nor_advance_implicit_addresses() {
     for extra in [
         "<m:c/>",
