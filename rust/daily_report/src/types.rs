@@ -9,6 +9,8 @@ pub use daily_parsers::settings::ReportMode;
 use serde::{Deserialize, Serialize};
 
 const FILE_SOURCE_PREFIX: &str = "src_";
+// 解析状态与摘录审计分开保存。引用还要核对字数和内容哈希。
+pub(crate) const USABLE_EXCERPT: &str = "usable_excerpt";
 
 // 已发布的引用绑定原始 UTF-8 字节。调用方分别提供相对路径或后续证据块的定位键，
 // 这里不能做路径规范化、大小写折叠或把字符位置换成字节位置。

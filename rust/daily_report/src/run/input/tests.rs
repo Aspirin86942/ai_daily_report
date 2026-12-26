@@ -22,6 +22,18 @@ fn scan_reasons_keep_their_coverage_codes_and_separate_omission_labels() {
         })
         .unwrap();
     let mut file = scan.files.pop().unwrap();
+    for (status, primary) in [
+        (ParseStatus::Success, "usable_excerpt"),
+        (ParseStatus::NotParsed, "not_parsed"),
+        (ParseStatus::Error, "parse_failed"),
+        (ParseStatus::Timeout, "parse_failed"),
+    ] {
+        file.parse_status = status;
+        assert_eq!(
+            file.coverage_limits(&scan.source_profile)["evidence_audit"]["primary_status"],
+            primary
+        );
+    }
     file.parse_status = ParseStatus::NotParsed;
     file.max_file_size_bytes = Some(3);
     file.excerpt = Default::default();
@@ -104,6 +116,10 @@ fn scan_reasons_keep_their_coverage_codes_and_separate_omission_labels() {
     }
     file.parse_status = ParseStatus::Success;
     file.reason = Some("empty_document");
+    assert_eq!(
+        file.coverage_limits(&scan.source_profile)["evidence_audit"]["primary_status"],
+        "empty_excerpt"
+    );
     let mut gaps = Vec::new();
     let (tags, omitted) = file_gaps(&file, &mut gaps);
     assert_eq!(tags, BTreeSet::from(["EXCERPT_BOUNDED"]));

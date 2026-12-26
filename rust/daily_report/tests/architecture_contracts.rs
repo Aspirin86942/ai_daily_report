@@ -501,6 +501,9 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    assert_owners("usable excerpt label", report, &["types.rs"], |tokens| {
+        tokens.strings.contains("usable_excerpt")
+    });
     assert_owners(
         "file version syntax",
         "",

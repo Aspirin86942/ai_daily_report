@@ -16,10 +16,11 @@ const _: [&str; 5] = [
 ];
 
 // Fixed variant/spelling pairs and their order come from the 99114f89 wire contract.
-fn assert_wire_spellings<T>(cases: &[(T, &str)], as_str: fn(T) -> &'static str)
+fn assert_wire_spellings<T>(cases: &[(T, &str)], as_str: fn(T) -> &'static str, labels: &[&str])
 where
     T: Copy + std::fmt::Debug + PartialEq + serde::Serialize + serde::de::DeserializeOwned,
 {
+    assert!(labels.iter().copied().eq(cases.iter().map(|pair| pair.1)));
     for &(variant, spelling) in cases {
         assert_eq!(as_str(variant), spelling);
         assert_eq!(serde_json::to_value(variant).unwrap(), spelling);
@@ -52,7 +53,7 @@ fn parser_backend_wire_contract() {
         (RustPdfiumV3, "rust_pdfium_v3"),
         (RustLegacyOfficeV3, "rust_legacy_office_v3"),
     ];
-    assert_wire_spellings(&cases, ParserBackend::as_str);
+    assert_wire_spellings(&cases, ParserBackend::as_str, ParserBackend::WIRE_LABELS);
 }
 
 #[test]
@@ -64,7 +65,7 @@ fn worker_lane_wire_contract() {
         (RustOfficeInProcess, "rust_office_in_process"),
         (RustPdfProcessV3, "rust_pdf_process_v3"),
     ];
-    assert_wire_spellings(&cases, WorkerLane::as_str);
+    assert_wire_spellings(&cases, WorkerLane::as_str, WorkerLane::WIRE_LABELS);
 }
 
 #[test]
@@ -76,7 +77,7 @@ fn parse_status_wire_contract() {
         (Timeout, "timeout"),
         (NotParsed, "not_parsed"),
     ];
-    assert_wire_spellings(&cases, ParseStatus::as_str);
+    assert_wire_spellings(&cases, ParseStatus::as_str, ParseStatus::WIRE_LABELS);
 }
 
 #[test]
@@ -92,7 +93,11 @@ fn diagnostic_stage_wire_contract() {
         (Doctor, "doctor"),
         (Internal, "internal"),
     ];
-    assert_wire_spellings(&cases, DiagnosticStage::as_str);
+    assert_wire_spellings(
+        &cases,
+        DiagnosticStage::as_str,
+        DiagnosticStage::WIRE_LABELS,
+    );
 }
 
 #[test]
@@ -151,7 +156,7 @@ fn error_code_wire_contract() {
         (WorkerRssUnavailable, "WORKER_RSS_UNAVAILABLE"),
         (InternalError, "INTERNAL_ERROR"),
     ];
-    assert_wire_spellings(&cases, ErrorCode::as_str);
+    assert_wire_spellings(&cases, ErrorCode::as_str, ErrorCode::WIRE_LABELS);
     for (value, spelling) in cases {
         assert_eq!(spelling.parse::<ErrorCode>().unwrap(), value);
     }

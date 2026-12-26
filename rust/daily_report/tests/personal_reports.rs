@@ -42,6 +42,49 @@ fn sample() -> PersonalReport {
 }
 
 #[test]
+fn source_status_preserves_wire_values_and_legacy_excerpt_eligibility() {
+    let mut source = ReportSource::user("补充", Utc::now());
+    assert_eq!(source.parse_status, "success");
+    assert_eq!(
+        source.coverage_limits["evidence_audit"]["primary_status"],
+        "usable_excerpt"
+    );
+    for label in [
+        "success",
+        "error",
+        "timeout",
+        "not_parsed",
+        "Success",
+        "",
+        " success",
+        "unknown",
+    ] {
+        source.parse_status = label.to_owned();
+        let wire = serde_json::to_value(&source).unwrap();
+        assert_eq!(wire["parse_status"], label);
+        let saved: ReportSource = serde_json::from_value(wire).unwrap();
+        if matches!(label, "success" | "error" | "timeout" | "not_parsed") {
+            saved.validate().unwrap();
+        } else {
+            assert_eq!(saved.validate().unwrap_err().code, "REPORT_SOURCE_INVALID");
+        }
+        assert_eq!(saved.usable(), label == "success");
+    }
+    source.parse_status = "success".into();
+    source.coverage_limits = serde_json::json!({});
+    assert!(source.usable());
+    for status in ["empty_excerpt", "parse_failed", "not_parsed", "unknown"] {
+        source.coverage_limits["evidence_audit"]["primary_status"] = status.into();
+        assert!(!source.usable());
+    }
+    source.coverage_limits["evidence_audit"]["primary_status"] = serde_json::Value::Null;
+    assert!(source.usable());
+    source.content_sha256 = None;
+    assert!(!source.usable());
+    assert!(!ReportSource::user("", Utc::now()).usable());
+}
+
+#[test]
 fn source_identity_binds_kind_id_and_path_without_changing_wire_fields() {
     let user = ReportSource::user("补充", Utc::now());
     let wire = serde_json::to_value(&user).unwrap();

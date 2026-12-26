@@ -13,6 +13,9 @@ macro_rules! wire_enum {
         }
 
         impl $name {
+            /// Ordered protocol labels for validating persisted strings without allocating errors.
+            pub const WIRE_LABELS: &'static [&'static str] = &[$($wire,)+];
+
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $wire,)+

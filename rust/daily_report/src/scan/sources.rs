@@ -5,7 +5,10 @@ use super::{
     parse::{self, Candidate, Completed, Outcome},
     reason,
 };
-use crate::{infra::json::digest, types::file_source_id};
+use crate::{
+    infra::json::digest,
+    types::{file_source_id, USABLE_EXCERPT},
+};
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{
@@ -263,7 +266,7 @@ impl ScannedFile {
             ParseStatus::NotParsed => "not_parsed",
             ParseStatus::Timeout | ParseStatus::Error => "parse_failed",
             ParseStatus::Success if self.excerpt.text.is_empty() => "empty_excerpt",
-            ParseStatus::Success => "usable_excerpt",
+            ParseStatus::Success => USABLE_EXCERPT,
         }
         .into();
         if self.unverified {

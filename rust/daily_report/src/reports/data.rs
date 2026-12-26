@@ -1,10 +1,10 @@
 use crate::{
     infra::json::{digest, valid_hash},
-    types::valid_file_source_id,
+    types::{valid_file_source_id, USABLE_EXCERPT},
     ReportError,
 };
 use chrono::{DateTime, Utc};
-use daily_parsers::contract::SourceRange;
+use daily_parsers::{contract::SourceRange, settings::ParseStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -78,22 +78,22 @@ impl ReportSource {
             model_chars: 0,
             parser_backend: None,
             worker_lane: None,
-            parse_status: "success".into(),
+            parse_status: ParseStatus::Success.as_str().into(),
             parse_truncated: false,
             excerpt_truncated: false,
             model_truncated: false,
-            coverage_limits: json!({"evidence_audit":{"version":1,"primary_status":"usable_excerpt","secondary_tags":[]}}),
+            coverage_limits: json!({"evidence_audit":{"version":1,"primary_status":USABLE_EXCERPT,"secondary_tags":[]}}),
             reason: None,
             snapshot_ref: None,
         }
     }
     pub fn usable(&self) -> bool {
-        self.parse_status == "success"
+        self.parse_status == ParseStatus::Success.as_str()
             && self.excerpt_chars > 0
             && self.content_sha256.is_some()
             && self.coverage_limits["evidence_audit"]["primary_status"]
                 .as_str()
-                .is_none_or(|s| s == "usable_excerpt")
+                .is_none_or(|s| s == USABLE_EXCERPT)
     }
     pub fn unverified(&self) -> bool {
         self.coverage_limits["evidence_audit"]["text_unverified"] == true
@@ -109,10 +109,7 @@ impl ReportSource {
             _ => false,
         };
         if !valid_identity
-            || !matches!(
-                self.parse_status.as_str(),
-                "success" | "error" | "timeout" | "not_parsed"
-            )
+            || !ParseStatus::WIRE_LABELS.contains(&self.parse_status.as_str())
             || !valid_hash(&self.excerpt_sha256)
             || self.content_sha256.as_ref().is_some_and(|s| !valid_hash(s))
             || self.model_chars > self.excerpt_chars
