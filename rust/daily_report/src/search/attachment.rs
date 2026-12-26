@@ -1,8 +1,6 @@
 use super::{terms, types::Fragment};
 use crate::reports::data::ReportSource;
-use crate::reports::personal::{
-    compact_ranges_label, context_visible, range_label, source_label, PersonalReport,
-};
+use crate::reports::personal::{material, source_label, PersonalReport};
 use daily_parsers::contract::SourceRange;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -71,7 +69,7 @@ fn markdown_text(text: &str) -> String {
 
 fn visible_contexts(report: &PersonalReport, index: usize) -> Vec<&Value> {
     let source = &report.sources[index];
-    let visible = context_visible(report.references(source));
+    let visible = material::context_visible(report.references(source));
     source.coverage_limits["personal"]["context"]
         .as_array()
         .into_iter()
@@ -91,14 +89,7 @@ fn context_literal<'a>(
     } else {
         Vec::<SourceRange>::deserialize(&context["ranges"]).ok()?
     };
-    let label = ranges
-        .iter()
-        .map(|range| range_label(range).replace(['\r', '\n'], " "))
-        .collect::<Vec<_>>()
-        .join("、");
-    let compact = compact_ranges_label(&ranges);
-    let actual_range = range.unwrap_or_default();
-    if actual_range != label && actual_range != compact {
+    if !material::matches_published_ranges(&ranges, range.unwrap_or_default()) {
         return None;
     }
     let raw = crate::reports::normalize_newlines(context["text"].as_str()?);

@@ -180,11 +180,21 @@ fn part_range(source: &ReportSource, kind: &str, ranges: &[SourceRange], complet
     if complete {
         compact_ranges_label(ranges)
     } else {
-        let mut text = String::new();
-        for range in ranges {
-            append_range(&mut text, range, range.column_start.zip(range.column_end));
-        }
-        text
+        ranges_label(ranges)
+    }
+}
+
+// Historical attachments can display every span or the coalesced view. Compare
+// decoded Markdown with the published spelling before attributing a shared quote.
+pub(crate) fn matches_published_ranges(ranges: &[SourceRange], displayed: &str) -> bool {
+    displayed == inline_label(ranges_label(ranges)) || displayed == compact_ranges_label(ranges)
+}
+
+fn inline_label(label: String) -> String {
+    if label.contains(['\r', '\n']) {
+        label.replace(['\r', '\n'], " ")
+    } else {
+        label
     }
 }
 
@@ -248,11 +258,11 @@ fn unit_label(unit: SourceRangeUnit) -> &'static str {
     }
 }
 
-pub(crate) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
+pub(super) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
     if let Some((first, rest)) = ranges.split_first() {
         let mut span = first.clone();
         if rest.iter().all(|range| merge_rows(&mut span, range, true)) {
-            return range_label(&span).replace(['\r', '\n'], " ");
+            return inline_label(range_label(&span));
         }
     }
     struct Group {
@@ -264,7 +274,7 @@ pub(crate) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
     for range in ranges {
         let mut span = range.clone();
         let column = span.column_start.take().zip(span.column_end.take());
-        span.label = span.label.map(|label| label.replace(['\r', '\n'], " "));
+        span.label = span.label.map(inline_label);
         let key = (span.unit as u8, span.start, span.end, span.label.clone());
         if let Some(group) = groups.get_mut(position(key)) {
             group.columns.extend(column);
@@ -288,9 +298,15 @@ pub(crate) fn compact_ranges_label(ranges: &[SourceRange]) -> String {
     text
 }
 
-pub(crate) fn range_label(range: &SourceRange) -> String {
+pub(super) fn range_label(range: &SourceRange) -> String {
+    ranges_label(std::slice::from_ref(range))
+}
+
+fn ranges_label(ranges: &[SourceRange]) -> String {
     let mut text = String::with_capacity(64);
-    append_range(&mut text, range, range.column_start.zip(range.column_end));
+    for range in ranges {
+        append_range(&mut text, range, range.column_start.zip(range.column_end));
+    }
     text
 }
 

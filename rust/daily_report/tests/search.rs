@@ -2897,21 +2897,39 @@ fn bounded_v7_attachment_with_dedup_and_compact_ranges_is_searchable() {
          <pre><code>次块内容行</code></pre>\n",
         report.date
     );
-    report.evidence_attachment = Some(EvidenceAttachment {
-        sha256: digest(markdown.as_bytes()),
-        markdown,
-    });
-    fixture.put("daily", &report.date, json!(report));
-    let output = fixture.cli(&[
-        "--query", heading, "--phrase", "--source", "S002", "--format", "json",
-    ]);
-    assert!(output.status.success());
-    let hits: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(hits["total"], 1);
-    let loc = &hits["results"][0]["location"];
-    assert_eq!(loc["anchor"], "s002");
-    assert_eq!(loc["source_ranges"], json!([second_range, second_col2]));
-    assert!(loc["original_link"].as_str().unwrap().ends_with("#s001-p1"));
+    let compact = "汇总 · 第 20 行，第 2–5 列";
+    for (label, matches) in [
+        (compact, true),
+        (
+            "汇总 · 第 20 行，第 2–3 列、汇总 · 第 20 行，第 4–5 列",
+            true,
+        ),
+        ("汇总 · 第 20 行，第 2–6 列", false),
+        (
+            "汇总 · 第 20 行，第 4–5 列、汇总 · 第 20 行，第 2–3 列",
+            false,
+        ),
+    ] {
+        let markdown = markdown.replace(compact, label);
+        report.evidence_attachment = Some(EvidenceAttachment {
+            sha256: digest(markdown.as_bytes()),
+            markdown,
+        });
+        fixture.put("daily", &report.date, json!(report));
+        let output = fixture.cli(&[
+            "--query", heading, "--phrase", "--source", "S002", "--format", "json",
+        ]);
+        assert!(output.status.success());
+        let hits: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(hits["total"], usize::from(matches), "{label}");
+        if matches {
+            let loc = &hits["results"][0]["location"];
+            assert_eq!(loc["anchor"], "s002");
+            assert_eq!(loc["range"], label);
+            assert_eq!(loc["source_ranges"], json!([second_range, second_col2]));
+            assert!(loc["original_link"].as_str().unwrap().ends_with("#s001-p1"));
+        }
+    }
 }
 
 #[test]

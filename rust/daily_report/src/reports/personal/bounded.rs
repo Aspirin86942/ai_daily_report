@@ -201,8 +201,9 @@ fn check_attachment_budget(
 mod tests {
     use super::check_attachment_budget;
     use crate::reports::personal::{
-        compact_ranges_label, Material, PersonalReport, Selection, DETAILED_SCAN_TEMPLATE,
-        MAX_BODY_CHARS, MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
+        material::{compact_ranges_label, matches_published_ranges},
+        Material, PersonalReport, Selection, DETAILED_SCAN_TEMPLATE, MAX_BODY_CHARS,
+        MAX_REPORT_BYTES, SCAN_TEMPLATE_V7,
     };
     use crate::{
         infra::json::digest,
@@ -481,6 +482,29 @@ mod tests {
             compact_ranges_label(&[range(1, 3), range(3, 5)]),
             "汇总 · 第 1–4 行，第 1–3 列"
         );
+    }
+
+    #[test]
+    fn published_ranges_accept_both_layouts_with_one_space_per_line_break_character() {
+        let mut first = col_range(9, 1, 3);
+        first.label = Some("汇\r\n总".into());
+        let mut last = col_range(9, 3, 6);
+        last.label = Some("汇  总".into());
+        let ranges = [first, last];
+        assert!(matches_published_ranges(
+            &ranges,
+            "汇  总 · 第 9 行，第 1–2 列、汇  总 · 第 9 行，第 3–5 列"
+        ));
+        assert!(matches_published_ranges(
+            &ranges,
+            "汇  总 · 第 9 行，第 1–5 列"
+        ));
+        assert!(!matches_published_ranges(
+            &ranges,
+            "汇 总 · 第 9 行，第 1–5 列"
+        ));
+        assert!(matches_published_ranges(&[], ""));
+        assert!(!matches_published_ranges(&[], "第 1 行"));
     }
 
     #[test]
