@@ -184,8 +184,7 @@ pub struct ParseRequest<L = ParserLimits> {
 
 impl<L> ParseRequest<L> {
     fn validate_route(&self, lane: WorkerLane) -> Result<(), String> {
-        validate_absolute_path(&self.file_path, "file_path")?;
-        validate_extension(&self.file_type, "file_type")?;
+        validate_file_fields(&self.file_path, &self.file_type)?;
         validate_range(
             self.remaining_timeout_ms,
             1,
@@ -315,8 +314,7 @@ impl ParseResult {
         if let Some(audit) = &self.evidence_audit {
             audit.validate(&self.content)?;
         }
-        validate_absolute_path(&self.file_path, "file_path")?;
-        validate_extension(&self.file_type, "file_type")?;
+        validate_file_fields(&self.file_path, &self.file_type)?;
         source_version_parts(&self.observed_source_version)
             .ok_or("invalid observed_source_version")?;
         if self.matches_route() {
@@ -326,22 +324,21 @@ impl ParseResult {
         }
     }
 }
-fn validate_absolute_path(value: &str, field: &str) -> Result<(), String> {
-    if value.len() > 32_767 || (cfg!(windows) && !std::path::Path::new(value).is_absolute()) {
-        return Err(format!("{field} must be an absolute path"));
-    }
-    crate::settings::require_absolute_path(value, field)
-}
 
-fn validate_extension(value: &str, field: &str) -> Result<(), String> {
-    if value.len() >= 2
-        && value.len() <= 32
-        && value.starts_with('.')
-        && value == value.to_ascii_lowercase()
-        && value[1..].bytes().all(|byte| byte.is_ascii_alphanumeric())
+// 请求和结果使用同一条传输规则。路径另有字节上限，扩展名比配置键更严格。
+fn validate_file_fields(path: &str, file_type: &str) -> Result<(), String> {
+    if path.len() > 32_767 || (cfg!(windows) && !Path::new(path).is_absolute()) {
+        return Err("file_path must be an absolute path".into());
+    }
+    crate::settings::require_absolute_path(path, "file_path")?;
+    if (2..=32).contains(&file_type.len())
+        && file_type.starts_with('.')
+        && file_type[1..]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
         Ok(())
     } else {
-        Err(format!("{field} is not a normalized extension"))
+        Err("file_type is not a normalized extension".into())
     }
 }

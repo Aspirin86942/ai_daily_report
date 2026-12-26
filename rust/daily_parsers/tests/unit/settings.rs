@@ -44,6 +44,30 @@ fn invalid_scanner_settings_are_rejected() {
 const DAILY_PROFILE: &str = include_str!("../settings_fixtures/normalized-settings-daily.json");
 
 #[test]
+fn timeout_keys_allow_more_than_parser_wire_extensions() {
+    // 配置键按字符计且允许连字符等历史写法，不能套用解析请求的 ASCII 语法。
+    for (suffix, valid) in [
+        (".a-b".to_string(), true),
+        (".表".to_string(), true),
+        (format!(".{}", "表".repeat(31)), true),
+        (format!(".{}", "表".repeat(32)), false),
+        (".Xlsx".to_string(), false),
+    ] {
+        let raw: ScannerSettings = serde_json::from_value(json!({
+            "file_timeout_by_extension": { (suffix.clone()): 1 }
+        }))
+        .unwrap();
+        assert_eq!(raw.validate().is_ok(), valid, "{suffix}");
+        let mut profile: NormalizedScannerSettings = serde_json::from_str(DAILY_PROFILE).unwrap();
+        profile
+            .execution
+            .file_timeout_by_extension_ms
+            .insert(suffix.clone(), 1000);
+        assert_eq!(profile.execution.validate().is_ok(), valid, "{suffix}");
+    }
+}
+
+#[test]
 fn raw_and_normalized_limits_agree_at_the_last_allowed_unit() {
     // 独立保留已发布上限，防止两侧同时漂移。转换单位后分别多给 1 MiB 和 1 字节等。
     let profile: Value = serde_json::from_str(DAILY_PROFILE).unwrap();

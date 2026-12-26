@@ -1,6 +1,6 @@
 {
   "daily_parsers/src/lib.rs::<crate root>": {"statements":12,"branches":9,"nesting":2},
-  "daily_parsers/src/lib.rs::contract": {"statements":155,"branches":115,"nesting":2},
+  "daily_parsers/src/lib.rs::contract": {"statements":153,"branches":113,"nesting":2},
   "daily_parsers/src/lib.rs::discovery": {"statements":447,"branches":251,"nesting":4},
   "daily_parsers/src/lib.rs::office": {"statements":2113,"branches":1189,"nesting":5},
   "daily_parsers/src/lib.rs::pdf_wire": {"statements":103,"branches":87,"nesting":2},

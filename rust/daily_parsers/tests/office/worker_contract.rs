@@ -693,13 +693,98 @@ fn request_for(
     )
 }
 
-#[test]
-fn source_versions_keep_the_wire_grammar_for_both_request_and_result() {
+fn xlsx_contract_pair() -> (
+    ParseRequest<OfficeParseProfile>,
+    daily_parsers::contract::ParseResult,
+) {
     let directory = tempdir().unwrap();
     let path = directory.path().join("sample.xlsx");
     write_minimal_xlsx(&path);
-    let mut request = request_for(&path, source_version(&path), 1_000_000);
-    let mut response = parse(&request).unwrap();
+    let request = request_for(&path, source_version(&path), 1_000_000);
+    let response = parse(&request).unwrap();
+    (request, response)
+}
+
+#[test]
+fn file_fields_apply_the_host_absolute_path_rule_in_both_directions() {
+    let (mut request, mut response) = xlsx_contract_pair();
+    request.file_path = "/tmp/a.xlsx".into();
+    response.file_path.clone_from(&request.file_path);
+    let expected = if cfg!(windows) {
+        Err("file_path must be an absolute path".to_string())
+    } else {
+        Ok(())
+    };
+    assert_eq!(request.validate(), expected);
+    assert_eq!(response.validate(), expected);
+}
+
+#[test]
+fn request_and_result_share_file_field_grammar_before_version_and_route_checks() {
+    let (mut request, mut response) = xlsx_contract_pair();
+    // 路径预算按 UTF-8 字节计。这里只验证传输字段，无需在文件系统中创建超长文件名。
+    let prefix = "C:\\文";
+    let exact = format!(
+        "{}{}.xlsx",
+        prefix,
+        "a".repeat(32_767 - prefix.len() - ".xlsx".len())
+    );
+    request.file_path.clone_from(&exact);
+    response.file_path.clone_from(&exact);
+    request.validate().unwrap();
+    response.validate().unwrap();
+
+    // 版本号刻意无效，这样即使后缀没有匹配的后端，也能单独观察前置语法检查。
+    request.expected_source_version.clear();
+    response.observed_source_version.clear();
+    for suffix in [".1", ".ab09", &format!(".{}", "z".repeat(31))] {
+        request.file_type = suffix.into();
+        response.file_type = suffix.into();
+        assert_eq!(
+            request.validate().unwrap_err(),
+            "invalid expected_source_version"
+        );
+        assert_eq!(
+            response.validate().unwrap_err(),
+            "invalid observed_source_version"
+        );
+    }
+    for suffix in [
+        "",
+        ".",
+        "xlsx",
+        ".Xlsx",
+        ".a-b",
+        ".a_b",
+        ".a.b",
+        ".表",
+        ".a\0",
+        &format!(".{}", "z".repeat(32)),
+    ] {
+        request.file_type = suffix.into();
+        response.file_type = suffix.into();
+        let message = "file_type is not a normalized extension";
+        assert_eq!(request.validate().unwrap_err(), message, "{suffix:?}");
+        assert_eq!(response.validate().unwrap_err(), message, "{suffix:?}");
+    }
+    request.file_type = ".XLSX".into();
+    response.file_type = ".XLSX".into();
+    for invalid in [
+        format!("{exact}x"),
+        "C:relative.xlsx".into(),
+        "C:\\test\0.xlsx".into(),
+    ] {
+        request.file_path.clone_from(&invalid);
+        response.file_path = invalid;
+        let message = "file_path must be an absolute path";
+        assert_eq!(request.validate().unwrap_err(), message);
+        assert_eq!(response.validate().unwrap_err(), message);
+    }
+}
+
+#[test]
+fn source_versions_keep_the_wire_grammar_for_both_request_and_result() {
+    let (mut request, mut response) = xlsx_contract_pair();
     let wide = "9".repeat(80);
     for version in [
         "mtime_ns=0:size=00".to_owned(),
