@@ -26,6 +26,13 @@ struct Budget {
 }
 
 impl Budget {
+    fn share(self, pages: usize) -> Self {
+        Self {
+            chars: self.chars.div_ceil(pages),
+            lines: self.lines.div_ceil(pages),
+        }
+    }
+
     fn take(&mut self, cost: usize) -> bool {
         if self.lines == 0 || cost > self.chars {
             return false;
@@ -74,12 +81,11 @@ pub(super) fn read_pages(
         chars: max_chars.saturating_add(1),
         lines: MAX_CONTENT_UNITS,
     };
-    let share = Budget {
-        chars: limit.chars.div_ceil(numbers.len()),
-        lines: limit.lines.div_ceil(numbers.len()),
+    let share = limit.share(numbers.len());
+    let mut overflow = Overflow {
+        lines: BTreeMap::new(),
+        free: limit,
     };
-    let mut overflow = BTreeMap::new();
-    let mut overflow_budget = limit;
     let mut reservations = BinaryHeap::new();
     let mut reserved_chars = 0usize;
     let mut preview = None;
@@ -107,9 +113,7 @@ pub(super) fn read_pages(
                 // This retains refill candidates even when the remaining pages turn out blank.
                 let rank = (extra_index, pages.len());
                 extra_index += 1;
-                if make_room(&mut overflow, &mut overflow_budget, rank, cost) {
-                    overflow.insert(rank, Candidate::new(index, cost, line));
-                }
+                overflow.retain(rank, index, cost, line);
             }
             if index == 0 && cost > limit.chars && reservations.is_empty() && preview.is_none() {
                 preview = safe_preview(line, max_chars).map(|value| (number, value.to_owned()));
@@ -132,7 +136,7 @@ pub(super) fn read_pages(
         }
     }
 
-    for ((_, page), line) in overflow {
+    for ((_, page), line) in overflow.lines {
         pages[page].candidates.push(line);
     }
     let mut spare = Budget {
@@ -140,45 +144,14 @@ pub(super) fn read_pages(
         lines: limit.lines - reservations.len(),
     };
     for page in &mut pages {
-        let Some(minimum) = page.shortest.take() else {
-            continue;
-        };
-        page.candidates.sort_unstable_by_key(|line| line.index);
-        let cost = minimum.cost;
-        let position = match page
-            .candidates
-            .binary_search_by_key(&minimum.index, |line| line.index)
-        {
-            Ok(position) => position,
-            Err(position) => {
-                page.candidates.insert(position, minimum);
-                position
-            }
-        };
-        let preferred = page
-            .candidates
-            .iter()
-            .position(|line| line.cost <= share.chars && line.cost - cost <= spare.chars)
-            .unwrap_or(position);
-        spare.chars -= page.candidates[preferred].cost - cost;
-        page.candidates[preferred].selected = true;
-        page.selected = 1;
+        page.select_first(share, &mut spare);
     }
 
-    let mut claimants = pages
-        .iter()
-        .filter(|p| p.selected > 0 && p.candidates.len() > 1)
-        .count();
-    for page in pages
-        .iter_mut()
-        .filter(|p| p.selected > 0 && p.candidates.len() > 1)
-    {
-        let mut allowance = Budget {
-            chars: spare.chars.div_ceil(claimants),
-            lines: spare.lines.div_ceil(claimants),
-        };
+    let mut claimants = pages.iter().filter(|p| p.needs_refill()).count();
+    for page in pages.iter_mut().filter(|p| p.needs_refill()) {
+        let before = spare.share(claimants);
         claimants -= 1;
-        let before = allowance;
+        let mut allowance = before;
         page.fill(&mut allowance);
         spare.chars -= before.chars - allowance.chars;
         spare.lines -= before.lines - allowance.lines;
@@ -215,31 +188,70 @@ pub(super) fn read_pages(
     })
 }
 
-fn make_room(
-    pool: &mut BTreeMap<(usize, usize), Candidate>,
-    free: &mut Budget,
-    rank: (usize, usize),
-    cost: usize,
-) -> bool {
-    if free.take(cost) {
-        return true;
-    }
-    let mut available = *free;
-    for (i, (_, line)) in pool.range(rank..).rev().enumerate() {
-        available.chars += line.cost;
-        available.lines += 1;
-        if available.take(cost) {
-            for _ in 0..=i {
-                pool.pop_last();
+struct Overflow {
+    lines: BTreeMap<(usize, usize), Candidate>,
+    free: Budget,
+}
+
+impl Overflow {
+    fn retain(&mut self, rank: (usize, usize), index: usize, cost: usize, line: &str) {
+        // Only evict lower-priority lines when the replacement fits both limits.
+        let mut available = self.free;
+        if !available.take(cost) {
+            let mut lower = self.lines.range(rank..).rev();
+            let mut evictions = 0;
+            loop {
+                let Some((_, candidate)) = lower.next() else {
+                    return;
+                };
+                available.chars += candidate.cost;
+                available.lines += 1;
+                evictions += 1;
+                if available.take(cost) {
+                    break;
+                }
             }
-            *free = available;
-            return true;
+            for _ in 0..evictions {
+                self.lines.pop_last();
+            }
         }
+        self.free = available;
+        self.lines.insert(rank, Candidate::new(index, cost, line));
     }
-    false
 }
 
 impl Page {
+    fn select_first(&mut self, share: Budget, spare: &mut Budget) {
+        let Some(minimum) = self.shortest.take() else {
+            return;
+        };
+        self.candidates.sort_unstable_by_key(|line| line.index);
+        let cost = minimum.cost;
+        let position = match self
+            .candidates
+            .binary_search_by_key(&minimum.index, |line| line.index)
+        {
+            Ok(position) => position,
+            Err(position) => {
+                self.candidates.insert(position, minimum);
+                position
+            }
+        };
+        // The minimum has already been charged. An earlier line only pays the difference.
+        let preferred = self
+            .candidates
+            .iter()
+            .position(|line| line.cost <= share.chars && line.cost - cost <= spare.chars)
+            .unwrap_or(position);
+        spare.chars -= self.candidates[preferred].cost - cost;
+        self.candidates[preferred].selected = true;
+        self.selected = 1;
+    }
+
+    fn needs_refill(&self) -> bool {
+        self.selected > 0 && self.candidates.len() > 1
+    }
+
     fn fill(&mut self, budget: &mut Budget) {
         for line in &mut self.candidates {
             if budget.lines == 0 || budget.chars <= 1 {
@@ -341,6 +353,82 @@ fn safe_preview(line: &str, max_chars: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_replacement_spends_nothing_and_keeps_lower_priority_lines() {
+        let mut overflow = Overflow {
+            lines: BTreeMap::new(),
+            free: Budget { chars: 6, lines: 2 },
+        };
+        overflow.retain((0, 0), 0, 4, "abc");
+        overflow.retain((1, 0), 1, 2, "d");
+        overflow.retain((0, 1), 0, 3, "ef");
+        assert_eq!((overflow.free.chars, overflow.free.lines), (0, 0));
+        assert_eq!(overflow.lines.len(), 2);
+        assert_eq!(overflow.lines[&(0, 0)].text, "abc");
+        assert_eq!(overflow.lines[&(1, 0)].text, "d");
+    }
+
+    #[test]
+    fn minima_favor_cheaper_lines_then_request_order_and_suppress_preview() {
+        for (last, expected) in [("CC", ["AA", "BB", ""]), ("丙", ["AA", "", "丙"])] {
+            let parsed = read_pages(6, &[6, 2, 4], 5, |number| {
+                Ok(match number {
+                    6 => "长标题文字不能全部容纳\nAA",
+                    2 => "BB",
+                    _ => last,
+                }
+                .to_owned())
+            })
+            .unwrap();
+            assert_eq!(
+                parsed
+                    .pages
+                    .iter()
+                    .map(|page| page.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(parsed.pages[0].truncated);
+            assert_eq!(parsed.pages[1].truncated, expected[1].is_empty());
+            assert_eq!(parsed.pages[2].truncated, expected[2].is_empty());
+        }
+    }
+
+    #[test]
+    fn refill_keeps_early_overflow_on_later_pages_and_reclaims_blank_shares() {
+        let parsed = read_pages(3, &[3, 1, 2], 17, |number| {
+            Ok(match number {
+                3 => "a\n1\n2\n3\n4\n5\n6\n7\n8\n9\nx\ny\nz\nw\nu\nv",
+                1 => "b\n2222\n3333",
+                _ => "",
+            }
+            .to_owned())
+        })
+        .unwrap();
+        assert_eq!(parsed.pages[0].text, "a\n1\n2\n3\n4");
+        assert_eq!(parsed.pages[1].text, "b\n2222");
+        assert!(parsed.pages[0].truncated && parsed.pages[1].truncated);
+        assert!(parsed.pages[2].text.is_empty() && !parsed.pages[2].truncated);
+    }
+
+    #[test]
+    fn line_limit_still_applies_when_all_text_fits_the_character_budget() {
+        let parsed = read_pages(3, &[3, 2, 1], usize::MAX, |number| {
+            Ok(if number == 2 {
+                String::new()
+            } else {
+                "甲\n".repeat(MAX_CONTENT_UNITS)
+            })
+        })
+        .unwrap();
+        assert!(parsed.truncated);
+        assert_eq!(
+            parsed.pages[0].text.lines().count(),
+            MAX_CONTENT_UNITS.div_ceil(2)
+        );
+        assert_eq!(parsed.pages[2].text.lines().count(), MAX_CONTENT_UNITS / 2);
+    }
 
     #[test]
     fn previews_keep_complete_numeric_sentences_and_words() {

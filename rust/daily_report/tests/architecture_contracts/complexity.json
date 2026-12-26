@@ -28,7 +28,7 @@
   "daily_report/src/main.rs::<crate root>": {"statements":107,"branches":73,"nesting":2},
   "pdf_worker/src/main.rs::<crate root>": {"statements":31,"branches":22,"nesting":2},
   "pdf_worker/src/main.rs::error": {"statements":8,"branches":12,"nesting":1},
-  "pdf_worker/src/main.rs::excerpt": {"statements":233,"branches":114,"nesting":5},
+  "pdf_worker/src/main.rs::excerpt": {"statements":238,"branches":113,"nesting":4},
   "pdf_worker/src/main.rs::ocr": {"statements":92,"branches":44,"nesting":3},
   "pdf_worker/src/main.rs::reader": {"statements":104,"branches":44,"nesting":4},
   "pdf_worker/src/main.rs::source": {"statements":68,"branches":39,"nesting":3}
