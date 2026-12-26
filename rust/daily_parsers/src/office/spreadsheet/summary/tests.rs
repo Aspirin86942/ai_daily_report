@@ -2,6 +2,21 @@ use super::*;
 use crate::contract::SourceRangeUnit;
 use crate::office::spreadsheet::model::is_header_row;
 
+fn sheet_row(sheet: &str, number: u64, cells: &[&str], kind: ContentUnitKind) -> XlsxRow {
+    XlsxRow {
+        text: cells.join(" | "),
+        kind,
+        ranges: vec![SourceRange::new(
+            SourceRangeUnit::SheetRow,
+            number,
+            number + 1,
+            Some(sheet.into()),
+        )],
+        separator: None,
+        cells: cells.iter().map(|cell| (*cell).into()).collect(),
+    }
+}
+
 #[test]
 fn long_labels_cannot_overrun_the_summary_or_leave_a_dangling_prefix() {
     let value = "甲".repeat(445);
@@ -30,18 +45,7 @@ fn long_labels_cannot_overrun_the_summary_or_leave_a_dangling_prefix() {
 
 #[test]
 fn amount_series_keeps_each_value_with_its_own_person_months_and_rows() {
-    let row = |number, cells: &[&str], kind| XlsxRow {
-        text: cells.join(" | "),
-        kind,
-        ranges: vec![SourceRange::new(
-            SourceRangeUnit::SheetRow,
-            number,
-            number + 1,
-            Some("Data".into()),
-        )],
-        separator: None,
-        cells: cells.iter().map(|cell| (*cell).into()).collect(),
-    };
+    let row = |number, cells: &[&str], kind| sheet_row("Data", number, cells, kind);
     let rows = vec![
         row(
             1,
@@ -85,19 +89,79 @@ fn amount_series_keeps_each_value_with_its_own_person_months_and_rows() {
 }
 
 #[test]
-fn multirow_headers_keep_identity_period_and_salary_fields_together() {
-    let row = |number, cells: &[&str], kind| XlsxRow {
-        text: cells.join(" | "),
-        kind,
-        ranges: vec![SourceRange::new(
-            SourceRangeUnit::SheetRow,
+fn amount_series_reserves_scope_and_only_attributes_admitted_groups() {
+    let header = ["Name", "Month", "Amount"];
+    let row = |number, period: &str, amount: &str| {
+        sheet_row(
+            "Data",
             number,
-            number + 1,
-            Some("Payroll".into()),
-        )],
-        separator: None,
-        cells: cells.iter().map(|cell| (*cell).into()).collect(),
+            &["甲", period, amount],
+            ContentUnitKind::TableRow,
+        )
     };
+    let first = row(2, "一", "10");
+    let expected = |period: &str| {
+        format!("读取窗口统计：Name = 甲；Amount = 10（对应Month = 一）；Amount = 20（对应Month = {period}）；{SCOPE}")
+    };
+    let exact = "📌".repeat(SUMMARY_CHARS - expected("").chars().count());
+    let next = row(3, &exact, "20");
+    let joined = xlsx_amount_series(&header, &[&first, &next], 0);
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].text, expected(&exact));
+    assert_eq!(joined[0].text.chars().count(), 480);
+    let next = row(3, &format!("{exact}📌"), "20");
+    let split = xlsx_amount_series(&header, &[&first, &next], 0);
+    assert_eq!(split.len(), 2);
+    assert_eq!(split[0].ranges, first.ranges);
+    assert_eq!(split[1].ranges, next.ranges);
+    assert!(split
+        .iter()
+        .all(|part| part.text.ends_with(SCOPE) && part.text.chars().count() <= 480));
+
+    let second = row(3, "二", "20");
+    let repeated = row(4, "三", "10");
+    let oversized = row(5, &"四".repeat(480), "40");
+    let last = row(6, "五", "50");
+    let parts = xlsx_amount_series(&header, &[&first, &second, &repeated, &oversized, &last], 0);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].text, format!("读取窗口统计：Name = 甲；Amount = 10（对应Month = 一、三）；Amount = 20（对应Month = 二）；{SCOPE}"));
+    assert_eq!(
+        parts[0].ranges,
+        [SourceRange::new(
+            SourceRangeUnit::SheetRow,
+            2,
+            5,
+            Some("Data".into())
+        )]
+    );
+    assert_eq!(parts[1].ranges, last.ranges);
+    assert_eq!(
+        parts[1].text,
+        format!("读取窗口统计：Name = 甲；Amount = 50（对应Month = 五）；{SCOPE}")
+    );
+}
+
+#[test]
+fn oversized_identity_never_publishes_an_empty_amount_series() {
+    let identity = "甲".repeat(SUMMARY_CHARS);
+    let first = sheet_row(
+        "Data",
+        2,
+        &[&identity, "一", "10"],
+        ContentUnitKind::TableRow,
+    );
+    let second = sheet_row(
+        "Data",
+        3,
+        &[&identity, "二", "20"],
+        ContentUnitKind::TableRow,
+    );
+    assert!(xlsx_amount_series(&["Name", "Month", "Amount"], &[&first, &second], 0).is_empty());
+}
+
+#[test]
+fn multirow_headers_keep_identity_period_and_salary_fields_together() {
+    let row = |number, cells: &[&str], kind| sheet_row("Payroll", number, cells, kind);
     let continuation = ["", "", "出勤系数（天数）", "应付工资"];
     assert!(is_header_row(
         &continuation.iter().map(|s| (*s).into()).collect::<Vec<_>>()
@@ -141,18 +205,7 @@ fn multirow_headers_keep_identity_period_and_salary_fields_together() {
 
 #[test]
 fn unnamed_numeric_rows_keep_header_fields_without_becoming_totals() {
-    let row = |number, cells: &[&str], kind| XlsxRow {
-        text: cells.join(" | "),
-        kind,
-        ranges: vec![SourceRange::new(
-            SourceRangeUnit::SheetRow,
-            number,
-            number + 1,
-            Some("Payroll".into()),
-        )],
-        separator: None,
-        cells: cells.iter().map(|cell| (*cell).into()).collect(),
-    };
+    let row = |number, cells: &[&str], kind| sheet_row("Payroll", number, cells, kind);
     let rows = vec![
         row(1, &["", "应付工资", ""], ContentUnitKind::TableHeader),
         row(
@@ -181,18 +234,8 @@ fn unnamed_numeric_rows_keep_header_fields_without_becoming_totals() {
 
 #[test]
 fn amount_bands_keep_their_company_type_and_two_original_rows() {
-    let row = |number, cells: &[&str]| XlsxRow {
-        text: cells.join(" | "),
-        kind: ContentUnitKind::TableRow,
-        ranges: vec![SourceRange::new(
-            SourceRangeUnit::SheetRow,
-            number,
-            number + 1,
-            Some("Approvals".into()),
-        )],
-        separator: None,
-        cells: cells.iter().map(|cell| (*cell).into()).collect(),
-    };
+    let row =
+        |number, cells: &[&str]| sheet_row("Approvals", number, cells, ContentUnitKind::TableRow);
     let rows = vec![
         row(1, &["所属公司", "送审合同类型", "审批流"]),
         row(2, &["", "", "金额 [0, 50000) 元", "金额 [50000, +∞) 元"]),

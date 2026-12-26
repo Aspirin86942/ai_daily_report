@@ -260,8 +260,7 @@ fn xlsx_amount_series(header: &[&str], data: &[&XlsxRow], identity_column: usize
             continue;
         }
         let prefix = format!("读取窗口统计：{} = {identity}；", header[identity_column]);
-        let suffix = SCOPE;
-        let mut text = prefix.clone();
+        let mut summary = WindowSummary::new(prefix.clone());
         let mut used: Vec<&XlsxRow> = Vec::new();
         for (value, members) in values {
             let periods = members
@@ -274,32 +273,32 @@ fn xlsx_amount_series(header: &[&str], data: &[&XlsxRow], identity_column: usize
                 "{label} = {value}（对应{} = {periods}）；",
                 header[period_column]
             );
-            if text.chars().count() + field.chars().count() + suffix.chars().count() > SUMMARY_CHARS
-                && !used.is_empty()
-            {
-                used.sort_by_key(|row| row.ranges.first().map(|range| range.start));
-                result.push(summary_row(text + suffix, &used));
-                text = prefix.clone();
+            if !summary.append("", &field) {
+                if used.is_empty() {
+                    continue;
+                }
+                // 当前段先结束。即使此字段单独也放不下，下一字段仍从新段开始。
+                result.push(summary.finish_amount(&mut used));
                 used.clear();
+                summary = WindowSummary::new(prefix.clone());
+                if !summary.append("", &field) {
+                    continue;
+                }
             }
-            if text.chars().count() + field.chars().count() + suffix.chars().count()
-                <= SUMMARY_CHARS
-            {
-                text.push_str(&field);
-                used.extend(members);
-            }
+            used.extend(members);
         }
         if !used.is_empty() {
-            used.sort_by_key(|row| row.ranges.first().map(|range| range.start));
-            result.push(summary_row(text + suffix, &used));
+            result.push(summary.finish_amount(&mut used));
         }
     }
     result
 }
 
 fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
-    let mut text = format!("读取窗口统计：本表头对应的已读数据行 {} 条。", data.len());
-    let limit = SUMMARY_CHARS - SCOPE.chars().count();
+    let mut summary = WindowSummary::new(format!(
+        "读取窗口统计：本表头对应的已读数据行 {} 条。",
+        data.len()
+    ));
     let mut common = Vec::new();
     let mut differing = Vec::new();
     for (column, value) in data[0].cells.iter().enumerate() {
@@ -307,7 +306,7 @@ fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
             if value.is_empty() {
                 continue;
             }
-            common.extend(column_field(header, column, value));
+            common.push((column, value));
         } else {
             differing.push(column);
         }
@@ -321,26 +320,57 @@ fn xlsx_rows_summary(header: &[&str], data: &[&XlsxRow]) -> XlsxRow {
             .collect::<Vec<_>>()
             .join("、");
         if let Some(field) = column_field(header, column, &values) {
-            let prefix = "逐行 ";
-            if text.chars().count() + prefix.chars().count() + field.chars().count() <= limit {
-                text.push_str(prefix);
-                text.push_str(&field);
-            }
+            summary.append("逐行 ", &field);
         }
     }
     let mut prefix = "这些行的共同值：";
-    for field in common {
-        if text.chars().count() + prefix.chars().count() + field.chars().count() <= limit {
-            text.push_str(prefix);
-            text.push_str(&field);
+    for field in common
+        .into_iter()
+        .filter_map(|(column, value)| column_field(header, column, value))
+    {
+        if summary.append(prefix, &field) {
             prefix = "";
         }
     }
-    text.push_str(SCOPE);
-    summary_row(text, data)
+    summary.finish(data)
 }
 
-fn summary_row(text: String, data: &[&XlsxRow]) -> XlsxRow {
+// 窗口统计必须保留范围说明。只允许整组追加，不能单独留下字段引导词。
+struct WindowSummary {
+    text: String,
+    remaining: usize,
+}
+
+impl WindowSummary {
+    fn new(text: String) -> Self {
+        let remaining = SUMMARY_CHARS.saturating_sub(text.chars().count() + SCOPE.chars().count());
+        Self { text, remaining }
+    }
+
+    fn append(&mut self, prefix: &str, field: &str) -> bool {
+        let chars = prefix.chars().count() + field.chars().count();
+        if chars > self.remaining {
+            return false;
+        }
+        self.text.push_str(prefix);
+        self.text.push_str(field);
+        self.remaining -= chars;
+        true
+    }
+
+    fn finish_amount(self, used: &mut [&XlsxRow]) -> XlsxRow {
+        // 等额分组可能交错，恢复源行顺序后才能合并相邻范围。
+        used.sort_by_key(|row| row.ranges.first().map(|range| range.start));
+        self.finish(used)
+    }
+
+    fn finish(mut self, data: &[&XlsxRow]) -> XlsxRow {
+        self.text.push_str(SCOPE);
+        derived_row(self.text, summary_ranges(data))
+    }
+}
+
+fn summary_ranges(data: &[&XlsxRow]) -> Vec<SourceRange> {
     let mut ranges: Vec<SourceRange> = Vec::new();
     for row in data {
         for range in &row.ranges {
@@ -356,5 +386,5 @@ fn summary_row(text: String, data: &[&XlsxRow]) -> XlsxRow {
             }
         }
     }
-    derived_row(text, ranges)
+    ranges
 }
