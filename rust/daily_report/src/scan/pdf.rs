@@ -451,12 +451,9 @@ fn kill_on_close_job() -> io::Result<std::os::windows::io::OwnedHandle> {
 }
 
 #[cfg(all(test, windows))]
-#[path = "../../tests/support/worker_path.rs"]
-mod worker_path;
-
-#[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::scan::worker_path;
     use daily_parsers::{
         contract::{ParseRequest, ParserBackend, ParserLimits},
         discovery::build_source_version,

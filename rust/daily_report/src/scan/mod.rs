@@ -12,6 +12,9 @@ mod source_guard;
 pub mod sources;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../tests/support/worker_path.rs"]
+mod worker_path;
 
 use self::{
     cache::{CacheBatch, CachedNegative, CachedParse, ScanCache},

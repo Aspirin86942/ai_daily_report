@@ -1430,11 +1430,17 @@ fn undispatched_pdfs_return_their_window_with_and_without_cached_results() {
     }
 }
 
+// 保留独立验收时指定的完整路径。Windows 常规测试与进程控制测试使用同一构建目录。
+fn scan_test_worker() -> PathBuf {
+    std::env::var_os("AI_DAILY_TEST_PDF_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(worker_path::pdf_worker)
+}
+
 #[cfg(windows)]
 #[test]
-#[ignore = "requires AI_DAILY_TEST_PDF_WORKER and its pinned PDFium DLL"]
 fn real_pdf_reservations_refund_only_before_dispatch_on_access_denial() {
-    let worker = PathBuf::from(std::env::var_os("AI_DAILY_TEST_PDF_WORKER").unwrap());
+    let worker = scan_test_worker();
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(
         tmp.path(),
@@ -1477,9 +1483,9 @@ fn real_pdf_reservations_refund_only_before_dispatch_on_access_denial() {
 }
 
 #[test]
-#[ignore = "requires AI_DAILY_TEST_PDF_WORKER and its pinned PDFium DLL"]
+#[cfg_attr(not(windows), ignore = "requires a matching PDF worker and PDFium")]
 fn invalid_v4_snapshot_rolls_back_pdf_pages_extractions_and_ordered_references() {
-    let worker = PathBuf::from(std::env::var_os("AI_DAILY_TEST_PDF_WORKER").expect("worker path"));
+    let worker = scan_test_worker();
     let tmp = tempfile::tempdir().unwrap();
     let scanner = fixture(
         tmp.path(),
@@ -1553,9 +1559,9 @@ fn invalid_v4_snapshot_rolls_back_pdf_pages_extractions_and_ordered_references()
 }
 
 #[test]
-#[ignore = "requires AI_DAILY_TEST_PDF_WORKER and its pinned PDFium DLL"]
+#[cfg_attr(not(windows), ignore = "requires a matching PDF worker and PDFium")]
 fn real_pdf_reservations_refill_in_order_and_reuse_page_observations() {
-    let worker = PathBuf::from(std::env::var_os("AI_DAILY_TEST_PDF_WORKER").expect("worker path"));
+    let worker = scan_test_worker();
     let tmp = tempfile::tempdir().unwrap();
     let mut config = fixture_config(
         tmp.path(),
