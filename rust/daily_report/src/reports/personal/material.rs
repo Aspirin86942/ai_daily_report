@@ -84,14 +84,8 @@ impl<'a> MaterialRenderer<'a> {
         if dedup_shared {
             for source in &report.sources {
                 let path = source.relative_path.as_deref().unwrap_or("");
-                for entry in source.coverage_limits["personal"]["context"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(text) = entry["text"].as_str() {
-                        headings.insert((path, text.trim()), None);
-                    }
+                for entry in source.context_entries() {
+                    headings.insert((path, entry.text.trim()), None);
                 }
             }
         }

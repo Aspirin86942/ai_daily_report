@@ -67,6 +67,17 @@ fn snapshot_references_and_kinds() {
 
 #[test]
 fn attachment_labels_and_links() {
+    // 扫描构造材料元数据，读取集中在来源类型。单独的请求 context 或运行 context 不是材料字段。
+    assert_owners(
+        "personal context in source metadata",
+        REPORT,
+        &["reports/data.rs", "run/personal_scan.rs"],
+        |tokens| {
+            tokens.field_accesses.contains("coverage_limits")
+                && tokens.strings.contains("personal")
+                && tokens.strings.contains("context")
+        },
+    );
     // 历史模板保留原样。Rust 发布及检索必须共用解析标题、链接和截断说明的词表。
     for label in [
         "本次读取",

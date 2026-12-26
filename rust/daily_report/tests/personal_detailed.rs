@@ -179,6 +179,34 @@ fn eight_detailed_items_link_to_individual_blocks_and_keep_other_material() {
 }
 
 #[test]
+fn detailed_context_requires_valid_text_and_ranges_but_allows_absence() {
+    let mut report = report(vec![material("表.xlsx", 2, "数据")]);
+    for metadata in [
+        json!({}),
+        json!({"context":null}),
+        json!({"context":[{"text":"单位"}]}),
+    ] {
+        report.sources[0].coverage_limits["personal"] = metadata;
+        report.validate().unwrap();
+    }
+    for (value, message) in [
+        (json!({"text":"单位"}), "材料上下文格式无效"),
+        (json!([{"ranges":[]}]), "材料上下文格式无效"),
+        (json!([{"text":"单位","ranges":null}]), "材料上下文格式无效"),
+        (json!([{"text":"  \n"}]), "材料上下文的原文或位置无效"),
+        (
+            json!([{"text":"单位","ranges":[SourceRange::new(SourceRangeUnit::SheetRow,3,2,None)]}]),
+            "材料上下文的原文或位置无效",
+        ),
+    ] {
+        report.sources[0].coverage_limits["personal"] = json!({"context":value});
+        let error = report.validate().unwrap_err();
+        assert_eq!(error.code, "PERSONAL_REPORT_INVALID");
+        assert_eq!(error.message, message);
+    }
+}
+
+#[test]
 fn no_model_items_keeps_uncited_originals_and_recovery_reason() {
     let mut source = material("财务.pdf", 7, "金额\t500\n待补单据");
     source.source.extension = Some(".pdf".into());

@@ -1095,6 +1095,25 @@ fn small_request_must_not_exclude_user_notes_to_make_room_for_files() {
 }
 
 #[test]
+fn detailed_request_keeps_absent_null_and_extended_context_distinct() {
+    for metadata in [
+        json!({}),
+        json!({"context":null}),
+        json!({"context":[]}),
+        json!({"context":[{"text":"日期","extra":{"code":3}}]}),
+    ] {
+        let mut source = row("a.xlsx", 2, "记录");
+        source.source.coverage_limits["personal"] = metadata.clone();
+        let full = selection(vec![source]);
+        let plan = prepare_detailed_scan(&llm(), &context(), &full).unwrap();
+        let body = plan.request["messages"][1]["content"].as_str().unwrap();
+        let sent: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(sent["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["sources"][0].get("context"), metadata.get("context"));
+    }
+}
+
+#[test]
 fn narrow_byte_and_context_limits_rotate_whole_blocks_and_charge_header_context() {
     let mut llm = llm();
     llm.provider = "openai".into();

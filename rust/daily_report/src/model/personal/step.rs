@@ -158,7 +158,7 @@ pub(super) fn request_source(material: &Material, detailed: bool) -> Value {
         .map(|e| json!({"side":e.side,"start":e.input_start,"end":e.input_end,"ranges":e.ranges}))
         .collect();
     if detailed {
-        if let Some(context) = source.coverage_limits["personal"].get("context") {
+        if let Some(context) = source.personal_context() {
             value["context"] = context.clone();
         }
     }

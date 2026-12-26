@@ -1,5 +1,5 @@
 use super::{terms, types::Fragment};
-use crate::reports::data::{EvidenceRef, ReportSource};
+use crate::reports::data::{EvidenceRef, RawContext, ReportSource};
 use crate::reports::personal::material::{original_link, Caption, CaptionKind};
 use crate::reports::personal::{material, source_label, PersonalReport};
 use daily_parsers::contract::SourceRange;
@@ -22,7 +22,7 @@ struct Section<'a> {
 
 enum Attribution<'a> {
     Reference(&'a EvidenceRef),
-    Context(&'a Value),
+    Context(RawContext<'a>),
 }
 
 fn anchor(line: &str) -> Option<&str> {
@@ -77,32 +77,35 @@ fn markdown_text(text: &str) -> String {
     html_text(&output)
 }
 
-fn visible_contexts(report: &PersonalReport, index: usize) -> Vec<&Value> {
-    let source = &report.sources[index];
-    let visible = material::context_visible(report.references(source));
-    source.coverage_limits["personal"]["context"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["text"].as_str().is_some_and(&visible))
-        .collect()
+fn visible_contexts(
+    report: &PersonalReport,
+    anchor_source: Option<usize>,
+) -> impl Iterator<Item = RawContext<'_>> {
+    // 仅来源锚点开启上下文序列。遇到第一个上下文标题时才为原文各行构建去重集合。
+    anchor_source.into_iter().flat_map(move |index| {
+        let source = &report.sources[index];
+        let visible = material::context_visible(report.references(source));
+        source
+            .context_entries()
+            .filter(move |entry| visible(entry.text))
+    })
 }
 
 fn context_literal<'a>(
-    context: &Value,
+    context: &RawContext<'_>,
     displayed: &'a str,
     range: Option<&str>,
     linked: bool,
 ) -> Option<(&'a str, Value)> {
-    let ranges = if context["ranges"].is_null() {
+    let ranges = if context.ranges.is_null() {
         Vec::new()
     } else {
-        Vec::<SourceRange>::deserialize(&context["ranges"]).ok()?
+        Vec::<SourceRange>::deserialize(context.ranges).ok()?
     };
     if !material::matches_published_ranges(&ranges, range.unwrap_or_default()) {
         return None;
     }
-    let raw = crate::reports::normalize_newlines(context["text"].as_str()?);
+    let raw = crate::reports::normalize_newlines(context.text);
     let literal = if displayed == raw {
         displayed
     } else if linked && displayed.trim() == raw.trim() {
@@ -129,7 +132,7 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
     let mut section = Section::default();
     let mut in_code = false;
     let mut next_reference = 0;
-    let mut contexts = Vec::new().into_iter();
+    let mut contexts = visible_contexts(report, None);
     let mut printed = BTreeMap::new();
     for (index, &line) in lines.iter().enumerate() {
         if in_code || line.starts_with("<pre><code>") {
@@ -147,10 +150,7 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
                 continue;
             }
             next_reference = 0;
-            contexts = source
-                .map(|i| visible_contexts(report, i))
-                .unwrap_or_default()
-                .into_iter();
+            contexts = visible_contexts(report, source);
             Section {
                 start: index,
                 anchor: Some(id),

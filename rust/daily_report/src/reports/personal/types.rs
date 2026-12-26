@@ -747,10 +747,9 @@ pub(super) struct BlockContext<'a> {
 }
 
 pub(super) fn block_context(source: &ReportSource) -> Result<Vec<BlockContext<'_>>, ReportError> {
-    let value = &source.coverage_limits["personal"]["context"];
-    if value.is_null() {
+    let Some(value) = source.personal_context().filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
-    }
+    };
     let contexts =
         Vec::<BlockContext<'_>>::deserialize(value).map_err(|_| invalid("材料上下文格式无效"))?;
     if contexts

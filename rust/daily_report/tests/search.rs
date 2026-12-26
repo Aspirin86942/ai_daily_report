@@ -2858,6 +2858,71 @@ fn repeated_quotes_use_their_own_ordinal_and_both_require_an_exact_match() {
 }
 
 #[test]
+fn legacy_context_skips_missing_text_without_shifting_invalid_ranges() {
+    use ai_daily_report::reports::personal::DETAILED_SCAN_TEMPLATE;
+    let fixture = Fixture::new();
+    let (mut report, range) = attachment_report("原始数据行");
+    let headings = ["第一个表头", "第二个表头"];
+    report.schema_version = 6;
+    report.sources[0].coverage_limits["personal"] = json!({"context":[
+        {"text":headings[0],"ranges":[range]},
+        {"text":headings[1],"ranges":[range]}
+    ]});
+    report
+        .render_detailed_output(DETAILED_SCAN_TEMPLATE)
+        .unwrap();
+    // 用含上下文标题的已发布附件单独验证 v5 的宽松读取规则。
+    report.schema_version = 5;
+    report.sources[0].coverage_limits["personal"] = json!({"context":[
+        {"ranges":[]}, {"text":"原始数据行"}, {"text":headings[0],"ranges":"invalid"},
+        {"text":headings[1],"ranges":[range]}
+    ]});
+    report.validate().unwrap();
+    fixture.put("daily", &report.date, json!(report));
+    for (index, heading) in headings.iter().enumerate() {
+        let hits = fixture.execute(&arguments(heading));
+        assert_eq!(hits["total"], 1, "{hits}");
+        let ranges = &hits["results"][0]["location"]["source_ranges"];
+        if index == 0 {
+            assert!(ranges.is_null(), "{hits}");
+        } else {
+            assert_eq!(*ranges, json!([range]));
+        }
+    }
+}
+
+#[test]
+fn legacy_user_section_does_not_start_a_context_sequence_without_a_source_anchor() {
+    use ai_daily_report::{
+        reports::{data::ReportSource, personal::EvidenceAttachment},
+        snapshots::digest,
+    };
+    let fixture = Fixture::new();
+    let (mut report, _) = attachment_report("原表");
+    let note = "无锚点的历史补充";
+    report.user_notes = note.into();
+    let mut user = ReportSource::user(note, chrono::Utc::now());
+    user.coverage_limits["personal"] = json!({"context":[{"text":note,"ranges":[]}]});
+    report.sources.push(user);
+    let markdown = format!("## 用户补充原文\n表头、标题或单位\n<a id=\"s002-p1\"></a>\n<pre><code>{note}</code></pre>\n");
+    report.evidence_attachment = Some(EvidenceAttachment {
+        sha256: digest(markdown.as_bytes()),
+        markdown,
+    });
+    report.validate().unwrap();
+    fixture.put("daily", &report.date, json!(report));
+    let hits = fixture.execute(&arguments(note));
+    let location = hits["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|hit| hit.get("location"))
+        .unwrap();
+    assert_eq!(location["source_id"], "user_input");
+    assert!(location["source_ranges"].is_null(), "{hits}");
+}
+
+#[test]
 fn legacy_attachment_still_requires_both_unit_and_quote_fingerprint() {
     use ai_daily_report::{reports::personal::SCAN_TEMPLATE, snapshots::digest};
     let fixture = Fixture::new();

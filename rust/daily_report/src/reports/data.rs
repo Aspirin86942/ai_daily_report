@@ -56,11 +56,35 @@ pub struct ReportSource {
     pub snapshot_ref: Option<String>,
 }
 
+// 预读标题和检索旧附件时先按原文定位。范围格式错误仍占据标题序号，不能提前过滤。
+pub(crate) struct RawContext<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) ranges: &'a Value,
+}
+
 impl ReportSource {
     // 来源类型决定读取和授权规则，保留编号用于定位引用。两者仅在校验后才互相对应。
     pub(crate) const USER_ID: &str = "user_input";
     pub(crate) const FILE_KIND: &str = "file";
     pub(super) const USER_KIND: &str = "user_statement";
+
+    // 冻结的详细请求区分缺失与显式 null，保留未知键。发布校验另行严格解码。
+    pub(crate) fn personal_context(&self) -> Option<&Value> {
+        self.coverage_limits["personal"].get("context")
+    }
+
+    pub(crate) fn context_entries(&self) -> impl Iterator<Item = RawContext<'_>> {
+        self.personal_context()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                Some(RawContext {
+                    text: entry["text"].as_str()?,
+                    ranges: &entry["ranges"],
+                })
+            })
+    }
 
     pub fn user(text: &str, observed: DateTime<Utc>) -> Self {
         let hash = digest(text.as_bytes());
