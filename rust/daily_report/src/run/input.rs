@@ -17,15 +17,16 @@ use daily_parsers::settings::{EngineStatus, ErrorCode, ParseStatus};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
 
-pub(super) fn scan_gaps(scan: &ScanResult, gaps: &mut Vec<CoverageGap>) -> Result<(), ReportError> {
-    for warning in scan
-        .warnings
-        .iter()
-        .filter(|warning| warning.error_code != ErrorCode::WorkerRssUnavailable)
-    {
-        let code = serde_json::to_value(warning.error_code)?;
+pub(super) fn scan_gaps(scan: &ScanResult, gaps: &mut Vec<CoverageGap>) {
+    // 扫描级缺口不带来源，阶段和文案固定。先按错误码去重，避免为每条原始告警分配同一段文字。
+    let mut seen = BTreeSet::new();
+    for warning in &scan.warnings {
+        let code = warning.error_code;
+        if code == ErrorCode::WorkerRssUnavailable || !seen.insert(code.as_str()) {
+            continue;
+        }
         gaps.push(CoverageGap::new(
-            code.as_str().unwrap(),
+            code.as_str(),
             "discovery",
             None,
             "扫描存在未覆盖的范围，请结合其他材料确认。",
@@ -34,10 +35,9 @@ pub(super) fn scan_gaps(scan: &ScanResult, gaps: &mut Vec<CoverageGap>) -> Resul
     let (code, message) = match scan.status {
         EngineStatus::Error => ("SCAN_UNAVAILABLE", "扫描未能完成，文件内容覆盖无法确认。"),
         EngineStatus::Partial if gaps.is_empty() => ("SCAN_PARTIAL", "扫描存在未完成的采集范围。"),
-        _ => return Ok(()),
+        _ => return,
     };
     gaps.push(CoverageGap::new(code, "discovery", None, message));
-    Ok(())
 }
 
 pub(super) fn file_gap(file: &ScannedFile, code: &str, stage: &str, message: &str) -> CoverageGap {

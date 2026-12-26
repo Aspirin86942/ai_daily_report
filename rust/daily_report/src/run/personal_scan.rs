@@ -280,7 +280,7 @@ fn select_files(
 ) -> Result<Selection, ReportError> {
     selection.summary.incomplete_inventory = scan.status != EngineStatus::Ok;
     selection.summary.observed_files = scan.files.len() as u64;
-    input::scan_gaps(&scan, &mut selection.gaps)?;
+    input::scan_gaps(&scan, &mut selection.gaps);
     scan.files.sort_by(|a, b| {
         a.source_id
             .cmp(&b.source_id)

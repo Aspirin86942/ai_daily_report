@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-fn scan_reasons_keep_their_coverage_codes_and_separate_omission_labels() {
+fn sample_scan() -> ScanResult {
     use crate::scan::{cache::CACHE_FILENAME, ScanRequest, Scanner, ScannerConfig};
     let root = tempfile::tempdir().unwrap();
     let work_dir = root.path().join("input");
@@ -14,13 +13,85 @@ fn scan_reasons_keep_their_coverage_codes_and_separate_omission_labels() {
         pdf_worker_path: root.path().join("unused.exe"),
     })
     .unwrap();
-    let mut scan = scanner
+    scanner
         .build_context(&ScanRequest {
             start_date: "1970-01-01".parse().unwrap(),
             end_date: "2099-12-31".parse().unwrap(),
             utc_window: None,
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn warning_with_private_detail(error_code: ErrorCode) -> daily_parsers::settings::Diagnostic {
+    daily_parsers::settings::Diagnostic {
+        error_code,
+        stage: daily_parsers::settings::DiagnosticStage::Parse,
+        message: "private diagnostic".into(),
+        file_path: Some("private-source.pdf".into()),
+        backend: Some("private backend".into()),
+        retryable: false,
+    }
+}
+
+#[test]
+fn scan_warnings_keep_wire_codes_and_hide_private_details() {
+    let mut scan = sample_scan();
+    scan.status = EngineStatus::Error;
+    let mut expected = Vec::new();
+    for &label in ErrorCode::WIRE_LABELS.iter().rev() {
+        let code: ErrorCode = label.parse().unwrap();
+        if code != ErrorCode::WorkerRssUnavailable {
+            expected.push(label);
+        }
+        scan.warnings.extend([
+            warning_with_private_detail(code),
+            warning_with_private_detail(code),
+        ]);
+    }
+    expected.push("SCAN_UNAVAILABLE");
+    expected.sort_unstable();
+    let mut gaps = Vec::new();
+    scan_gaps(&scan, &mut gaps);
+    sort_gaps(&mut gaps);
+    assert_eq!(
+        gaps.iter().map(|gap| gap.code.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+    for gap in &gaps {
+        assert_eq!(gap.stage, "discovery");
+        assert!(gap.source_id.is_none() && gap.relative_path.is_none());
+        assert!(!gap.message.contains("private"));
+    }
+    assert_eq!(scan.warnings.len(), 2 * ErrorCode::WIRE_LABELS.len());
+}
+
+#[test]
+fn partial_scan_adds_a_fallback_only_without_visible_gaps() {
+    let mut scan = sample_scan();
+    scan.status = EngineStatus::Partial;
+    scan.warnings = vec![warning_with_private_detail(ErrorCode::WorkerRssUnavailable)];
+    let mut gaps = Vec::new();
+    scan_gaps(&scan, &mut gaps);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].code, "SCAN_PARTIAL");
+    scan_gaps(&scan, &mut gaps);
+    assert_eq!(gaps.len(), 1);
+
+    gaps.clear();
+    scan.status = EngineStatus::Ok;
+    scan_gaps(&scan, &mut gaps);
+    assert!(gaps.is_empty());
+    scan.status = EngineStatus::Partial;
+    scan.warnings = vec![warning_with_private_detail(ErrorCode::ParserFailed); 1024];
+    scan_gaps(&scan, &mut gaps);
+    // 同一类告警必须在生成日报文字时就收口，不能等到与逐文件缺口合并后再去重。
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].code, "PARSER_FAILED");
+}
+
+#[test]
+fn scan_reasons_keep_their_coverage_codes_and_separate_omission_labels() {
+    let mut scan = sample_scan();
     let mut file = scan.files.pop().unwrap();
     for (status, primary) in [
         (ParseStatus::Success, "usable_excerpt"),
