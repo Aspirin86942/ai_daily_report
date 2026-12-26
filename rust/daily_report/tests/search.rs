@@ -542,11 +542,13 @@ fn rank_ties_follow_the_index_text_encoding() {
 fn reindex_updates_metadata_and_deleted_index_is_recoverable() {
     let fixture = Fixture::sample();
     let result = fixture.execute(&reindex());
-    assert_eq!(result["index_rebuilt"], true);
-    assert_eq!(result["source_count"], 5);
-    assert_eq!(result["indexed_fragments"], 9);
-    assert_eq!(result["skipped_reports"], 0);
-    assert!(result.get("results").is_none());
+    assert_eq!(
+        result,
+        json!({
+            "index_rebuilt": true, "source_rows_read": 5, "source_count": 5,
+            "indexed_fragments": 9, "skipped_reports": 0
+        })
+    );
     assert!(search::render(&result, Format::Text).contains("建立 9 个片段"));
     let meta = fixture.meta();
     assert_eq!(meta["schema_version"], "7");
@@ -1695,6 +1697,55 @@ fn source_validation_precedes_index_write_errors_during_rebuild() {
         "SEARCH_INDEX_ERROR"
     );
     assert_eq!(fixture.meta(), meta);
+}
+
+#[test]
+fn failed_revision_pair_keeps_previous_index_and_guards_until_retry() {
+    let fixture = Fixture::managed();
+    let source = fixture.database();
+    let date = "2026-10-12";
+    Fixture::managed_daily(&source, date, "原始内容");
+    fixture.execute(&reindex());
+    let meta = fixture.meta();
+    let db = fixture.index();
+    let fragment = || -> (String, String, String) {
+        db.query_one("SELECT title,body,raw_sha256 FROM fragments JOIN indexed_reports USING(kind,report_key)", [], |row| row.try_into()).unwrap()
+    };
+    let original = fragment();
+    let guards = || {
+        db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'search_v7_guard_*' ORDER BY name")
+            .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let original_guards = guards();
+    assert_eq!(original_guards.len(), 9);
+    db.execute_batch(
+        "CREATE TRIGGER fail_checked BEFORE INSERT ON index_meta WHEN NEW.key='checked_revision'
+         BEGIN SELECT RAISE(ABORT,'verification write failed'); END;",
+    )
+    .unwrap();
+    Fixture::managed_daily(&source, date, "修改内容");
+    let request = arguments("修改内容");
+    for attempt in [&request, &reindex()] {
+        let error = search::execute(&fixture.config, attempt).unwrap_err();
+        assert_eq!(error.code, "SEARCH_INDEX_ERROR");
+        assert!(
+            error.message.contains("verification write failed"),
+            "{error}"
+        );
+        assert_eq!(fixture.meta(), meta);
+        assert_eq!(fragment(), original);
+        assert_eq!(guards(), original_guards);
+    }
+    db.execute_batch("DROP TRIGGER fail_checked").unwrap();
+    let updated = fixture.execute(&request);
+    assert_eq!(updated["total"], 1);
+    assert_eq!(updated["source_rows_read"], 1);
+    let new_meta = fixture.meta();
+    assert_ne!(fragment(), original);
+    assert_ne!(meta["source_revision"], new_meta["source_revision"]);
+    assert_eq!(new_meta["source_revision"], new_meta["checked_revision"]);
+    assert_eq!(fixture.execute(&request)["source_rows_read"], 0);
 }
 
 #[test]

@@ -11,62 +11,19 @@ mod types;
 pub use render::render;
 pub use types::{SearchOptions, SearchRequest};
 
-use self::types::{index_error, source_error, INDEX_VERSION, SEARCH_DB_ERROR, SEARCH_INDEX_ERROR};
+use self::types::{index_error, source_error, IndexSummary, SEARCH_DB_ERROR, SEARCH_INDEX_ERROR};
 use crate::{
     config::AppConfig,
     infra::{
         json::digest,
-        sqlite::{
-            check_db_path, commit_or_defer_busy, open_read_only_nolock, open_read_write_index,
-        },
+        sqlite::{check_db_path, commit_or_defer_busy, open_read_only_nolock},
     },
     store::REPORT_TABLES,
     ReportError,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path, time::Duration};
-
-fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
-    let index = open_read_write_index(path, SEARCH_INDEX_ERROR, index_error)?;
-    let identity = |file| {
-        daily_parsers::discovery::file_identity_sha256(&file)
-            .ok_or_else(|| index_error("无法核对数据库文件身份"))
-    };
-    let source = identity(std::fs::File::open(reports).map_err(source_error)?)?;
-    if identity(std::fs::File::open(path).map_err(index_error)?)? == source {
-        return Err(index_error("检索索引与报告库指向同一文件"));
-    }
-    index
-        .busy_timeout(Duration::from_secs(30))
-        .map_err(index_error)?;
-    index
-        .execute_batch("PRAGMA mmap_size=134217728; PRAGMA synchronous=NORMAL")
-        .map_err(index_error)?;
-    storage::enable_compaction(&index)?;
-    Ok(index)
-}
-
-fn cached_revision(index: &Connection) -> rusqlite::Result<Option<(String, Option<String>)>> {
-    if !storage::has_metadata(index)? {
-        return Ok(None);
-    }
-    index
-        .query_row(
-            "SELECT r.value,(SELECT value FROM index_meta WHERE key='checked_revision')
-             FROM index_meta r, index_meta s
-             WHERE r.key='source_revision' AND s.key='schema_version' AND s.value=?",
-            [INDEX_VERSION],
-            |row| row.try_into(),
-        )
-        .optional()
-}
-
-fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    let mut stmt = index.prepare("SELECT key, value FROM index_meta")?;
-    let rows = stmt.query_map([], |row| row.try_into())?;
-    rows.collect()
-}
+use std::{collections::BTreeMap, time::Duration};
 
 pub fn execute(
     config: &AppConfig,
@@ -97,7 +54,7 @@ pub fn execute(
             .execute_batch("PRAGMA busy_timeout=30000; PRAGMA mmap_size=134217728")
             .map_err(index_error)?;
         let reader = index.transaction().map_err(index_error)?;
-        let cached = match cached_revision(&reader) {
+        let cached = match storage::cached_revision(&reader) {
             Err(rusqlite::Error::SqliteFailure(e, _))
                 if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
             {
@@ -130,65 +87,37 @@ pub fn execute(
             }
         }
     }
-    let mut index = open_writer(&index_path, &report_path)?;
+    let mut index = storage::open_writer(&index_path, &report_path)?;
     let transaction = index
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(index_error)?;
-    storage::prepare_metadata(&transaction)?;
-    let metadata = index_metadata(&transaction).map_err(index_error)?;
-    let guarded = storage::guarded(&transaction).map_err(index_error)?;
-    let stored = metadata.get("source_revision");
-    let checked = metadata.get("checked_revision");
-    let force = args.reindex
-        || metadata.get("schema_version").map(String::as_str) != Some(INDEX_VERSION)
-        || !storage::intact(&transaction, !guarded || stored != checked).map_err(index_error)?;
-    if force || !guarded {
-        storage::remove_guards(&transaction).map_err(index_error)?;
-    }
+    let update = storage::IndexUpdate::begin(&transaction, args.reindex)?;
+    let (stored, checked) = update.revisions();
     // Serialize index writers before opening the source. All source reads, including the
     // revision, then see the same committed snapshot (also in WAL mode).
     check_db_path(&report_path, SEARCH_DB_ERROR)?;
     let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
     let snapshot = reports.transaction().map_err(source_error)?;
     let mut revision = revision::source_revision(&snapshot);
-    let current = !force
-        && revision::matches(
-            &snapshot,
-            revision.as_deref(),
-            stored.map(String::as_str),
-            checked.map(String::as_str),
-        );
+    let current =
+        !update.force && revision::matches(&snapshot, revision.as_deref(), stored, checked);
     let summary = if current {
-        revision = stored.cloned();
-        json!({"index_rebuilt": false, "source_rows_read": 0})
+        revision = stored.map(str::to_owned);
+        IndexSummary::default()
     } else {
-        refresh(&snapshot, &transaction, &metadata, force, revision.as_mut())?
+        refresh(&snapshot, &update, revision.as_mut())?
     };
     drop(snapshot);
-    if force || !guarded {
-        storage::guard_changes(&transaction).map_err(index_error)?;
-    }
-    for key in ["source_revision", "checked_revision"] {
-        if metadata.get(key) != revision.as_ref() {
-            match &revision {
-                Some(value) => transaction.execute(
-                    "INSERT OR REPLACE INTO index_meta(key,value) VALUES (?,?)",
-                    [key, value],
-                ),
-                None => transaction.execute("DELETE FROM index_meta WHERE key=?", [key]),
-            }
-            .map_err(index_error)?;
-        }
-    }
+    update.finish(revision.as_deref())?;
     let result = if args.reindex {
-        summary
+        json!(summary)
     } else {
         query::search(
             &transaction,
             &args,
             query,
-            summary["index_rebuilt"] == true,
-            summary["source_rows_read"].as_u64().unwrap_or_default(),
+            summary.index_rebuilt,
+            summary.source_rows_read,
             false,
         )
         .map_err(index_error)?
@@ -207,11 +136,11 @@ pub fn execute(
 
 fn refresh(
     reports: &Transaction<'_>,
-    index: &Connection,
-    metadata: &BTreeMap<String, String>,
-    force: bool,
+    update: &storage::IndexUpdate<'_>,
     mut revision: Option<&mut String>,
-) -> Result<Value, ReportError> {
+) -> Result<IndexSummary, ReportError> {
+    let index = update.index;
+    let force = update.force;
     let mut tables = Vec::new();
     let mut signature = Vec::new();
     let mut count = 0;
@@ -246,7 +175,7 @@ fn refresh(
             Ok(row.get_ref(0)?.as_str()? == "UTF-8")
         })
         .map_err(index_error)?;
-    let mut update = index.prepare(
+    let mut upsert = index.prepare(
         "INSERT INTO indexed_reports(kind,report_key,raw_sha256,fragments) VALUES (?1,?2,?3,?4)
          ON CONFLICT(kind,report_key) DO UPDATE SET raw_sha256=excluded.raw_sha256,fragments=excluded.fragments"
     ).map_err(index_error)?;
@@ -282,7 +211,7 @@ fn refresh(
                 storage::delete_report(index, table.kind, &key).map_err(index_error)?;
             }
             let fragments = extract::fragments(raw, table.kind, &key);
-            update
+            upsert
                 .execute(params![table.kind, key, hash, fragments.len() as i64])
                 .map_err(index_error)?;
             if !fragments.is_empty() {
@@ -309,28 +238,15 @@ fn refresh(
         [],
         |row| row.try_into(),
     ).map_err(index_error)?;
-    let current = [
-        ("schema_version", INDEX_VERSION.to_owned()),
-        ("source_count", count.to_string()),
-        ("source_max_updated_at", latest.unwrap_or_default()),
-        ("source_tables", json!(signature).to_string()),
-        ("indexed_fragments", indexed_fragments.to_string()),
-        ("skipped_reports", skipped_reports.to_string()),
-    ];
-    changed |= current.iter().any(|(k, v)| metadata.get(*k) != Some(v));
-    if changed {
-        let mut set = index.prepare(
-            "INSERT INTO index_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-        ).map_err(index_error)?;
-        for (key, value) in current {
-            set.execute(params![key, value]).map_err(index_error)?;
-        }
-    }
-    Ok(json!({
-        "index_rebuilt": changed,
-        "source_rows_read": source_rows_read,
-        "source_count": count,
-        "indexed_fragments": indexed_fragments,
-        "skipped_reports": skipped_reports,
-    }))
+    update.record_summary(
+        IndexSummary {
+            index_rebuilt: changed,
+            source_rows_read,
+            source_count: count,
+            indexed_fragments,
+            skipped_reports,
+        },
+        latest,
+        json!(signature).to_string(),
+    )
 }

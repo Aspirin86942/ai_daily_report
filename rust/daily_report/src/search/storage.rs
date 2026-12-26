@@ -1,10 +1,148 @@
 use super::{
     terms,
-    types::{index_error, Fragment},
+    types::{index_error, source_error, Fragment, IndexSummary, SEARCH_INDEX_ERROR},
 };
-use crate::ReportError;
-use rusqlite::{params, Connection};
-use std::{collections::BTreeMap, sync::LazyLock};
+use crate::{infra::sqlite::open_read_write_index, ReportError};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::{collections::BTreeMap, path::Path, sync::LazyLock, time::Duration};
+
+const INDEX_VERSION: &str = "7";
+const SOURCE_REVISION: &str = "source_revision";
+const CHECKED_REVISION: &str = "checked_revision";
+const SCHEMA_VERSION: &str = "schema_version";
+
+pub(super) fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
+    let index = open_read_write_index(path, SEARCH_INDEX_ERROR, index_error)?;
+    let identity = |file| {
+        daily_parsers::discovery::file_identity_sha256(&file)
+            .ok_or_else(|| index_error("无法核对数据库文件身份"))
+    };
+    let source = identity(std::fs::File::open(reports).map_err(source_error)?)?;
+    if identity(std::fs::File::open(path).map_err(index_error)?)? == source {
+        return Err(index_error("检索索引与报告库指向同一文件"));
+    }
+    index
+        .busy_timeout(Duration::from_secs(30))
+        .map_err(index_error)?;
+    index
+        .execute_batch("PRAGMA mmap_size=134217728; PRAGMA synchronous=NORMAL")
+        .map_err(index_error)?;
+    enable_compaction(&index)?;
+    Ok(index)
+}
+
+pub(super) fn cached_revision(
+    index: &Connection,
+) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    if !has_metadata(index)? {
+        return Ok(None);
+    }
+    index
+        .query_row(
+            "SELECT r.value,(SELECT value FROM index_meta WHERE key=?2)
+             FROM index_meta r, index_meta s
+             WHERE r.key=?3 AND s.key=?4 AND s.value=?1",
+            [
+                INDEX_VERSION,
+                CHECKED_REVISION,
+                SOURCE_REVISION,
+                SCHEMA_VERSION,
+            ],
+            |row| row.try_into(),
+        )
+        .optional()
+}
+
+fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    let mut stmt = index.prepare("SELECT key, value FROM index_meta")?;
+    let rows = stmt.query_map([], |row| row.try_into())?;
+    rows.collect()
+}
+
+/// 索引更新始终绑定最初检查过归属的写事务，修订号只在片段及统计全部就绪后写回。
+pub(super) struct IndexUpdate<'a> {
+    pub(super) index: &'a Connection,
+    metadata: BTreeMap<String, String>,
+    pub(super) force: bool,
+    restore_guards: bool,
+}
+
+impl<'a> IndexUpdate<'a> {
+    pub(super) fn begin(index: &'a Transaction<'_>, reindex: bool) -> Result<Self, ReportError> {
+        prepare_metadata(index)?;
+        let metadata = index_metadata(index).map_err(index_error)?;
+        let guarded = guarded(index).map_err(index_error)?;
+        let verify_legacy =
+            !guarded || metadata.get(SOURCE_REVISION) != metadata.get(CHECKED_REVISION);
+        let force = reindex
+            || metadata.get(SCHEMA_VERSION).map(String::as_str) != Some(INDEX_VERSION)
+            || !intact(index, verify_legacy).map_err(index_error)?;
+        let restore_guards = force || !guarded;
+        if restore_guards {
+            remove_guards(index).map_err(index_error)?;
+        }
+        Ok(Self {
+            index,
+            metadata,
+            force,
+            restore_guards,
+        })
+    }
+
+    pub(super) fn revisions(&self) -> (Option<&str>, Option<&str>) {
+        let value = |key: &str| self.metadata.get(key).map(String::as_str);
+        (value(SOURCE_REVISION), value(CHECKED_REVISION))
+    }
+
+    pub(super) fn record_summary(
+        &self,
+        mut summary: IndexSummary,
+        latest: Option<String>,
+        tables: String,
+    ) -> Result<IndexSummary, ReportError> {
+        let current = [
+            (SCHEMA_VERSION, INDEX_VERSION.to_owned()),
+            ("source_count", summary.source_count.to_string()),
+            ("source_max_updated_at", latest.unwrap_or_default()),
+            ("source_tables", tables),
+            ("indexed_fragments", summary.indexed_fragments.to_string()),
+            ("skipped_reports", summary.skipped_reports.to_string()),
+        ];
+        summary.index_rebuilt |= current
+            .iter()
+            .any(|(k, v)| self.metadata.get(*k) != Some(v));
+        if summary.index_rebuilt {
+            let mut set = self.index.prepare(
+                "INSERT INTO index_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            ).map_err(index_error)?;
+            for (key, value) in current {
+                set.execute(params![key, value]).map_err(index_error)?;
+            }
+        }
+        Ok(summary)
+    }
+
+    pub(super) fn finish(self, revision: Option<&str>) -> Result<(), ReportError> {
+        if self.restore_guards {
+            guard_changes(self.index).map_err(index_error)?;
+        }
+        for key in [SOURCE_REVISION, CHECKED_REVISION] {
+            if self.metadata.get(key).map(String::as_str) != revision {
+                match revision {
+                    Some(value) => self.index.execute(
+                        "INSERT OR REPLACE INTO index_meta(key,value) VALUES (?,?)",
+                        [key, value],
+                    ),
+                    None => self
+                        .index
+                        .execute("DELETE FROM index_meta WHERE key=?", [key]),
+                }
+                .map_err(index_error)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 const ORDINARY: &str = "title,body,nul_title,nul_body,raw_title,raw_body,padding";
 const LITERAL: &str = "literals,padding";
@@ -27,7 +165,7 @@ fn layout(index: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
     )
 }
 
-pub(super) fn has_metadata(index: &Connection) -> rusqlite::Result<bool> {
+fn has_metadata(index: &Connection) -> rusqlite::Result<bool> {
     Ok(layout(index, "index_meta")?.as_deref() == Some(META))
 }
 
@@ -127,7 +265,7 @@ fn check_owner(index: &Connection) -> Result<Vec<String>, ReportError> {
     Err(index_error("无法确认检索索引的归属"))
 }
 
-pub(super) fn prepare_metadata(index: &rusqlite::Transaction<'_>) -> Result<(), ReportError> {
+fn prepare_metadata(index: &rusqlite::Transaction<'_>) -> Result<(), ReportError> {
     for table in check_owner(index)? {
         index
             .execute_batch(&format!("DROP TABLE {table}"))
@@ -140,7 +278,7 @@ pub(super) fn prepare_metadata(index: &rusqlite::Transaction<'_>) -> Result<(), 
         .map_err(index_error)
 }
 
-pub(super) fn enable_compaction(index: &Connection) -> Result<(), ReportError> {
+fn enable_compaction(index: &Connection) -> Result<(), ReportError> {
     let layout = |db: &Connection| -> rusqlite::Result<(u32, u8)> {
         db.query_one(
             "SELECT page_size,auto_vacuum FROM pragma_page_size,pragma_auto_vacuum",
@@ -254,14 +392,14 @@ pub(super) fn guarded(index: &Connection) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-pub(super) fn remove_guards(index: &Connection) -> rusqlite::Result<()> {
+fn remove_guards(index: &Connection) -> rusqlite::Result<()> {
     for name in GUARDS.keys() {
         index.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
     }
     Ok(())
 }
 
-pub(super) fn guard_changes(index: &Connection) -> rusqlite::Result<()> {
+fn guard_changes(index: &Connection) -> rusqlite::Result<()> {
     for sql in GUARDS.values() {
         index.execute_batch(sql)?;
     }

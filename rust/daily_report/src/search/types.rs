@@ -4,9 +4,17 @@ use serde_json::Value;
 use std::ops::Deref;
 
 pub(super) const MAX_FRAGMENT_CHARS: usize = 4000;
-pub(super) const INDEX_VERSION: &str = "7";
 pub(super) const SEARCH_DB_ERROR: &str = "SEARCH_DB_ERROR";
 pub(super) const SEARCH_INDEX_ERROR: &str = "SEARCH_INDEX_ERROR";
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct IndexSummary {
+    pub(super) index_rebuilt: bool,
+    pub(super) source_rows_read: u64,
+    pub(super) source_count: i64,
+    pub(super) indexed_fragments: i64,
+    pub(super) skipped_reports: i64,
+}
 
 /// Parameters for report search and index rebuilding.
 #[derive(Clone, Copy)]

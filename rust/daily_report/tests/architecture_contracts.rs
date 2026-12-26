@@ -509,6 +509,14 @@ fn has_phase_set(sql: &str, sorted: &[&str]) -> bool {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    for marker in ["index_meta", "checked_revision", "source_revision"] {
+        assert_owners(
+            marker,
+            "daily_report/src/search",
+            &["/storage.rs"],
+            |tokens| tokens.strings.iter().any(|s| s.contains(marker)),
+        );
+    }
     for field in ["finish_reason", "insufficient_quota"] {
         assert_owners(
             field,
