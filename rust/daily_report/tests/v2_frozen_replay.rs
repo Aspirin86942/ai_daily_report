@@ -17,7 +17,7 @@ use ai_daily_report::{
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -113,12 +113,19 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
         serde_json::from_slice(&fs::read(fixture_root.join("verification.json")).unwrap()).unwrap();
     assert_eq!(manifest["remote_model_requests"], 0);
     let cases = manifest["saved_replay"].as_array().unwrap();
-    assert_eq!(cases.len(), 3);
-    for (golden, fixture) in
-        cases
-            .iter()
-            .zip(["rich/facts-base", "rich/facts-final", "once/facts-final"])
-    {
+    // 不能只相信清单自报的版本。重复一份 v6 样本会让 v5 解码器完全没有被执行。
+    let required = [
+        ("rich/facts-base", 5, 6),
+        ("rich/facts-final", 6, 7),
+        ("once/facts-final", 6, 7),
+    ];
+    assert_eq!(cases.len(), required.len());
+    // 原验收目录只有三份材料。补充的旧版 v7 必须仍采用冻结上限引入前的规则。
+    let legacy_v7 = manifest
+        .get("historical_v7")
+        .map(|golden| (golden, ("v7/facts-1500", 7, 8)));
+    let mut inputs = BTreeSet::new();
+    for (golden, (fixture, version, plan_version)) in cases.iter().zip(required).chain(legacy_v7) {
         let fixture = fixture_root.join("history-inputs").join(fixture);
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -144,6 +151,7 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
             sha256: run.snapshot_sha256.clone().unwrap(),
         };
         assert_eq!(snapshot_ref.sha256, golden["input_sha256"]);
+        assert!(inputs.insert(snapshot_ref.sha256.clone()), "重复的输入快照");
         let source =
             ai_daily_report::processing_cache::snapshots_dir(&fixture.join("data")).join(id);
         let snapshots = SnapshotStore::new(root.join("snapshots"), 16 * 1024 * 1024).unwrap();
@@ -154,10 +162,19 @@ fn three_historical_inputs_replay_identical_summary_and_attachment_bytes() {
             assert!(entry.file_type().unwrap().is_file());
             fs::copy(entry.path(), isolated_run.join(entry.file_name())).unwrap();
         }
-        let input: PersonalInput =
-            serde_json::from_value(snapshots.read(&snapshot_ref).unwrap()).unwrap();
-        assert_eq!(input.version, golden["version"]);
+        let frozen = snapshots.read(&snapshot_ref).unwrap();
+        if version == 7 {
+            assert!(frozen["prompts"].get("body_max_chars").is_none());
+            assert_eq!(frozen["plan"]["target"]["publication"]["max_chars"], 1_500);
+        }
+        let input: PersonalInput = serde_json::from_value(frozen).unwrap();
         let plan = input.plan.as_ref().unwrap();
+        assert_eq!((input.version, plan.version), (version, plan_version));
+        assert_eq!(input.version, golden["version"]);
+        assert_eq!(digest(&plan.bytes().unwrap()), call["request_sha256"]);
+        if let Some(expected) = golden.get("request_sha256") {
+            assert_eq!(&call["request_sha256"], expected);
+        }
         let started = Instant::now();
         let runner = ModelRunner {
             store: &store,

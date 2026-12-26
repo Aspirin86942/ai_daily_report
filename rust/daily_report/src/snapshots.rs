@@ -339,7 +339,7 @@ impl SnapshotStore {
     pub fn read(&self, reference: &SnapshotRef) -> Result<Value, ReportError> {
         let bytes = self.read_bytes(reference)?;
         let filename = reference.path.rsplit('/').next().unwrap_or_default();
-        // 历史读取按带连字符的前缀选解码器。续跑与回滚仍须精确核对种类、运行和哈希。
+        // 历史读取按带连字符的前缀选解码器。恢复选材和回滚时才精确匹配文件种类。
         let has_prefix = |kind: &str| {
             filename
                 .strip_prefix(kind)
