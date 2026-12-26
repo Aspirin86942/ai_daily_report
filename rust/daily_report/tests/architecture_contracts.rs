@@ -14,8 +14,11 @@ mod macro_args;
 mod regressions;
 #[path = "architecture_contracts/source.rs"]
 mod source;
+#[path = "architecture_contracts/sql.rs"]
+mod sql;
 
 use source::{build_crate_graph, CrateGraph, Edges};
+use sql::{has_phase_set, writes_indexed_reports};
 
 const ROOT: &str = "<crate root>";
 const APPROVED_ROOTS: [&str; 4] = [
@@ -486,43 +489,6 @@ fn daily_entry_points_share_one_function_item() {
     let _: fn(ReportRequest, &run::App) -> Result<ReportOutcome, ReportError> = run::run_report;
     same_entry(run::run_report, run::run_daily);
     same_entry(run::run_report, run::personal::run_daily);
-}
-
-fn has_phase_set(sql: &str, sorted: &[&str]) -> bool {
-    if !sql.contains("'prepared'") {
-        return false;
-    }
-    let normalized = sql
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    normalized.split("phasein(").skip(1).any(|tail| {
-        let Some((list, _)) = tail.split_once(')') else {
-            return false;
-        };
-        let mut phases: Vec<_> = list.split(',').collect();
-        phases.sort_unstable();
-        phases == sorted
-    })
-}
-
-fn writes_indexed_reports(sql: &str) -> bool {
-    let sql = sql.to_ascii_lowercase();
-    if !sql.contains("indexed_reports") {
-        return false;
-    }
-    let words: Vec<_> = sql
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().enumerate().any(|(i, word)| {
-        let before = words[..i].strip_suffix(&["main"]).unwrap_or(&words[..i]);
-        *word == "indexed_reports"
-            && matches!(
-                before,
-                [.., "into"] | [.., "update"] | [.., "update", "or", _] | [.., "delete", "from"]
-            )
-    })
 }
 
 #[test]

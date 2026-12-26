@@ -804,6 +804,9 @@ fn registry_ownership_checks_the_write_target_and_retains_read_only_joins() {
         "INSERT OR REPLACE INTO main.[indexed_reports](a) VALUES (?)",
         "update OR IGNORE INDEXED_REPORTS set raw_sha256=?",
         "delete FROM indexed_reports WHERE kind=?",
+        "UPDATE /* registry */ \"main\".`indexed_reports` SET fragments=?",
+        "DELETE -- obsolete\n FROM [indexed_reports] WHERE kind=?",
+        "SELECT 'it''s ready'; INSERT INTO indexed_reports(a) VALUES (?)",
     ] {
         assert!(super::writes_indexed_reports(sql), "{sql}");
     }
@@ -811,9 +814,38 @@ fn registry_ownership_checks_the_write_target_and_retains_read_only_joins() {
         "SELECT * FROM indexed_reports",
         "SELECT * FROM fragments JOIN indexed_reports USING(kind,report_key)",
         "DELETE FROM indexed_reports_backup",
+        "DELETE FROM indexed_reports备份",
+        "SELECT 'text: UPDATE indexed_reports SET a=1'",
+        "SELECT 1 /* DELETE FROM indexed_reports */",
+        "SELECT 1 -- REPLACE INTO indexed_reports",
+        "UPDATE other SET note='it''s a DELETE FROM indexed_reports'",
     ] {
         assert!(!super::writes_indexed_reports(sql), "{sql}");
     }
+}
+
+#[test]
+fn registry_ownership_distinguishes_sqlite_target_positions() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE indexed_reports(fragments INTEGER);
+        ATTACH DATABASE ':memory:' AS indexed_reports;
+        CREATE TABLE indexed_reports.other_table(fragments INTEGER);",
+    )
+    .unwrap();
+    let mut mismatches = Vec::new();
+    for (sql, expected) in [
+        ("DELETE FROM 'indexed_reports'", true),
+        ("UPDATE main.'indexed_reports' SET fragments=1", true),
+        ("DELETE FROM indexed_reports.other_table", false),
+        ("SELECT 'indexed_reports'", false),
+    ] {
+        db.prepare(sql).unwrap();
+        if super::writes_indexed_reports(sql) != expected {
+            mismatches.push(sql);
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
 #[test]
@@ -835,6 +867,30 @@ fn phase_ownership_matches_whole_sets_in_any_order() {
         "status IN ('prepared','generating')",
         expected
     ));
+}
+
+#[test]
+fn phase_ownership_handles_qualified_names_and_ignores_comments_and_data() {
+    let expected = &["'generating'", "'prepared'"];
+    for sql in [
+        "r.\"phase\" In ( 'prepared', /* waiting */ 'generating' )",
+        "r.[PHASE] -- active\n IN ('generating','prepared')",
+        "r.`phase` IN ('other') OR phase IN ('generating', 'prepared')",
+    ] {
+        assert!(super::has_phase_set(sql, expected), "{sql}");
+    }
+    for sql in [
+        "previous_phase IN ('prepared', 'generating')",
+        ":phase IN ('prepared','generating')",
+        "@phase IN ('prepared','generating')",
+        "$phase IN ('prepared','generating')",
+        "note LIKE 'phase in (''prepared'',''generating'')'",
+        "/* phase IN ('prepared','generating') */ SELECT 1",
+        "phase IN ('prepared','generat ing')",
+        "phase IN ('prepared','GENERATING')",
+    ] {
+        assert!(!super::has_phase_set(sql, expected), "{sql}");
+    }
 }
 
 #[test]
