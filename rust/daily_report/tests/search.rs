@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "support/redirect.rs"]
+mod redirect;
+
 use ai_daily_report::{
     cli::Format,
     cli::{Cli, Command, SearchArgs, SearchKind},
@@ -2001,17 +2005,9 @@ fn redirected_databases_are_rejected_before_search_or_reindex() {
             // A directory junction at the database name exercises the same reparse-point guard
             // on Windows installations without permission to create file symlinks.
             assert_eq!(error.raw_os_error(), Some(1314), "{error}");
-            use std::os::windows::process::CommandExt;
             let directory = fixture.directory.path().join("junction-target");
             fs::create_dir(&directory).unwrap();
-            let result = process::Command::new("cmd")
-                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-                .args(["/D", "/C", "mklink", "/J"])
-                .arg(&path)
-                .arg(&directory)
-                .output()
-                .unwrap();
-            assert!(result.status.success());
+            redirect::link_directory(&directory, &path);
         }
         for args in [arguments("审批"), reindex()] {
             let error = search::execute(&fixture.config, &args).unwrap_err();

@@ -1,4 +1,8 @@
 //! 健康报告原子 UTF-8 落盘：显式路径与 log_dir 日期文件名。
+#[cfg(any(windows, unix))]
+#[path = "support/redirect.rs"]
+mod redirect;
+
 use ai_daily_report::{config::AppConfig, health, health::HealthCheck, health::HealthReport};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
@@ -151,27 +155,14 @@ fn persist_failure_is_reported_and_keeps_previous_file() {
     assert_eq!(fs::read_to_string(&previous).unwrap(), "上一份健康文件");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 #[test]
 fn write_report_rejects_redirected_directory() {
-    use std::os::windows::process::CommandExt;
-
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("real");
     fs::create_dir_all(&real).unwrap();
     let link = dir.path().join("link");
-    let created = std::process::Command::new("cmd")
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .args(["/D", "/C", "mklink", "/J"])
-        .arg(&link)
-        .arg(&real)
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    if !created {
-        // 无法创建联接时跳过：该断言依赖 Windows 重解析点，不改变其余持久化合同。
-        return;
-    }
+    redirect::link_directory(&real, &link);
     let target = link.join("new-directory/health.json");
     let error = health::write_report(&report("2026-10-18T03:00:00+00:00"), &target).unwrap_err();
     assert_eq!(error.code, "HEALTH_PATH_REDIRECTED", "{error}");

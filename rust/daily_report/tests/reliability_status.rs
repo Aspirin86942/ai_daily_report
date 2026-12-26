@@ -1,3 +1,7 @@
+#[cfg(any(windows, unix))]
+#[path = "support/redirect.rs"]
+mod redirect;
+
 use ai_daily_report::{config::AppConfig, operations};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -144,6 +148,40 @@ fn unreadable_history_blocks_daily_verification_but_preserves_the_original_log_e
         assert_eq!(event["message"], "原始失败");
     }
     assert_eq!(fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
+#[cfg(any(windows, unix))]
+fn redirected_task_history_is_rejected_without_logging_phase_or_modifying_target() {
+    let (dir, mut config) = fixture();
+    fs::write(dir.path().join("ai-daily-report.exe"), b"task fixture").unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    config.paths.db_dir = dir.path().join("link");
+    let target = real.join(config.reports_db_path().file_name().unwrap());
+    let conn = rusqlite::Connection::open(&target).unwrap();
+    let run_id = "a".repeat(32);
+    conn.execute_batch("CREATE TABLE report_runs(run_id TEXT,phase TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO report_runs VALUES(?1,'prepared')", [&run_id])
+        .unwrap();
+    drop(conn);
+    let original = fs::read(&target).unwrap();
+    redirect::link_directory(&real, &config.paths.db_dir);
+
+    let error = operations::task_plan(&config, "S-1-5-21-123", Utc::now()).unwrap_err();
+    assert_eq!(error.code, "DATABASE_PATH_REDIRECTED");
+    let failure = Err(ai_daily_report::ReportError::new(
+        "MODEL_TIMEOUT",
+        "原始失败",
+    ));
+    operations::append_scheduled_log(&config, "daily", 1, Some(&run_id), None, &failure).unwrap();
+    let events = log_events(&config.paths.log_dir.join("personal"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["error_code"], "MODEL_TIMEOUT");
+    assert_eq!(events[0]["phase"], "unknown");
+    assert_eq!(fs::read(target).unwrap(), original);
+    assert_eq!(fs::read_dir(real).unwrap().count(), 1);
 }
 
 #[test]

@@ -269,6 +269,10 @@ fn hold(mut input: impl BufRead, mut output: impl Write, target_sha256: &str) ->
     }
 }
 
+#[cfg(all(test, any(windows, unix)))]
+#[path = "../../tests/support/redirect.rs"]
+mod redirect;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,20 +604,7 @@ mod tests {
         let real = fixture.root.path().join("real");
         let link = fixture.root.path().join("link");
         fs::create_dir(&real).unwrap();
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let result = std::process::Command::new("cmd")
-                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-                .args(["/D", "/C", "mklink", "/J"])
-                .arg(&link)
-                .arg(&real)
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "isolated junction creation failed");
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        redirect::link_directory(&real, &link);
 
         fixture.config.paths.reports_dir = link.join("absent");
         assert_eq!(
