@@ -98,6 +98,41 @@ fn csv_dependencies_are_charged_once_across_interleaved_units_and_headers() {
 }
 
 #[test]
+fn csv_unit_rows_share_one_charge_and_stay_with_the_last_matching_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("section.csv");
+    let input = "项目,金额\n金额单位,万元\n币种,人民币\n\n\"项目\",\"金额\"\n甲,100";
+    std::fs::write(&path, input).unwrap();
+    let expected =
+        "row 1: 金额单位 | 万元\nrow 2: 币种 | 人民币\nheader: 项目 | 金额\nrow 5: 甲 | 100";
+    let cap = expected.chars().count();
+    for budget in [cap - 1, cap, 4096] {
+        let parsed = parse_light_text(&path, ".csv", &profile(4096, budget), 4096).unwrap();
+        parsed.evidence_audit.validate(&parsed.content).unwrap();
+        if budget < cap {
+            assert!(parsed.content.is_empty());
+            assert!(parsed.truncated);
+            continue;
+        }
+        let units = parsed.evidence_audit.content_units.unwrap();
+        if budget == cap {
+            assert_eq!(parsed.content, expected);
+            assert!(parsed.truncated);
+            assert_eq!(
+                units.iter().map(|u| u.ranges[0].start).collect::<Vec<_>>(),
+                [2, 3, 5, 6]
+            );
+        } else {
+            assert!(!parsed.truncated);
+            assert_eq!(units[1].kind, ContentUnitKind::Placeholder);
+            assert_eq!(units[1].ranges[0].start, 1);
+            assert_eq!(units[5].kind, ContentUnitKind::TableHeader);
+            assert_eq!(units[5].ranges[0].start, 5);
+        }
+    }
+}
+
+#[test]
 fn csv_blank_rows_do_not_detach_units_or_supply_facts_under_a_tight_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("amounts.csv");

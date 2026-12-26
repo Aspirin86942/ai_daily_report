@@ -19,6 +19,7 @@ struct Record {
     text: Range<usize>,
     kind: ContentUnitKind,
     slot: usize,
+    cost: u64,
     header: Option<usize>,
     units: Option<usize>,
     priority: u8,
@@ -165,209 +166,237 @@ pub(super) fn audited_csv(
         builder.read(csv_range(0, rows.len()));
     }
 
-    let mut records: Vec<Record> = Vec::with_capacity(rows.len());
-    let mut costs = vec![0; rows.len()];
-    let field_bytes: usize = cells.iter().map(|field| field.len()).sum();
-    let mut body = String::with_capacity(field_bytes + rows.len() * 12);
-    let mut header: Option<usize> = None;
-    let mut columns = Vec::new();
-    let mut units = None;
-    let mut after_fact = false;
-    for (index, range) in rows.iter().enumerate() {
-        check_time(deadline)?;
-        let row = &cells[range.clone()];
-        let mut fields = row.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
-        let label = fields.next().unwrap_or_default();
-        let unit = is_unit_row(label, fields);
-        let is_header = !unit && (columns.is_empty() || section_header(row, &columns));
-        if is_header {
-            columns.clear();
-            columns.extend(row.iter().map(|cell| column_label(cell)));
-        }
-        let kind = if label.is_empty() {
-            ContentUnitKind::Placeholder
-        } else if unit {
-            ContentUnitKind::Unit
-        } else if is_header {
-            if let Some(previous) = header.replace(index) {
-                let between = &records[previous + 1..];
-                // 前面的重复列名仍保留原文与行号，但不再随每条数据重复传递。
-                // 比较解析后的单元格，避免把分隔符不同的多层表头误合并。
-                if (between.is_empty()
-                    || between
-                        .iter()
-                        .any(|r| r.kind == ContentUnitKind::Placeholder))
-                    && !between.iter().any(|r| r.kind.is_usable())
-                    && &cells[rows[previous].clone()] == row
-                {
-                    records[previous].kind = ContentUnitKind::Placeholder;
-                }
-            }
-            ContentUnitKind::TableHeader
-        } else if is_total_row(label) {
-            ContentUnitKind::Total
-        } else {
-            ContentUnitKind::TableRow
-        };
-        if kind != ContentUnitKind::Placeholder {
-            if after_fact && !kind.is_usable() {
-                units = None;
-            }
-            after_fact = kind.is_usable();
-        }
-        let slot = if kind == ContentUnitKind::Unit {
-            *units.get_or_insert(index)
-        } else {
-            index
-        };
-        if index > 0 {
-            body.push('\n');
-        }
-        let start = body.len();
-        if is_header {
-            body.push_str("header: ");
-        } else {
-            write!(body, "row {index}: ").unwrap();
-        }
-        for (i, cell) in row.iter().enumerate() {
-            if i != 0 {
-                body.push_str(" | ");
-            }
-            body.push_str(cell.trim());
-        }
-        body.truncate(body.trim_end().len());
-        let text = &body[start..];
-        costs[slot] += text.chars().count() as u64 + 1;
-        records.push(Record {
-            text: start..body.len(),
-            kind,
-            slot,
-            header,
-            units,
-            priority: match kind {
-                ContentUnitKind::Total => 0,
-                ContentUnitKind::TableRow if is_attention_fact(text) => 1,
-                _ => 3,
-            },
-        });
-    }
-    // CSV packs selected rows into the output unit limit after selection.
-    let mut selection = Selection::new(records.len(), max_chars.saturating_add(1), usize::MAX);
-    if !selection.keep(0..records.len(), |i| costs[i]) {
-        let mut order: Vec<_> = (0..records.len())
-            .filter(|&i| records[i].kind.is_usable())
-            .collect();
-        if let Some(&last) = order.last() {
-            records[last].priority = records[last].priority.min(2);
-        }
-        order.sort_by_key(|&i| records[i].priority);
-        let blanks =
-            (0..records.len()).filter(|&i| records[i].kind == ContentUnitKind::Placeholder);
-        for i in order.into_iter().chain(blanks) {
-            check_time(deadline)?;
-            let row = &records[i];
-            let context = row.header.into_iter().chain(row.units);
-            if row.kind != ContentUnitKind::Placeholder
-                || context.clone().all(|i| selection.kept[i])
-            {
-                selection.keep(context.chain([i]), |i| costs[i]);
-            }
-        }
-    }
-
+    let mut preview = CsvPreview::from_rows((cells, rows), deadline)?;
+    let selection = preview.select(max_chars, deadline)?;
     let meta = preview_metadata("CSV preview", raw.source, raw.truncated);
     let include_meta = (meta.chars().count() as u64) < selection.remaining;
     if include_meta {
         builder.push(&meta, ContentUnitKind::Heading, vec![]);
     }
-    let mut kept: Vec<_> = (0..records.len())
-        .filter(|&i| selection.kept[records[i].slot])
-        .collect();
-    if kept.len() + usize::from(include_meta) > MAX_CONTENT_UNITS {
-        kept.retain(|&i| records[i].kind != ContentUnitKind::Placeholder);
-    }
-    let omitted = kept.len() != records.len();
-    write_records(&mut builder, &body, &records, &kept, include_meta);
+    let omitted = preview.write(&mut builder, &selection, include_meta);
     let (content, audit, bounded) = builder.finish();
     Ok((content, raw.truncated || omitted || bounded, None, audit))
 }
 
-fn write_records(
-    builder: &mut AuditTextBuilder,
-    body: &str,
-    records: &[Record],
-    kept: &[usize],
-    include_meta: bool,
-) {
-    // Short CSVs retain one unit per record. Large ones may pack complete data records,
-    // with their original row numbers and exact (possibly disjoint) source ranges.
-    let structural = |i: usize| !records[i].kind.is_usable();
-    let available = MAX_CONTENT_UNITS - usize::from(include_meta);
-    let last_fact = kept.iter().rfind(|&&i| !structural(i)).copied();
-    let mut single: Vec<_> = kept
-        .iter()
-        .map(|&i| structural(i) || records[i].priority < 3 || Some(i) == last_fact)
-        .collect();
-    // Reserve a unit per important fact, plus at least one for each intervening
-    // run of ordinary rows. If this itself exceeds the limit, only headers and
-    // units must be singletons. Every data record still carries its own number.
-    let mut pack = 1;
-    if kept.len() > available {
-        for protect_signals in [true, false] {
-            if !protect_signals {
-                single = kept.iter().map(|&i| structural(i)).collect();
+// 记录中的字节范围只对应这份正文，选择与输出必须使用同一组记录。
+struct CsvPreview {
+    body: String,
+    records: Vec<Record>,
+}
+
+impl CsvPreview {
+    fn from_rows(
+        (cells, rows): CsvRows<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<Self, LightTextError> {
+        let mut records: Vec<Record> = Vec::with_capacity(rows.len());
+        let field_bytes: usize = cells.iter().map(|field| field.len()).sum();
+        let mut body = String::with_capacity(field_bytes + rows.len() * 12);
+        let mut header: Option<usize> = None;
+        let mut columns = Vec::new();
+        let mut units = None;
+        let mut after_fact = false;
+        for (index, range) in rows.iter().enumerate() {
+            check_time(deadline)?;
+            let row = &cells[range.clone()];
+            let mut fields = row.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+            let label = fields.next().unwrap_or_default();
+            let unit = is_unit_row(label, fields);
+            let is_header = !unit && (columns.is_empty() || section_header(row, &columns));
+            if is_header {
+                columns.clear();
+                columns.extend(row.iter().map(|cell| column_label(cell)));
             }
-            let singles = single.iter().filter(|&&s| s).count();
-            let runs = single.chunk_by(|a, b| a == b).filter(|run| !run[0]).count();
-            let normal = kept.len() - singles;
-            pack = normal
-                .div_ceil(available.saturating_sub(singles + runs).max(1))
-                .max(1);
-            if singles + runs <= available {
-                break;
+            let kind = if label.is_empty() {
+                ContentUnitKind::Placeholder
+            } else if unit {
+                ContentUnitKind::Unit
+            } else if is_header {
+                let repeated = header.replace(index).filter(|&previous| {
+                    let between = &records[previous + 1..];
+                    // 前面的重复列名仍保留原文与行号，但不再随每条数据重复传递。
+                    // 比较解析后的单元格，避免把分隔符不同的多层表头误合并。
+                    (between.is_empty()
+                        || between
+                            .iter()
+                            .any(|r| r.kind == ContentUnitKind::Placeholder))
+                        && !between.iter().any(|r| r.kind.is_usable())
+                        && &cells[rows[previous].clone()] == row
+                });
+                if let Some(previous) = repeated {
+                    records[previous].kind = ContentUnitKind::Placeholder;
+                }
+                ContentUnitKind::TableHeader
+            } else if is_total_row(label) {
+                ContentUnitKind::Total
+            } else {
+                ContentUnitKind::TableRow
+            };
+            if kind != ContentUnitKind::Placeholder {
+                if after_fact && !kind.is_usable() {
+                    units = None;
+                }
+                after_fact = kind.is_usable();
+            }
+            let slot = if kind == ContentUnitKind::Unit {
+                *units.get_or_insert(index)
+            } else {
+                index
+            };
+            if index > 0 {
+                body.push('\n');
+            }
+            let start = body.len();
+            if is_header {
+                body.push_str("header: ");
+            } else {
+                write!(body, "row {index}: ").unwrap();
+            }
+            for (i, cell) in row.iter().enumerate() {
+                if i != 0 {
+                    body.push_str(" | ");
+                }
+                body.push_str(cell.trim());
+            }
+            body.truncate(body.trim_end().len());
+            let text = &body[start..];
+            records.push(Record {
+                cost: 0,
+                text: start..body.len(),
+                kind,
+                slot,
+                header,
+                units,
+                priority: match kind {
+                    ContentUnitKind::Total => 0,
+                    ContentUnitKind::TableRow if is_attention_fact(text) => 1,
+                    _ => 3,
+                },
+            });
+            // 同一组单位行共享首行的预算和选中状态，保留每条原始记录的位置。
+            records[slot].cost += text.chars().count() as u64 + 1;
+        }
+        Ok(Self { body, records })
+    }
+
+    fn select(
+        &mut self,
+        max_chars: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Selection, LightTextError> {
+        let records = &mut self.records;
+        // CSV packs selected rows into the output unit limit after selection.
+        let mut selection = Selection::new(records.len(), max_chars.saturating_add(1), usize::MAX);
+        if !selection.keep(0..records.len(), |i| records[i].cost) {
+            let mut order: Vec<_> = (0..records.len())
+                .filter(|&i| records[i].kind.is_usable())
+                .collect();
+            if let Some(&last) = order.last() {
+                records[last].priority = records[last].priority.min(2);
+            }
+            order.sort_by_key(|&i| records[i].priority);
+            let blanks =
+                (0..records.len()).filter(|&i| records[i].kind == ContentUnitKind::Placeholder);
+            for i in order.into_iter().chain(blanks) {
+                check_time(deadline)?;
+                let row = &records[i];
+                let context = row.header.into_iter().chain(row.units);
+                if row.kind != ContentUnitKind::Placeholder
+                    || context.clone().all(|i| selection.kept[i])
+                {
+                    selection.keep(context.chain([i]), |i| records[i].cost);
+                }
             }
         }
+
+        Ok(selection)
     }
-    let mut cursor = 0;
-    while cursor < kept.len() {
-        let first = kept[cursor];
-        let mut end = cursor + 1;
-        let mut ranges = vec![csv_range(first, first + 1)];
-        if !single[cursor] {
-            while end < kept.len() && end - cursor < pack && !single[end] {
-                let next = kept[end];
-                if next == kept[end - 1] + 1 {
-                    ranges.last_mut().unwrap().end = next as u64 + 2;
-                } else if ranges.len() < MAX_RANGES_PER_UNIT {
-                    ranges.push(csv_range(next, next + 1));
-                } else {
+
+    fn write(
+        &self,
+        builder: &mut AuditTextBuilder,
+        selection: &Selection,
+        include_meta: bool,
+    ) -> bool {
+        let Self { body, records } = self;
+        let mut kept: Vec<_> = (0..records.len())
+            .filter(|&i| selection.kept[records[i].slot])
+            .collect();
+        if kept.len() + usize::from(include_meta) > MAX_CONTENT_UNITS {
+            kept.retain(|&i| records[i].kind != ContentUnitKind::Placeholder);
+        }
+        let omitted = kept.len() != records.len();
+        // Short CSVs retain one unit per record. Large ones may pack complete data records,
+        // with their original row numbers and exact (possibly disjoint) source ranges.
+        let structural = |i: usize| !records[i].kind.is_usable();
+        let available = MAX_CONTENT_UNITS - usize::from(include_meta);
+        let last_fact = kept.iter().rfind(|&&i| !structural(i)).copied();
+        let mut single: Vec<_> = kept
+            .iter()
+            .map(|&i| structural(i) || records[i].priority < 3 || Some(i) == last_fact)
+            .collect();
+        // Reserve a unit per important fact, plus at least one for each intervening
+        // run of ordinary rows. If this itself exceeds the limit, only headers and
+        // units must be singletons. Every data record still carries its own number.
+        let mut pack = 1;
+        if kept.len() > available {
+            for protect_signals in [true, false] {
+                if !protect_signals {
+                    single = kept.iter().map(|&i| structural(i)).collect();
+                }
+                let singles = single.iter().filter(|&&s| s).count();
+                let runs = single.chunk_by(|a, b| a == b).filter(|run| !run[0]).count();
+                let normal = kept.len() - singles;
+                pack = normal
+                    .div_ceil(available.saturating_sub(singles + runs).max(1))
+                    .max(1);
+                if singles + runs <= available {
                     break;
                 }
-                end += 1;
             }
         }
-        let group = &kept[cursor..end];
-        let text = if ranges.len() == 1 {
-            Cow::Borrowed(&body[records[first].text.start..records[kept[end - 1]].text.end])
-        } else {
-            Cow::Owned(
-                group
-                    .iter()
-                    .map(|&i| &body[records[i].text.clone()])
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        };
-        let kind = if group
-            .iter()
-            .all(|&i| records[i].kind == records[first].kind)
-        {
-            records[first].kind
-        } else {
-            ContentUnitKind::TableRow
-        };
-        builder.push(&text, kind, ranges);
-        cursor = end;
+        let mut cursor = 0;
+        while cursor < kept.len() {
+            let first = kept[cursor];
+            let mut end = cursor + 1;
+            let mut ranges = vec![csv_range(first, first + 1)];
+            if !single[cursor] {
+                while end < kept.len() && end - cursor < pack && !single[end] {
+                    let next = kept[end];
+                    if next == kept[end - 1] + 1 {
+                        ranges.last_mut().unwrap().end = next as u64 + 2;
+                    } else if ranges.len() < MAX_RANGES_PER_UNIT {
+                        ranges.push(csv_range(next, next + 1));
+                    } else {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            let group = &kept[cursor..end];
+            let text = if ranges.len() == 1 {
+                Cow::Borrowed(&body[records[first].text.start..records[kept[end - 1]].text.end])
+            } else {
+                Cow::Owned(
+                    group
+                        .iter()
+                        .map(|&i| &body[records[i].text.clone()])
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            };
+            let kind = if group
+                .iter()
+                .all(|&i| records[i].kind == records[first].kind)
+            {
+                records[first].kind
+            } else {
+                ContentUnitKind::TableRow
+            };
+            builder.push(&text, kind, ranges);
+            cursor = end;
+        }
+        omitted
     }
 }
 
