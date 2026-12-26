@@ -2,6 +2,7 @@
 pub mod personal;
 pub mod plan;
 pub mod recovery;
+mod response;
 mod runner;
 pub mod transport;
 

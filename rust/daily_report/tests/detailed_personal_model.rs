@@ -597,6 +597,94 @@ fn disk_peak_holds_response_capacity_during_send_and_charges_only_new_bytes() {
 }
 
 #[test]
+fn failed_responses_keep_usage_evidence_and_the_reserved_audit() {
+    struct Service(u16, &'static [u8]);
+    impl ModelTransport for Service {
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            Ok(HttpResponse {
+                status: self.0,
+                body: self.1.to_vec(),
+            })
+        }
+    }
+    let config = llm();
+    let full = selection(vec![row("a.xlsx", 1, "复核")]);
+    for plan in [
+        prepare_detailed_scan(&config, &context(), &full).unwrap(),
+        bounded_plan(&config, &full),
+    ] {
+        for (status, body, code, tokens) in [
+        (429, br#"{"error":{"type":"insufficient_quota"},"usage":{"total_tokens":7,"request_audit":"forged"}}"#.as_slice(), "MODEL_QUOTA_EXHAUSTED", json!(7)),
+        (200, br#"{"choices":[{"finish_reason":"length"}],"usage":{"total_tokens":8}}"#, "MODEL_OUTPUT_TRUNCATED", json!(8)),
+        (200, br#"{"choices":[{"finish_reason":"stop","message":{"refusal":"no"}}],"usage":{"total_tokens":9}}"#, "MODEL_RESPONSE_INVALID", json!(9)),
+        (200, br#"{"choices":[],"usage":{"total_tokens":10}}"#, "MODEL_RESPONSE_INVALID", json!(10)),
+        (200, br#"{"choices":[],"usage":[{"total_tokens":42}]}"#, "MODEL_RESPONSE_INVALID", Value::Null),
+        (401, b"not-json", "MODEL_AUTH_FAILED", Value::Null),
+        (200, b"\xff", "MODEL_RESPONSE_INVALID", Value::Null),
+    ] {
+        let fixture = QuotaRun::new(&plan);
+        let service = Service(status, body);
+        let error = fixture.runner(&config, &service).execute(&plan).unwrap_err();
+        assert_eq!(error.code, code);
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["status"], "failed");
+        assert_eq!(calls[0]["error_code"], code);
+        assert_eq!(calls[0]["response_sha256"], digest(body));
+        let usage: Value = serde_json::from_str(calls[0]["usage_json"].as_str().unwrap()).unwrap();
+        assert_eq!(usage["total_tokens"], tokens);
+        assert_eq!(usage["request_audit"]["model_plan_version"], plan.version);
+        if tokens.is_null() {
+            assert_eq!(usage.as_object().unwrap().len(), 2);
+            assert!(usage.get("job_id").is_some());
+        }
+    }
+    }
+}
+
+#[test]
+fn historical_wire_numbers_do_not_change_the_usage_decoder_on_replay() {
+    let config = llm();
+    let full = selection(vec![row("a.xlsx", 1, "复核")]);
+    for plan in [
+        prepare_detailed_scan(&config, &context(), &full).unwrap(),
+        bounded_plan(&config, &full),
+    ] {
+        let fixture = QuotaRun::new(&plan);
+        // 历史响应支持冻结的大指数。普通用量 JSON 无法解码整包时仍不采纳其中字段。
+        let body = br#"{"other":1e400,"usage":{"total_tokens":17},"choices":[{"finish_reason":"stop","message":{"content":"{\"items\":[]}"}}]}"#;
+        let replies = Responses {
+            bodies: vec![body.to_vec()],
+            sent: AtomicUsize::new(0),
+        };
+        let runner = fixture.runner(&config, &replies);
+        if plan.version == 7 {
+            assert!(!runner.execute(&plan).unwrap().reused);
+            assert!(runner.execute(&plan).unwrap().reused);
+        } else {
+            assert_eq!(
+                runner.execute(&plan).unwrap_err().code,
+                "MODEL_RESPONSE_INVALID"
+            );
+        }
+        assert_eq!(replies.sent.load(Ordering::Relaxed), 1);
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 1);
+        let usage: Value = serde_json::from_str(calls[0]["usage_json"].as_str().unwrap()).unwrap();
+        assert!(usage.get("total_tokens").is_none());
+        assert_eq!(calls[0]["response_sha256"], digest(body));
+        assert_eq!(
+            calls[0]["status"],
+            if plan.version == 7 {
+                "succeeded"
+            } else {
+                "failed"
+            }
+        );
+    }
+}
+
+#[test]
 fn disk_peak_retries_charge_only_the_response_after_a_recorded_invalid_reply() {
     let mut config = llm();
     config.max_retries = 2;
@@ -744,12 +832,9 @@ fn execute(
     (result, calls.pop().unwrap())
 }
 
-#[test]
-fn compaction_failure_keeps_a_complete_peer_without_dropping_next_steps() {
+fn bounded_plan(config: &Llm, full: &Selection) -> PlannedStep {
     use ai_daily_report::reports::personal::SCAN_TEMPLATE_V7;
-    let config = llm();
-    let full = selection((1..=16).map(|n| row("a.xlsx", n, "合计")).collect());
-    let mut plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let mut plan = prepare_detailed_scan(config, &context(), full).unwrap();
     let ids: Vec<_> = full.materials.iter().map(|m| &m.source.source_id).collect();
     let labels: std::collections::BTreeMap<_, _> = ids
         .iter()
@@ -768,7 +853,16 @@ fn compaction_failure_keeps_a_complete_peer_without_dropping_next_steps() {
     let mut input: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
     input["max_chars"] = json!(1500);
     *content = json!(String::from_utf8(canonical_json(&input).unwrap()).unwrap());
-    plan.validate(&config).unwrap();
+    plan.validate(config).unwrap();
+    plan
+}
+
+#[test]
+fn compaction_failure_keeps_a_complete_peer_without_dropping_next_steps() {
+    let config = llm();
+    let full = selection((1..=16).map(|n| row("a.xlsx", n, "合计")).collect());
+    let plan = bounded_plan(&config, &full);
+    let ids: Vec<_> = full.materials.iter().map(|m| &m.source.source_id).collect();
     let mut long = item(&full.materials[0], "多引用");
     long["source_ids"] = json!(ids);
     let short = item(&full.materials[0], "单引用");

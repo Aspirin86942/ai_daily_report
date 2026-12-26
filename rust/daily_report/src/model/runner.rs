@@ -1,12 +1,12 @@
 use super::{
-    personal::step::{invalid_response, FrozenStep, PersonalOutput},
-    personal::validation,
-    plan::{PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION},
+    personal::step::{FrozenStep, PersonalOutput},
+    plan::{PlannedStep, BOUNDED_PLAN_VERSION},
+    response,
     transport::{HttpResponse, ModelTransport, TransportFailure},
 };
 use crate::{
     config::Llm,
-    infra::json::{canonical_json, digest, read_frozen_report_json},
+    infra::json::{canonical_json, digest},
     snapshots::{ModelSnapshots, SnapshotRef, SnapshotStore},
     store::{CallCompletion, CallReservation, Store},
     ReportError,
@@ -14,7 +14,6 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
-const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 
 #[derive(Debug)]
 pub struct StepResult {
@@ -33,41 +32,6 @@ pub struct ModelRunner<'a> {
     pub started_at: DateTime<Utc>,
     pub started: Instant,
     pub deadline: Instant,
-}
-fn validate_response(frozen: &FrozenStep<'_>, body: &[u8]) -> Result<PersonalOutput, ReportError> {
-    let version = frozen.plan.version;
-    let response = if version == BOUNDED_PLAN_VERSION {
-        serde_json::from_slice(body).map_err(|_| invalid_response())?
-    } else {
-        std::str::from_utf8(body)
-            .map_err(|_| invalid_response())
-            .and_then(|text| read_frozen_report_json(text).map_err(|_| invalid_response()))?
-    };
-    let choices = response["choices"]
-        .as_array()
-        .filter(|c| c.len() == 1)
-        .ok_or_else(invalid_response)?;
-    let choice = &choices[0];
-    if choice["finish_reason"] == "length" {
-        return Err(ReportError::new(
-            "MODEL_OUTPUT_TRUNCATED",
-            "模型输出超过上限",
-        ));
-    }
-    if choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null() {
-        return Err(invalid_response());
-    }
-    // The transport bounds the whole response. Detailed reports apply their combined
-    // byte ceiling to the rendered body and evidence, after decoding the model JSON.
-    let text = choice["message"]["content"]
-        .as_str()
-        .filter(|s| {
-            matches!(version, DETAILED_PLAN_VERSION | BOUNDED_PLAN_VERSION)
-                || s.len() <= MAX_RESPONSE_BYTES
-        })
-        .ok_or_else(invalid_response)?;
-    let content = serde_json::from_str(text).map_err(|_| invalid_response())?;
-    validation::validate_response(frozen, content)
 }
 fn reference(row: &Value, prefix: &str) -> Result<SnapshotRef, ReportError> {
     Ok(SnapshotRef {
@@ -155,7 +119,7 @@ impl ModelRunner<'_> {
                 "成功响应的输入身份不一致",
             ));
         }
-        let output = validate_response(
+        let output = response::saved(
             frozen,
             &self.snapshots.read_bytes(&reference(&row, "response")?)?,
         )?;
@@ -248,15 +212,9 @@ impl ModelRunner<'_> {
                 return Err(error);
             }
         };
-        let output = if (200..300).contains(&response.status) {
-            validate_response(frozen, &response.body)
-        } else {
-            Err(classify_http_error(response.status, &response.body))
-        };
+        let (output, usage) = response::received(frozen, &response);
         completion.response = Some(&saved);
-        completion.usage = serde_json::from_slice::<Value>(&response.body)
-            .ok()
-            .map_or(Value::Null, |response| response["usage"].clone());
+        completion.usage = usage;
         completion.error_code = output.as_ref().err().map(|error| error.code);
         if output.is_ok() {
             completion.status = "succeeded";
@@ -350,66 +308,6 @@ pub fn request_audit(usage: &Value) -> &Value {
         .unwrap_or(&usage["reserved_budget"]["request_audit"])
 }
 
-fn http_error_field(value: Option<&Value>) -> Option<String> {
-    let text = value?
-        .as_str()?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!text.is_empty()).then_some(text)
-}
-
-fn quota_exhausted(code: Option<&str>, kind: Option<&str>, message: Option<&str>) -> bool {
-    let tagged = [code, kind].into_iter().flatten().any(|tag| {
-        matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "insufficient_quota"
-                | "credit_balance_exhausted"
-                | "quota_exceeded"
-                | "billing_hard_limit_reached"
-        )
-    });
-    tagged
-        || message.is_some_and(|message| {
-            let lower = message.to_ascii_lowercase();
-            [
-                "no credits remaining",
-                "credit_balance_exhausted",
-                "insufficient_quota",
-                "insufficient balance",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-        })
-}
-
-fn classify_http_error(status: u16, body: &[u8]) -> ReportError {
-    let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    let field = |key: &str| parsed["error"].get(key).or_else(|| parsed.get(key));
-    let code = http_error_field(field("code"));
-    let kind = http_error_field(parsed["error"].get("type"));
-    let message = http_error_field(field("message"));
-    let classification = match status {
-        429 if quota_exhausted(code.as_deref(), kind.as_deref(), message.as_deref()) => {
-            "MODEL_QUOTA_EXHAUSTED"
-        }
-        401 | 403 => "MODEL_AUTH_FAILED",
-        _ => "MODEL_HTTP_ERROR",
-    };
-    let detail = match (code.or(kind), message) {
-        (Some(tag), Some(message)) if !message.contains(&tag) => format!("{tag}: {message}"),
-        (_, Some(message)) => message,
-        (tag, None) => tag.unwrap_or_default(),
-    };
-    let mut summary = format!("模型服务返回 HTTP {status}");
-    if !detail.is_empty() {
-        summary.push('（');
-        summary.extend(detail.chars().take(160));
-        summary.push('）');
-    }
-    ReportError::new(classification, summary)
-}
-
 /// Keep the validated draft until a separately audited compaction succeeds.
 pub fn generate(
     runner: &ModelRunner<'_>,
@@ -426,38 +324,5 @@ pub fn generate(
     {
         Ok(result) => Ok(result.output),
         Err(error) => frozen.reduce_output(output, cap, error),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::classify_http_error;
-
-    #[test]
-    fn http_errors_classify_quota_auth_and_generic_failures() {
-        let quota = classify_http_error(
-            429,
-            br#"{"error":{"message":"OpenAI: You have no credits remaining.\nAdd credits.","type":"insufficient_quota","code":"credit_balance_exhausted"}}"#,
-        );
-        assert_eq!(quota.code, "MODEL_QUOTA_EXHAUSTED");
-        assert!(!quota.retryable());
-        assert!(quota.message.starts_with("模型服务返回 HTTP 429（"));
-        assert!(quota.message.contains("credit_balance_exhausted"));
-        assert!(!quota.message.contains('\n'));
-
-        let rate_limit = classify_http_error(
-            429,
-            br#"{"error":{"message":"Too many requests","type":"requests","code":"rate_limit_exceeded"}}"#,
-        );
-        assert_eq!(rate_limit.code, "MODEL_HTTP_ERROR");
-        assert!(rate_limit.message.contains("rate_limit_exceeded"));
-
-        let auth = classify_http_error(401, br#"{"error":{"message":"Invalid API key"}}"#);
-        assert_eq!(auth.code, "MODEL_AUTH_FAILED");
-        assert!(auth.message.contains("Invalid API key"));
-
-        let generic = classify_http_error(400, b"{}");
-        assert_eq!(generic.code, "MODEL_HTTP_ERROR");
-        assert_eq!(generic.message, "模型服务返回 HTTP 400");
     }
 }

@@ -127,7 +127,10 @@ impl Store {
                 ReportError::new("MODEL_CALL_STATE_INVALID", "模型调用已结束或不存在")
             })?;
         let old: Value = serde_json::from_str(stored.as_deref().unwrap_or("{}"))?;
-        let mut usage = input.usage.as_object().cloned().unwrap_or_default();
+        let mut usage = match input.usage {
+            Value::Object(fields) => fields,
+            _ => Default::default(),
+        };
         for name in [
             "job_id",
             "request_audit",

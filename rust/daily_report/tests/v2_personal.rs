@@ -170,6 +170,14 @@ fn final_markdown_counts_chinese_emoji_links_and_newlines() {
         let requests = server.join().unwrap();
         assert!(requests[0].0.starts_with("POST /"));
         assert_eq!(outcome.model_calls, requests.len() as u64);
+        let calls = app.store.calls(&outcome.run_id).unwrap();
+        assert_eq!(calls.len(), requests.len());
+        for call in &calls {
+            let usage: Value = serde_json::from_str(call["usage_json"].as_str().unwrap()).unwrap();
+            assert_eq!(usage["prompt_tokens"], 150);
+            assert_eq!(usage["completion_tokens"], 100);
+            assert_eq!(usage["request_audit"]["model_plan_version"], 8);
+        }
         assert!(published_body(&outcome.markdown)
             .contains("金额从 100 元变为 120 元，仍待批准，未生效。"));
         assert!(published_body(&outcome.markdown).chars().count() <= 20_000);
@@ -183,10 +191,7 @@ fn final_markdown_counts_chinese_emoji_links_and_newlines() {
                     .unwrap();
             assert_eq!(compact["draft_chars"], 20_001);
             assert_eq!(compact["max_chars"], 20_000);
-            assert_eq!(
-                app.store.calls(&outcome.run_id).unwrap()[1]["status"],
-                "succeeded"
-            );
+            assert_eq!(calls[1]["status"], "succeeded");
         }
         let saved = saved_report(&app, &outcome.run_id);
         assert_eq!(saved.schema_version, 6);
