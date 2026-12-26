@@ -263,7 +263,12 @@ fn search_index_writes_and_revisions() {
         &["search/storage.rs"],
         |tokens| tokens.strings.iter().any(|sql| writes_indexed_reports(sql)),
     );
-    for marker in ["index_meta", "checked_revision", "source_revision"] {
+    for marker in [
+        "index_meta",
+        "checked_revision",
+        "source_revision",
+        "context_ranges_revision",
+    ] {
         assert_owners(
             marker,
             "daily_report/src/search",

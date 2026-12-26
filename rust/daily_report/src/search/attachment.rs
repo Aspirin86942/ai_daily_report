@@ -91,17 +91,31 @@ fn visible_contexts(
     })
 }
 
+// v5 的上下文只作辅助定位。先逐项核验半开区间，避免倒序范围下溢，
+// 也避免空行合并到相邻行后恰好与已发布的范围文字一致。
+fn validated_ranges(value: &Value) -> Option<Vec<SourceRange>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let ranges = Vec::<SourceRange>::deserialize(value).ok()?;
+    ranges
+        .iter()
+        .all(|r| r.validate().is_ok())
+        .then_some(ranges)
+}
+
+pub(super) fn valid_location(encoded: &str) -> bool {
+    serde_json::from_str::<Value>(encoded)
+        .is_ok_and(|location| validated_ranges(&location["source_ranges"]).is_some())
+}
+
 fn context_literal<'a>(
     context: &RawContext<'_>,
     displayed: &'a str,
     range: Option<&str>,
     linked: bool,
 ) -> Option<(&'a str, Value)> {
-    let ranges = if context.ranges.is_null() {
-        Vec::new()
-    } else {
-        Vec::<SourceRange>::deserialize(context.ranges).ok()?
-    };
+    let ranges = validated_ranges(context.ranges)?;
     if !material::matches_published_ranges(&ranges, range.unwrap_or_default()) {
         return None;
     }

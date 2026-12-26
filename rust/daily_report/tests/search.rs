@@ -141,6 +141,17 @@ impl Fixture {
         ).unwrap();
     }
 
+    fn managed_revision(db: &Connection) -> String {
+        db.query_one(
+            "SELECT d.value||':'||r.value||':'||schema_version
+             FROM report_metadata d, report_metadata r, pragma_schema_version
+             WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
     fn database(&self) -> Connection {
         Connection::open(self.config.paths.db_dir.join("reports.sqlite3")).unwrap()
     }
@@ -844,15 +855,7 @@ fn large_legacy_projection_repairs_v7_without_changing_unrelated_fragments() {
         params![raw, big],
     )
     .unwrap();
-    let revision: String = db
-        .query_one(
-            "SELECT d.value||':'||r.value||':'||schema_version
-         FROM report_metadata d, report_metadata r, pragma_schema_version
-         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let revision = Fixture::managed_revision(&db);
     index
         .execute(
             "UPDATE index_meta SET value=? WHERE key='source_revision'",
@@ -904,9 +907,7 @@ fn checked_revision_is_only_valid_for_the_index_and_source_that_were_checked() {
     let raw = json!({"summary_items":["large-marker"],"extra":"x".repeat(8*1024*1024)}).to_string();
     db.execute("UPDATE daily_reports SET raw_json=?", [&raw])
         .unwrap();
-    let now:String=db.query_one(
-        "SELECT d.value||':'||r.value||':'||schema_version FROM report_metadata d, report_metadata r, pragma_schema_version
-         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",[],|r|r.get(0)).unwrap();
+    let now = Fixture::managed_revision(&db);
     assert_ne!(initial, now);
     for attempt in 0..2 {
         index
@@ -1083,15 +1084,7 @@ fn legacy_writer_refreshing_counts_does_not_certify_a_wrong_report_key() {
         .unwrap();
     db.execute("DELETE FROM daily_reports", []).unwrap();
     Fixture::managed_daily(&db, "2026-10-11", "unchanged");
-    let current: String = db
-        .query_one(
-            "SELECT d.value||':'||r.value||':'||schema_version
-         FROM report_metadata d,report_metadata r,pragma_schema_version
-         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let current = Fixture::managed_revision(&db);
     index.execute("INSERT OR REPLACE INTO index_meta VALUES('indexed_fragments','1'),('source_revision',?)",[current]).unwrap();
     let q = arguments("unchanged");
     assert_eq!(f.execute(&q)["results"][0]["report_date"], "2026-10-11");
@@ -1266,18 +1259,44 @@ fn v7_search_rejects_a_business_database_at_the_index_path_before_compaction() {
 }
 
 #[test]
+fn legacy_v7_without_range_proof_reads_while_another_writer_holds_the_index() {
+    let fixture = Fixture::managed();
+    Fixture::managed_daily(&fixture.database(), "2026-10-01", "已提交记录");
+    fixture.execute(&reindex());
+    let index = fixture.index();
+    index
+        .execute_batch(
+            "DELETE FROM index_meta WHERE key='context_ranges_revision';
+         BEGIN IMMEDIATE;
+         DELETE FROM index_meta WHERE key='source_revision';",
+        )
+        .unwrap();
+    let result = search::execute(&fixture.config, &arguments("已提交记录"));
+    index.execute_batch("ROLLBACK").unwrap();
+    let result = result.unwrap();
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["source_rows_read"], 0);
+    assert!(!fixture.meta().contains_key("context_ranges_revision"));
+    let result = fixture.execute(&arguments("已提交记录"));
+    assert_eq!(result["source_rows_read"], 0);
+    assert_eq!(result["index_rebuilt"], false);
+    assert!(fixture.meta().contains_key("context_ranges_revision"));
+}
+
+#[test]
 fn v7_search_reuses_an_ordinary_read_only_index_in_both_directions() {
     let f = Fixture::managed();
     let db = f.database();
     db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     Fixture::managed_daily(&db, "2026-10-01", "needle");
     f.execute(&reindex());
-    let revision: String = db.query_one(
-        "SELECT d.value||':'||r.value||':'||schema_version FROM report_metadata d, report_metadata r, pragma_schema_version
-         WHERE d.key='search_database_id_v1' AND r.key='search_revision_v1'",[], |r| r.get(0)).unwrap();
+    let revision = Fixture::managed_revision(&db);
     let created = f.meta()["source_revision"].clone();
     f.index()
-        .execute("DELETE FROM index_meta WHERE key='checked_revision'", [])
+        .execute(
+            "DELETE FROM index_meta WHERE key IN ('checked_revision','context_ranges_revision')",
+            [],
+        )
         .unwrap();
     f.index()
         .execute(
@@ -1299,6 +1318,7 @@ fn v7_search_reuses_an_ordinary_read_only_index_in_both_directions() {
     assert!(!f.meta().contains_key("checked_revision"));
     assert_eq!(f.execute(&arguments("needle"))["source_rows_read"], 0);
     assert_eq!(f.meta()["checked_revision"], revision);
+    assert!(f.meta().contains_key("context_ranges_revision"));
 }
 
 #[cfg(windows)]
@@ -2679,9 +2699,41 @@ fn attachment_report(
     )
 }
 
+fn shared_heading_report(
+    heading: &str,
+    first_quote: &str,
+) -> (
+    ai_daily_report::reports::personal::PersonalReport,
+    daily_parsers::contract::SourceRange,
+    daily_parsers::contract::SourceRange,
+) {
+    use ai_daily_report::{reports::personal::DETAILED_SCAN_TEMPLATE, snapshots::digest};
+    let (mut report, first_range) = attachment_report(first_quote);
+    let (mut second_report, mut second_range) = attachment_report("第二份的记录");
+    report.schema_version = 6;
+    report.sources[0].coverage_limits["personal"] =
+        json!({"context":[{"text":heading,"ranges":[first_range]}]});
+    let mut second = second_report.sources.remove(0);
+    let mut refs = second_report.evidence.remove(&second.source_id).unwrap();
+    second.source_id = format!("src_{}", digest(b"second-heading-source"));
+    refs[0].source_id.clone_from(&second.source_id);
+    refs[0].ranges[0].start = 22;
+    refs[0].ranges[0].end = 24;
+    second_range.start = 20;
+    second_range.end = 21;
+    second.coverage_limits["personal"] =
+        json!({"context":[{"text":heading,"ranges":[second_range]}]});
+    report.evidence.insert(second.source_id.clone(), refs);
+    report.sources.push(second);
+    report
+        .render_detailed_output(DETAILED_SCAN_TEMPLATE)
+        .unwrap();
+    (report, first_range, second_range)
+}
+
 #[test]
 fn cli_finds_shared_heading_at_current_source_range_and_only_lends_its_own_text() {
-    use ai_daily_report::{reports::personal::DETAILED_SCAN_TEMPLATE, snapshots::digest};
+    use ai_daily_report::snapshots::digest;
     let fixture = Fixture::new();
     let heading = "双人复核后才可付款";
     let cli = |q: &str, label: &str| {
@@ -2699,26 +2751,7 @@ fn cli_finds_shared_heading_at_current_source_range_and_only_lends_its_own_text(
         "只在首份出现的余行",
         "双人复核后才可付款\n只在首份出现的余行",
     ] {
-        let (mut report, first_range) = attachment_report(first_quote);
-        let (mut second_report, mut second_range) = attachment_report("第二份的记录");
-        report.schema_version = 6;
-        report.sources[0].coverage_limits["personal"] =
-            json!({"context":[{"text":heading,"ranges":[first_range]}]});
-        let mut second = second_report.sources.remove(0);
-        let mut refs = second_report.evidence.remove(&second.source_id).unwrap();
-        second.source_id = format!("src_{}", digest(b"second-heading-source"));
-        refs[0].source_id.clone_from(&second.source_id);
-        refs[0].ranges[0].start = 22;
-        refs[0].ranges[0].end = 24;
-        second_range.start = 20;
-        second_range.end = 21;
-        second.coverage_limits["personal"] =
-            json!({"context":[{"text":heading,"ranges":[second_range]}]});
-        report.evidence.insert(second.source_id.clone(), refs);
-        report.sources.push(second);
-        report
-            .render_detailed_output(DETAILED_SCAN_TEMPLATE)
-            .unwrap();
+        let (mut report, first_range, second_range) = shared_heading_report(heading, first_quote);
         fixture.put("daily", &report.date, json!(report));
         let s1 = cli(heading, "S001");
         assert_eq!(s1["total"], 1);
@@ -2862,20 +2895,30 @@ fn legacy_context_skips_missing_text_without_shifting_invalid_ranges() {
     use ai_daily_report::reports::personal::DETAILED_SCAN_TEMPLATE;
     let fixture = Fixture::new();
     let (mut report, range) = attachment_report("原始数据行");
-    let headings = ["第一个表头", "第二个表头"];
+    let headings = ["缺少范围", "逆序行号", "逆序列号", "重叠坏行", "有效表头"];
+    let contexts: Vec<_> = headings
+        .iter()
+        .map(|text| json!({"text":text,"ranges":[range]}))
+        .collect();
     report.schema_version = 6;
-    report.sources[0].coverage_limits["personal"] = json!({"context":[
-        {"text":headings[0],"ranges":[range]},
-        {"text":headings[1],"ranges":[range]}
-    ]});
+    report.sources[0].coverage_limits["personal"] = json!({"context":contexts});
     report
         .render_detailed_output(DETAILED_SCAN_TEMPLATE)
         .unwrap();
     // 用含上下文标题的已发布附件单独验证 v5 的宽松读取规则。
     report.schema_version = 5;
+    // 坏行与正常行合并后仍能产生相同标题，不能只核对显示文字。
+    let mut inverted = range.clone();
+    inverted.start = 13;
+    inverted.end = 12;
+    let mut columns = range.clone();
+    columns.column_end = Some(1);
     report.sources[0].coverage_limits["personal"] = json!({"context":[
         {"ranges":[]}, {"text":"原始数据行"}, {"text":headings[0],"ranges":"invalid"},
-        {"text":headings[1],"ranges":[range]}
+        {"text":headings[1],"ranges":[{"unit":"sheet_row","start":2,"end":0}]},
+        {"text":headings[2],"ranges":[columns]},
+        {"text":headings[3],"ranges":[range,inverted]},
+        {"text":headings[4],"ranges":[range]}
     ]});
     report.validate().unwrap();
     fixture.put("daily", &report.date, json!(report));
@@ -2883,12 +2926,148 @@ fn legacy_context_skips_missing_text_without_shifting_invalid_ranges() {
         let hits = fixture.execute(&arguments(heading));
         assert_eq!(hits["total"], 1, "{hits}");
         let ranges = &hits["results"][0]["location"]["source_ranges"];
-        if index == 0 {
+        if index + 1 < headings.len() {
             assert!(ranges.is_null(), "{hits}");
         } else {
             assert_eq!(*ranges, json!([range]));
         }
     }
+}
+
+#[test]
+fn legacy_v7_index_rechecks_shared_ranges_before_counting_or_lending_text() {
+    use ai_daily_report::snapshots::digest;
+    let fixture = Fixture::managed();
+    let heading = "旧索引共享标题";
+    let (mut report, _, range) = shared_heading_report(heading, "只在首份出现");
+    report.schema_version = 5;
+    let db = fixture.database();
+    Fixture::managed_daily(&db, &report.date, "");
+    let store = |value: &Value| {
+        let raw = value.to_string();
+        db.execute("UPDATE daily_reports SET raw_json=?", [&raw])
+            .unwrap();
+        digest(raw.as_bytes())
+    };
+    store(&json!(report));
+    let mut query = arguments(heading);
+    query.source = Some("S002".into());
+    let valid = fixture.execute(&query);
+    assert_eq!(valid["total"], 1);
+    let line = valid["results"][0]["location"]["line_start"]
+        .as_i64()
+        .unwrap();
+
+    // 模拟旧程序把空区间和相邻行合并后借用标题，原始哈希和修订号仍匹配。
+    let mut empty = range.clone();
+    empty.end = empty.start;
+    let invalid = json!([range, empty]);
+    report.sources[1].coverage_limits["personal"]["context"][0]["ranges"] = invalid.clone();
+    report.validate().unwrap();
+    let hash = store(&json!(report));
+    let write_bad_location =
+        |index: &Connection| {
+            let count = fixture.meta()["indexed_fragments"].clone();
+            assert_eq!(
+            index.execute(
+                "UPDATE fragments SET location=json_set(location,'$.source_ranges',json(?1))
+                 WHERE json_extract(location,'$.line_start')=?2",
+                params![invalid.to_string(), line],
+            ).unwrap(), 1
+        );
+            index
+                .execute(
+                    "INSERT INTO index_meta VALUES('indexed_fragments',?)",
+                    [count],
+                )
+                .unwrap();
+        };
+    let index = fixture.index();
+    write_bad_location(&index);
+    index
+        .execute("UPDATE indexed_reports SET raw_sha256=?", [hash])
+        .unwrap();
+    index
+        .execute(
+            "UPDATE index_meta SET value=? WHERE key IN ('source_revision','checked_revision')",
+            [Fixture::managed_revision(&db)],
+        )
+        .unwrap();
+    index
+        .execute(
+            "DELETE FROM index_meta WHERE key='context_ranges_revision'",
+            [],
+        )
+        .unwrap();
+    drop(index);
+
+    let path = fixture.config.search_db_path();
+    let before = fs::read(&path).unwrap();
+    let db_files = || fs::read_dir(&fixture.config.paths.db_dir).unwrap().count();
+    let before_count = db_files();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut ro = original.clone();
+    ro.set_readonly(true);
+    fs::set_permissions(&path, ro).unwrap();
+    let isolated = search::execute(&fixture.config, &query);
+    fs::set_permissions(&path, original).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(db_files(), before_count);
+    let isolated = isolated.unwrap();
+    assert_eq!(isolated["total"], 0);
+    assert_eq!(isolated["index_rebuilt"], true);
+    // 回滚日志模式下，另一个读者不阻止 BEGIN IMMEDIATE，却会阻止 COMMIT。
+    let reader = fixture.index();
+    reader
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; SELECT count(*) FROM fragments;")
+        .unwrap();
+    let deferred = search::execute(&fixture.config, &query);
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(deferred.unwrap()["total"], 0);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let repaired = fixture.execute(&query);
+    assert_eq!(repaired["total"], 0);
+    assert_eq!(repaired["index_rebuilt"], true);
+    // 旧程序强制重建会重建表，但不会删除未知元数据。同一源库修订不能复用旧证明。
+    let checked = fixture.meta()["context_ranges_revision"].clone();
+    let index = fixture.index();
+    index
+        .execute_batch("CREATE TABLE rebuilding(x); DROP TABLE rebuilding;")
+        .unwrap();
+    write_bad_location(&index);
+    index
+        .execute(
+            "INSERT OR REPLACE INTO index_meta VALUES('context_ranges_revision',?)",
+            [&checked],
+        )
+        .unwrap();
+    drop(index);
+    assert_eq!(fixture.execute(&query)["index_rebuilt"], true);
+    assert_ne!(fixture.meta()["context_ranges_revision"], checked);
+    // 旧程序增量切库再切回时，表结构和源修订都可能恢复到原值。
+    let index = fixture.index();
+    write_bad_location(&index);
+    drop(index);
+    assert!(!fixture.meta().contains_key("context_ranges_revision"));
+    assert_eq!(fixture.execute(&query)["index_rebuilt"], true);
+    // 同名空触发器不能为新建索引的校验记录提供保护。
+    fixture
+        .index()
+        .execute_batch(
+            "DROP TRIGGER invalidate_context_ranges;
+         CREATE TRIGGER invalidate_context_ranges AFTER DELETE ON index_meta BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    fixture.execute(&reindex());
+    write_bad_location(&fixture.index());
+    assert!(!fixture.meta().contains_key("context_ranges_revision"));
+    assert_eq!(fixture.execute(&query)["index_rebuilt"], true);
+    query.phrase = true;
+    let warm = fixture.execute(&query);
+    assert_eq!(warm["source_rows_read"], 0);
+    assert_eq!(warm["total"], 0);
+    query.source = Some("S001".into());
+    assert_eq!(fixture.execute(&query)["total"], 1);
 }
 
 #[test]

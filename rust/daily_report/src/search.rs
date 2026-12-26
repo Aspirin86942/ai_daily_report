@@ -16,14 +16,16 @@ use crate::{
     config::AppConfig,
     infra::{
         json::digest,
-        sqlite::{check_db_path, commit_or_defer_busy, open_read_only_nolock},
+        sqlite::{
+            check_db_path, commit_or_defer_busy, open_read_only_nolock, open_temporary_index,
+        },
     },
     store::REPORT_TABLES,
     ReportError,
 };
 use rusqlite::{Transaction, TransactionBehavior};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 pub fn execute(
     config: &AppConfig,
@@ -48,55 +50,98 @@ pub fn execute(
     }
     let index_path = config.search_db_path();
     if !args.reindex && index_path.try_exists().map_err(index_error)? {
-        check_db_path(&index_path, SEARCH_INDEX_ERROR)?;
-        let mut index = open_read_only_nolock(&index_path).map_err(index_error)?;
-        index
-            .execute_batch("PRAGMA busy_timeout=30000; PRAGMA mmap_size=134217728")
-            .map_err(index_error)?;
-        let reader = index.transaction().map_err(index_error)?;
-        let cached = match storage::cached_revision(&reader) {
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
-            {
-                None
-            }
-            other => other.map_err(index_error)?,
-        };
-        if let Some((cached, checked)) = cached {
-            let trusted = checked.as_ref() == Some(&cached)
-                && storage::guarded(&reader).map_err(index_error)?;
-            let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
-            let snapshot = reports.transaction().map_err(source_error)?;
-            if (trusted
-                || index_path
-                    .metadata()
-                    .map_err(index_error)?
-                    .permissions()
-                    .readonly())
-                && revision::matches(
-                    &snapshot,
-                    revision::source_revision(&snapshot).as_deref(),
-                    Some(&cached),
-                    checked.as_deref(),
-                )
-                && storage::intact(&reader, false).map_err(index_error)?
-            {
-                drop(snapshot);
-                return query::search(&reader, &args, query, false, 0, !trusted)
-                    .map_err(index_error);
-            }
+        if let Some(result) = query_cached(&index_path, &report_path, args, query)? {
+            return Ok(result);
         }
     }
     let mut index = storage::open_writer(&index_path, &report_path)?;
     let transaction = index
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(index_error)?;
+    update_and_query(transaction, &report_path, args, query, false)
+}
+
+// 旧 v7 可以在读事务中验证。缺少修订或结构不完整时才返回调用方按常规刷新。
+fn query_cached(
+    index_path: &Path,
+    report_path: &Path,
+    args: SearchOptions<'_>,
+    query: &str,
+) -> Result<Option<Value>, ReportError> {
+    check_db_path(index_path, SEARCH_INDEX_ERROR)?;
+    let mut index = open_read_only_nolock(index_path).map_err(index_error)?;
+    index
+        .execute_batch("PRAGMA busy_timeout=30000; PRAGMA mmap_size=134217728")
+        .map_err(index_error)?;
+    let reader = index.transaction().map_err(index_error)?;
+    let cached = match storage::cached_revision(&reader) {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+        {
+            return Ok(None);
+        }
+        other => other.map_err(index_error)?,
+    };
+    let Some((cached, checked)) = cached else {
+        return Ok(None);
+    };
+    let trusted =
+        checked.as_ref() == Some(&cached) && storage::guarded(&reader).map_err(index_error)?;
+    let read_only = || {
+        index_path
+            .metadata()
+            .map(|meta| meta.permissions().readonly())
+            .map_err(index_error)
+    };
+    if !trusted && !read_only()? {
+        return Ok(None);
+    }
+    let mut reports = open_read_only_nolock(report_path).map_err(source_error)?;
+    let snapshot = reports.transaction().map_err(source_error)?;
+    if !revision::matches(
+        &snapshot,
+        revision::source_revision(&snapshot).as_deref(),
+        Some(&cached),
+        checked.as_deref(),
+    ) || !storage::intact(&reader, false).map_err(index_error)?
+    {
+        return Ok(None);
+    }
+    drop(snapshot);
+    let verified = storage::ranges_verified(&reader, trusted.then_some(cached.as_str()))
+        .map_err(index_error)?;
+    if !verified && trusted && !read_only()? {
+        let mut writer = storage::open_index(index_path, report_path)?;
+        if let Some(tx) = storage::try_upgrade(&mut writer).map_err(index_error)? {
+            drop(reader);
+            return update_and_query(tx, report_path, args, query, true).map(Some);
+        };
+    }
+    if verified || storage::valid_locations(&reader).map_err(index_error)? {
+        return query::search(&reader, &args, query, false, 0, !trusted)
+            .map(Some)
+            .map_err(index_error);
+    }
+    // 已确认的坏索引不能再参与排序。只读或写锁繁忙时在私有临时库中重建。
+    drop(reader);
+    let mut temporary = open_temporary_index().map_err(index_error)?;
+    let transaction = temporary.transaction().map_err(index_error)?;
+    update_and_query(transaction, report_path, args, query, false).map(Some)
+}
+
+fn update_and_query(
+    transaction: Transaction<'_>,
+    report_path: &Path,
+    args: SearchOptions<'_>,
+    query: &str,
+    optional_upgrade: bool,
+) -> Result<Value, ReportError> {
     let update = storage::IndexUpdate::begin(&transaction, args.reindex)?;
     let (stored, checked) = update.revisions();
     // Serialize index writers before opening the source. All source reads, including the
     // revision, then see the same committed snapshot (also in WAL mode).
-    check_db_path(&report_path, SEARCH_DB_ERROR)?;
-    let mut reports = open_read_only_nolock(&report_path).map_err(source_error)?;
+    check_db_path(report_path, SEARCH_DB_ERROR)?;
+    let mut reports = open_read_only_nolock(report_path).map_err(source_error)?;
     let snapshot = reports.transaction().map_err(source_error)?;
     let mut revision = revision::source_revision(&snapshot);
     let current =
@@ -122,8 +167,8 @@ pub fn execute(
         )
         .map_err(index_error)?
     };
-    if current {
-        // A legacy index may have other readers. Only the verification metadata is new.
+    if current || optional_upgrade {
+        // 旧索引升级时可能有并行读者。只在确认回滚后交付本次查询，显式重建仍须提交。
         transaction
             .busy_timeout(Duration::ZERO)
             .map_err(index_error)?;

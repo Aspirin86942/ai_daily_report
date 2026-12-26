@@ -1,20 +1,23 @@
 use super::{
-    terms,
+    attachment, terms,
     types::{index_error, source_error, Fragment, IndexSummary, SEARCH_INDEX_ERROR},
 };
 use crate::{
     infra::sqlite::{open_read_write_index, uses_utf8},
     ReportError,
 };
-use rusqlite::{params, Connection, OptionalExtension, Statement, Transaction};
+use rusqlite::{
+    params, Connection, ErrorCode, OptionalExtension, Statement, Transaction, TransactionBehavior,
+};
 use std::{collections::BTreeMap, path::Path, sync::LazyLock, time::Duration};
 
 const INDEX_VERSION: &str = "7";
 const SOURCE_REVISION: &str = "source_revision";
 const CHECKED_REVISION: &str = "checked_revision";
+const CONTEXT_RANGES_REVISION: &str = "context_ranges_revision";
 const SCHEMA_VERSION: &str = "schema_version";
 
-pub(super) fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
+pub(super) fn open_index(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
     let index = open_read_write_index(path, SEARCH_INDEX_ERROR, index_error)?;
     let identity = |file| {
         daily_parsers::discovery::file_identity_sha256(&file)
@@ -24,6 +27,31 @@ pub(super) fn open_writer(path: &Path, reports: &Path) -> Result<Connection, Rep
     if identity(std::fs::File::open(path).map_err(index_error)?)? == source {
         return Err(index_error("检索索引与报告库指向同一文件"));
     }
+    Ok(index)
+}
+
+// 旧索引只缺范围校验时，已有的读事务可直接回答查询。不能为了缓存校验结果等待写锁。
+pub(super) fn try_upgrade(index: &mut Connection) -> rusqlite::Result<Option<Transaction<'_>>> {
+    if index.is_readonly("main")? {
+        return Ok(None);
+    }
+    index.busy_timeout(Duration::ZERO)?;
+    match index.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => Ok(Some(tx)),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::ReadOnly)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn open_writer(path: &Path, reports: &Path) -> Result<Connection, ReportError> {
+    let index = open_index(path, reports)?;
     index
         .busy_timeout(Duration::from_secs(30))
         .map_err(index_error)?;
@@ -56,6 +84,39 @@ pub(super) fn cached_revision(
         .optional()
 }
 
+// 旧程序重建派生表会更新索引的 schema_version，却保留未知元数据和源库修订号。
+fn range_revision(index: &Connection, revision: Option<&str>) -> rusqlite::Result<Option<String>> {
+    revision
+        .map(|source| {
+            index.query_one("PRAGMA main.schema_version", [], |row| {
+                Ok(format!("{source}:{}", row.get::<_, i64>(0)?))
+            })
+        })
+        .transpose()
+}
+
+// 旧 v7 可能在借用共享标题时写入无效区间，正文和原句均会误命中。
+// 缺少同修订的校验记录时，在计数和排序之前检查，不能只修改结果页。
+pub(super) fn ranges_verified(index: &Connection, trusted: Option<&str>) -> rusqlite::Result<bool> {
+    let Some(proof) = range_revision(index, trusted)? else {
+        return Ok(false);
+    };
+    index
+        .prepare("SELECT 1 FROM index_meta WHERE key=? AND value=?")?
+        .exists([CONTEXT_RANGES_REVISION, &proof])
+}
+
+pub(super) fn valid_locations(index: &Connection) -> rusqlite::Result<bool> {
+    let mut select = index.prepare("SELECT location FROM fragments WHERE location IS NOT NULL")?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        if !attachment::valid_location(row.get_ref(0)?.as_str()?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn index_metadata(index: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
     let mut stmt = index.prepare("SELECT key, value FROM index_meta")?;
     let rows = stmt.query_map([], |row| row.try_into())?;
@@ -77,9 +138,12 @@ impl<'a> IndexUpdate<'a> {
         let guarded = guarded(index).map_err(index_error)?;
         let verify_legacy =
             !guarded || metadata.get(SOURCE_REVISION) != metadata.get(CHECKED_REVISION);
+        let trusted = metadata.get(SOURCE_REVISION).filter(|_| !verify_legacy);
         let force = reindex
             || metadata.get(SCHEMA_VERSION).map(String::as_str) != Some(INDEX_VERSION)
-            || !intact(index, verify_legacy).map_err(index_error)?;
+            || !intact(index, verify_legacy).map_err(index_error)?
+            || !(ranges_verified(index, trusted.map(String::as_str)).map_err(index_error)?
+                || valid_locations(index).map_err(index_error)?);
         let restore_guards = force || !guarded;
         if restore_guards {
             remove_guards(index).map_err(index_error)?;
@@ -159,7 +223,31 @@ impl<'a> IndexUpdate<'a> {
         if self.restore_guards {
             guard_changes(self.index).map_err(index_error)?;
         }
-        for key in [SOURCE_REVISION, CHECKED_REVISION] {
+        // 旧版增量同步也会先使片段计数失效。沿用这一步清除范围校验，
+        // 不改 v7 的九个保护触发器，回滚旧程序后仍能识别并共用索引。
+        let guard = format!(
+            "CREATE TRIGGER invalidate_context_ranges
+             AFTER DELETE ON index_meta WHEN OLD.key='indexed_fragments'
+             BEGIN DELETE FROM index_meta WHERE key='{CONTEXT_RANGES_REVISION}'; END"
+        );
+        if !self
+            .index
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND sql=?")
+            .map_err(index_error)?
+            .exists([&guard])
+            .map_err(index_error)?
+        {
+            self.index
+                .execute_batch("DROP TRIGGER IF EXISTS invalidate_context_ranges")
+                .map_err(index_error)?;
+            self.index.execute_batch(&guard).map_err(index_error)?;
+        }
+        let ranges = range_revision(self.index, revision).map_err(index_error)?;
+        for (key, revision) in [
+            (SOURCE_REVISION, revision),
+            (CHECKED_REVISION, revision),
+            (CONTEXT_RANGES_REVISION, ranges.as_deref()),
+        ] {
             if self.metadata.get(key).map(String::as_str) != revision {
                 match revision {
                     Some(value) => self.index.execute(

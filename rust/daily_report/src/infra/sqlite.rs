@@ -52,6 +52,11 @@ pub fn open_read_only_nolock(path: &Path) -> rusqlite::Result<Connection> {
     )
 }
 
+/// SQLite 空文件名创建连接私有的临时数据库，可按需使用临时存储，关闭时删除。
+pub(crate) fn open_temporary_index() -> rusqlite::Result<Connection> {
+    Connection::open("")
+}
+
 pub(crate) fn open_read_write_index(
     path: &Path,
     redirect_code: &'static str,
