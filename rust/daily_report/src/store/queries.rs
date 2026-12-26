@@ -618,8 +618,9 @@ pub(crate) fn all_metadata(conn: &Connection) -> Result<BTreeMap<String, String>
 pub(crate) fn open_job_call_run_ids(
     conn: &Connection,
     oldest_open_job: i64,
-    retained_calls_json: &str,
-) -> Result<Vec<String>, ReportError> {
+    retained_calls: &BTreeSet<i64>,
+) -> Result<BTreeSet<String>, ReportError> {
+    let retained_calls_json = serde_json::to_string(retained_calls)?;
     let mut statement = conn.prepare(
         "SELECT run_id FROM report_model_calls
          WHERE call_id>?1 OR call_id IN (SELECT value FROM json_each(?2))
@@ -631,7 +632,7 @@ pub(crate) fn open_job_call_run_ids(
     let rows = statement.query_map(params![oldest_open_job, retained_calls_json], |row| {
         row.get::<_, String>(0)
     })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    rows.collect::<Result<BTreeSet<_>, _>>().map_err(Into::into)
 }
 
 pub(super) fn delete_run_preserving_check(

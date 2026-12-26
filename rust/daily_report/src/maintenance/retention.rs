@@ -12,7 +12,7 @@ use crate::{
             all_metadata, clear_run_snapshot_and_calls, current_referenced_run_ids,
             is_personal_run_meta, open_job_call_run_ids, retention_runs,
         },
-        RunStatus, Store,
+        RunRecord, RunStatus, Store,
     },
     types::{parse_snapshot_filename, RunPhase},
     ReportError,
@@ -49,47 +49,55 @@ struct Candidate {
     files: Vec<(PathBuf, u64, String)>,
     delete_run: bool,
 }
-fn ids(value: &Value, key: &str, into: &mut BTreeSet<String>) {
+
+fn collect_run_ids(value: &Value, into: &mut BTreeSet<String>) {
     match value {
         Value::Object(map) => {
-            for (k, v) in map {
-                if k == key {
-                    if let Some(id) = v.as_str() {
-                        into.insert(id.into());
-                    }
-                }
-                ids(v, key, into);
+            if let Some(id) = map.get("run_id").and_then(Value::as_str) {
+                into.insert(id.to_owned());
+            }
+            for child in map.values() {
+                collect_run_ids(child, into);
             }
         }
         Value::Array(items) => {
-            for item in items {
-                ids(item, key, into)
+            for child in items {
+                collect_run_ids(child, into);
             }
         }
         _ => {}
     }
 }
-fn collect_protected_runs(
+
+fn protect_snapshot_links(
     snapshots: &SnapshotStore,
+    run: &RunRecord,
+    protected: &mut BTreeSet<String>,
+) {
+    let (Some(path), Some(sha256)) = (&run.snapshot_path, &run.snapshot_sha256) else {
+        return;
+    };
+    let reference = SnapshotRef {
+        path: path.clone(),
+        sha256: sha256.clone(),
+    };
+    let Ok(input) = snapshots.read(&reference) else {
+        // Without a readable input the owner and its generation must be kept.
+        protected.insert(run.run_id.clone());
+        return;
+    };
+    // Other run_id fields may just describe the input itself.
+    for field in ["recovery_inputs", "reused_calls", "prior_calls"] {
+        if let Some(value) = input.get(field) {
+            collect_run_ids(value, protected);
+        }
+    }
+}
+
+fn retained_job_runs(
     conn: &rusqlite::Connection,
-    runs: &[crate::store::RunRecord],
     metadata: &BTreeMap<String, String>,
 ) -> Result<BTreeSet<String>, ReportError> {
-    let mut protected: BTreeSet<_> = runs
-        .iter()
-        .filter(|r| {
-            matches!(r.status, RunStatus::Running)
-                || r.regeneration_reason
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("coverage_candidate:"))
-                || matches!(
-                    r.phase,
-                    RunPhase::Prepared | RunPhase::Generating | RunPhase::DbCommitted
-                ) && !matches!(r.status, RunStatus::Succeeded)
-                    && r.error_code.as_deref() != Some("RUN_SUPERSEDED")
-        })
-        .map(|r| r.run_id.clone())
-        .collect();
     let mut retained_calls = BTreeSet::new();
     let mut oldest_open_job = i64::MAX;
     for (key, text) in metadata {
@@ -112,43 +120,47 @@ fn collect_protected_runs(
             }
         }
     }
-    protected.extend(open_job_call_run_ids(
-        conn,
-        oldest_open_job,
-        &serde_json::to_string(&retained_calls)?,
-    )?);
-    // Cross-generation references remain readable while their owner still has an input snapshot.
+    open_job_call_run_ids(conn, oldest_open_job, &retained_calls)
+}
+
+// Historical protection applies to every run kind, including coverage candidates.
+fn protected_by_run_state(run: &RunRecord) -> bool {
+    run.status == RunStatus::Running
+        || run
+            .regeneration_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("coverage_candidate:"))
+        || matches!(
+            run.phase,
+            RunPhase::Prepared | RunPhase::Generating | RunPhase::DbCommitted
+        ) && run.status != RunStatus::Succeeded
+            && run.error_code.as_deref() != Some("RUN_SUPERSEDED")
+}
+
+fn collect_protected_runs(
+    snapshots: &SnapshotStore,
+    conn: &rusqlite::Connection,
+    runs: &[RunRecord],
+    metadata: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, ReportError> {
+    let mut protected = retained_job_runs(conn, metadata)?;
     for run in runs {
-        if is_personal_run_meta(metadata, &run.run_id) {
-            continue;
+        if protected_by_run_state(run) {
+            protected.insert(run.run_id.clone());
         }
-        if let (Some(path), Some(sha)) = (&run.snapshot_path, &run.snapshot_sha256) {
-            let reference = SnapshotRef {
-                path: path.clone(),
-                sha256: sha.clone(),
-            };
-            match snapshots.read(&reference) {
-                Ok(value) => {
-                    for field in ["recovery_inputs", "reused_calls", "prior_calls"] {
-                        if let Some(value) = value.get(field) {
-                            ids(value, "run_id", &mut protected);
-                        }
-                    }
-                }
-                Err(_) => {
-                    protected.insert(run.run_id.clone());
-                }
-            }
+        if !is_personal_run_meta(metadata, &run.run_id) {
+            protect_snapshot_links(snapshots, run, &mut protected);
         }
     }
+    // A later snapshot can refer back to any earlier run. Expand generations only after scanning all links.
     let generations: BTreeSet<_> = runs
         .iter()
         .filter(|r| protected.contains(&r.run_id))
-        .map(|r| r.generation_id.clone())
+        .map(|r| r.generation_id.as_str())
         .collect();
     protected.extend(
         runs.iter()
-            .filter(|r| generations.contains(&r.generation_id))
+            .filter(|r| generations.contains(r.generation_id.as_str()))
             .map(|r| r.run_id.clone()),
     );
     Ok(protected)
@@ -156,7 +168,7 @@ fn collect_protected_runs(
 
 fn collect_candidates(
     inputs: &RetentionInputs<'_>,
-    runs: Vec<crate::store::RunRecord>,
+    runs: Vec<RunRecord>,
     current: &BTreeSet<String>,
     protected: &BTreeSet<String>,
     metadata: &BTreeMap<String, String>,
