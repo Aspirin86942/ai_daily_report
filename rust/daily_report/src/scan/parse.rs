@@ -14,7 +14,7 @@ use daily_parsers::{
     },
     discovery::{ArchivedPathFilter, DiscoveredFileOut},
     office::{self, OfficeRoute},
-    pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfSourceGuard},
+    pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfResponse, PdfSourceGuard},
     settings::{
         DiagnosticStage, ErrorCode, ExecutionProfile, NormalizedScannerSettings,
         OfficeParseProfile, ParseStatus,
@@ -596,13 +596,24 @@ fn parse_pdf(
             );
         }
     };
+    let (outcome, scan) = interpret_pdf_response(file, wire, response, requests);
+    (outcome, Some(scan))
+}
+
+/// 客户端已经校验协议和请求身份。这里仅把返回内容转换为扫描结果和配额记录。
+pub(super) fn interpret_pdf_response(
+    file: &Candidate,
+    wire: InspectAndExtract,
+    response: PdfResponse,
+    requests: u64,
+) -> (Outcome, PdfScan) {
+    let extract = wire.extract;
     let negative = response.negative_kind();
-    let ocr = wire.ocr_pages().is_some();
     let scan = PdfScan {
         extraction_slot: extract
             && response.classification.status == ClassifyStatus::TextInParseWindow,
         classification: response.classification,
-        charged_pages: window.max_pages,
+        charged_pages: wire.inspect_max_pages,
         requests,
         document_opens: u64::from(response.native_document_opens),
         page_reads: response.native_page_reads,
@@ -618,37 +629,30 @@ fn parse_pdf(
         })
     };
     let body = |result| Outcome::content(result, !extract);
-    let outcome = if ocr {
-        match response.extraction {
+    // 只有原生检查会产生负缓存或只检查未提取的结果。两种提取共用响应与错误解释。
+    let outcome = match (wire.ocr_pages(), negative) {
+        (None, Some(kind)) => Outcome::Negative(kind),
+        (None, None) if scan.classification.status != ClassifyStatus::TextInParseWindow => {
+            classify_error(diagnostic())
+        }
+        (None, None) if !extract => body(ParseResult {
+            file_path: file.file.path.clone(),
+            file_type: file.file.extension.clone(),
+            content: String::new(),
+            evidence_audit: Some(Default::default()),
+            parser_backend: PDF,
+            worker_lane: PDF.lane(),
+            truncated: false,
+            duration_ms: 0,
+            observed_source_version: wire.parse.expected_source_version,
+        }),
+        _ => match response.extraction {
             Some(Ok(result)) => body(result),
             Some(Err(error)) => classify_error(error),
             None => classify_error(diagnostic()),
-        }
-    } else {
-        match negative {
-            Some(kind) => Outcome::Negative(kind),
-            None if scan.classification.status != ClassifyStatus::TextInParseWindow => {
-                classify_error(diagnostic())
-            }
-            None if !extract => body(ParseResult {
-                file_path: file.file.path.clone(),
-                file_type: file.file.extension.clone(),
-                content: String::new(),
-                evidence_audit: Some(Default::default()),
-                parser_backend: PDF,
-                worker_lane: PDF.lane(),
-                truncated: false,
-                duration_ms: 0,
-                observed_source_version: wire.parse.expected_source_version,
-            }),
-            None => match response.extraction {
-                Some(Ok(result)) => body(result),
-                Some(Err(error)) => classify_error(error),
-                None => classify_error(diagnostic()),
-            },
-        }
+        },
     };
-    (outcome, Some(scan))
+    (outcome, scan)
 }
 
 pub(super) fn verify_source(

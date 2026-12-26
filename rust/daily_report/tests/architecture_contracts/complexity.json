@@ -20,7 +20,7 @@
   "daily_report/src/lib.rs::publish": {"statements":152,"branches":112,"nesting":3},
   "daily_report/src/lib.rs::reports": {"statements":623,"branches":398,"nesting":4},
   "daily_report/src/lib.rs::run": {"statements":517,"branches":352,"nesting":3},
-  "daily_report/src/lib.rs::scan": {"statements":1843,"branches":1005,"nesting":5},
+  "daily_report/src/lib.rs::scan": {"statements":1843,"branches":1001,"nesting":5},
   "daily_report/src/lib.rs::search": {"statements":776,"branches":506,"nesting":4},
   "daily_report/src/lib.rs::snapshots": {"statements":112,"branches":71,"nesting":2},
   "daily_report/src/lib.rs::store": {"statements":676,"branches":555,"nesting":4},

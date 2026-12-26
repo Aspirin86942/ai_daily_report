@@ -795,6 +795,152 @@ fn single_candidate(scanner: &Scanner, name: &str, content: &[u8]) -> Candidate 
         .unwrap()
 }
 
+#[test]
+fn validated_pdf_replies_share_extraction_but_not_native_classification() {
+    use daily_parsers::{
+        contract::{
+            AuditTextBuilder, ClassifyResult, ContentUnitKind, ParseRequest, ParseResult,
+            ParserLimits, PdfPageAudit, PdfPageObservation, SourceRange, SourceRangeUnit,
+            WorkerDiagnostic, OCR_RANGE_LABEL,
+        },
+        pdf_wire::{InspectAndExtract, PdfNegativeKind, PdfResponse},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({}), None);
+    let file = single_candidate(&scanner, "page.pdf", &pdf(&[None]));
+    // 仅验证协议和结果映射。两种响应均由测试构造，不启动工作进程。
+    let native = ParserLimits::Pdf {
+        max_pages: 1,
+        excerpt_max_chars: 100,
+        selected_pages: Some(vec![1]),
+    };
+    for ocr in [false, true] {
+        let limits = if ocr {
+            ParserLimits::PdfImageOcr {
+                max_pages: 1,
+                excerpt_max_chars: 100,
+                selected_pages: vec![1],
+            }
+        } else {
+            native.clone()
+        };
+        let mut wire = InspectAndExtract::new(
+            ParseRequest {
+                file_path: file.file.path.clone(),
+                file_type: ".pdf".into(),
+                backend: PDF,
+                remaining_timeout_ms: 1000,
+                max_file_size_bytes: 1024 * 1024,
+                expected_source_version: file.file.source_version.clone(),
+                parser_limits: limits,
+            },
+            2,
+            "pdf_text_presence_v2".into(),
+            true,
+        );
+        let mut response = PdfResponse {
+            classification: ClassifyResult {
+                status: if ocr {
+                    ClassifyStatus::NoTextInParseWindow
+                } else {
+                    ClassifyStatus::TextInParseWindow
+                },
+                page_count: Some(1),
+                result_examined_pages: Some(1),
+                diagnostic: None,
+                page_audit: Some(PdfPageAudit {
+                    policy_version: wire.policy_version.clone(),
+                    checked_pages: vec![1],
+                    observations: Some(vec![PdfPageObservation {
+                        page: 1,
+                        has_text: !ocr,
+                        has_image: Some(ocr),
+                    }]),
+                }),
+            },
+            extraction: None,
+            native_document_opens: 1,
+            native_page_reads: 1,
+        };
+        let check = |request: &InspectAndExtract, reply: &PdfResponse| {
+            request.validate().unwrap();
+            reply.validate_for(request).unwrap();
+            let (outcome, scan) =
+                parse::interpret_pdf_response(&file, request.clone(), reply.clone(), 3);
+            assert_eq!(scan.classification, reply.classification);
+            assert_eq!(
+                (
+                    scan.requests,
+                    scan.charged_pages,
+                    scan.document_opens,
+                    scan.page_reads
+                ),
+                (3, 2, 1, 1)
+            );
+            assert_eq!(scan.extraction_slot, request.extract && !ocr);
+            outcome
+        };
+        let range = SourceRange::new(
+            SourceRangeUnit::PdfPage,
+            1,
+            2,
+            ocr.then(|| OCR_RANGE_LABEL.to_owned()),
+        );
+        let mut builder = AuditTextBuilder::new(100, "pdf");
+        builder.read(range.clone());
+        assert!(builder.push("材料", ContentUnitKind::Text, vec![range]));
+        let (content, audit, truncated) = builder.finish();
+        let result = ParseResult {
+            file_path: file.file.path.clone(),
+            file_type: ".pdf".into(),
+            content,
+            evidence_audit: Some(audit),
+            parser_backend: PDF,
+            worker_lane: PDF.lane(),
+            truncated,
+            duration_ms: 11,
+            observed_source_version: file.file.source_version.clone(),
+        };
+        response.extraction = Some(Ok(result.clone()));
+        assert!(matches!(check(&wire, &response), Outcome::Parsed {
+            result: parsed, inspection_only: false, ..
+        } if *parsed == result));
+
+        let timeout = WorkerDiagnostic {
+            error_code: "PARSER_TIMEOUT".into(),
+            retryable: true,
+            stage: "parse".into(),
+            message: "timeout".into(),
+            file_path: Some(file.file.path.clone()),
+            backend: Some(PDF.as_str().into()),
+        };
+        response.extraction = Some(Err(timeout.clone()));
+        assert!(matches!(check(&wire, &response), Outcome::Failed {
+            status: ParseStatus::Timeout, diagnostic, ..
+        } if diagnostic == timeout));
+
+        wire.extract = false;
+        response.extraction = None;
+        if ocr {
+            assert_eq!(response.negative_kind(), Some(PdfNegativeKind::NoText));
+            assert!(
+                matches!(check(&wire, &response), Outcome::Failed { diagnostic, .. }
+                if diagnostic.error_code == ErrorCode::ParserInvalidPayload.as_str())
+            );
+            wire.parse.parser_limits = native.clone();
+            assert!(matches!(
+                check(&wire, &response),
+                Outcome::Negative(PdfNegativeKind::NoText)
+            ));
+        } else {
+            assert!(matches!(check(&wire, &response), Outcome::Parsed {
+                result, inspection_only: true, ..
+            } if result.content.is_empty() && result.observed_source_version == file.file.source_version));
+        }
+    }
+}
+
 // 仅注入已完成的处理结果。无需启用 OCR 或加载模型文件。
 fn assembled_candidate(
     scanner: &Scanner,
