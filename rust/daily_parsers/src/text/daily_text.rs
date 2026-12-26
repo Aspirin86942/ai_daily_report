@@ -158,11 +158,14 @@ fn pieces(
                 context.unit_header = Some(output.len());
             } else if page_breaks && margin {
                 let key = (header, text);
-                if let Some(previous) = seen.get(&key).map(|&i| &mut output[i]) {
-                    if previous.repeats.len() < MAX_RANGES_PER_UNIT - 1 {
-                        previous.repeats.push(span);
-                        continue;
-                    }
+                // 一条记录需为首次出现留一个范围。满额后由当前页开始下一组。
+                let previous = seen
+                    .get(&key)
+                    .copied()
+                    .filter(|&i| output[i].repeats.len() < MAX_RANGES_PER_UNIT - 1);
+                if let Some(i) = previous {
+                    output[i].repeats.push(span);
+                    continue;
                 }
                 seen.insert(key, output.len());
             }
@@ -200,6 +203,14 @@ struct Candidate {
 }
 
 impl Candidate {
+    fn in_section(mut self, heading: Option<usize>, first: bool) -> Self {
+        self.heading = heading;
+        if first {
+            self.rank = self.rank.min(3);
+        }
+        self
+    }
+
     fn line(window: usize, index: usize, piece: &Piece<'_>) -> Self {
         Self {
             window,
@@ -289,6 +300,101 @@ fn unit_prefix_end(pieces: &[Piece<'_>], pages: &[PageContext<'_>], index: usize
             .count()
 }
 
+struct TextTable {
+    header: Range<usize>,
+    units: Range<usize>,
+    end: usize,
+    prefix: Rc<[usize]>,
+    prefix_chars: u64,
+}
+
+impl TextTable {
+    fn continues_on(&self, parts: &WindowPieces<'_>, start: usize, header: &Range<usize>) -> bool {
+        let lines = &parts.lines;
+        let previous = lines[self.header.start].page;
+        let current = lines[header.start].page;
+        // 同名列可能出现在不同项目里。只有相邻页、页眉延续、表头一致且中间无正文才沿用单位。
+        previous + 1 == current
+            && parts.pages[current].continues(&parts.pages[previous])
+            && self
+                .header
+                .clone()
+                .map(|i| lines[i].text)
+                .eq(header.clone().map(|i| lines[i].text))
+            && lines[self.end..start]
+                .iter()
+                .all(|p| p.margin || p.text.is_empty())
+    }
+
+    fn at(
+        parts: &WindowPieces<'_>,
+        start: usize,
+        columns: usize,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let lines = &parts.lines;
+        let page_number = lines[start].page;
+        let (header, separator) = table_header(lines, columns, page_number)?;
+        let page = &parts.pages[page_number];
+        let mut units = start + usize::from(Some(start) == page.unit_header)..columns;
+        let local_units = lines[units.clone()].iter().any(|p| !p.text.is_empty());
+        let page_unit = page.unit_header.filter(|_| !local_units);
+        if !local_units && page_unit.is_none() {
+            if let Some(last) = previous.filter(|last| last.continues_on(parts, start, &header)) {
+                units = last.units.clone();
+            }
+        }
+        let end = header.end
+            + lines[header.end..]
+                .iter()
+                .take_while(|p| p.page == page_number && !p.margin && p.text.contains(separator))
+                .count();
+        let prefix: Rc<[usize]> = page_unit
+            .into_iter()
+            .chain(units.clone())
+            .chain(header.clone())
+            .filter(|&i| !lines[i].text.is_empty())
+            .take(MAX_RANGES_PER_UNIT)
+            .collect();
+        let prefix_chars = prefix.iter().map(|&i| lines[i].chars + 1).sum();
+        Some(Self {
+            header,
+            units,
+            end,
+            prefix,
+            prefix_chars,
+        })
+    }
+
+    fn group(&self, pieces: &[Piece<'_>], window: usize, start: usize, budget: u64) -> Candidate {
+        // 首行始终作为一个完整候选，最终是否选中由统一预算决定。其余行不能跨优先级。
+        let rank = fact_rank(pieces[start].text);
+        let mut cost = self.prefix_chars + pieces[start].chars + 1;
+        let mut end = start + 1;
+        while end < self.end {
+            let next = cost + pieces[end].chars + 1;
+            if next > budget.min(TABLE_GROUP_CHARS)
+                || self.prefix.len() + end - start == MAX_RANGES_PER_UNIT
+                || fact_rank(pieces[end].text) != rank
+            {
+                break;
+            }
+            cost = next;
+            end += 1;
+        }
+        Candidate {
+            window,
+            prefix: Some(self.prefix.clone()),
+            rows: start..end,
+            kind: ContentUnitKind::TableRow,
+            heading: None,
+            level: 0,
+            cost,
+            rank,
+        }
+    }
+}
+
 fn candidates(
     all: &mut Vec<Candidate>,
     parts: &WindowPieces<'_>,
@@ -305,7 +411,7 @@ fn candidates(
     let mut index = 0;
     let mut units_end = 0;
     let mut leading_rows = sampled && window != 0;
-    let mut previous_table: Option<(Range<usize>, Range<usize>, usize)> = None;
+    let mut previous_table = None;
     let last_line = pieces.iter().rposition(|p| !p.text.is_empty());
     while index < pieces.len() {
         check_time(deadline)?;
@@ -317,83 +423,27 @@ fn candidates(
         if index >= units_end {
             units_end = unit_prefix_end(pieces, pages, index);
         }
-        let columns = units_end;
-        if let Some((header, separator)) = table_header(pieces, columns, pieces[index].page) {
+        if let Some(table) = TextTable::at(parts, index, units_end, previous_table.as_ref()) {
             leading_rows = false;
-            let page = &pages[pieces[columns].page];
-            let mut units = index + usize::from(Some(index) == page.unit_header)..columns;
-            let local_units = pieces[units.clone()].iter().any(|p| !p.text.is_empty());
-            let page_unit = page.unit_header.filter(|_| !local_units);
-            if !local_units && page_unit.is_none() {
-                // Repeated columns alone cannot establish that two projects
-                // measure amounts in the same units across a page break.
-                if let Some((previous, prev_units, prev_end)) = &previous_table {
-                    if pieces[previous.start].page + 1 == pieces[columns].page
-                        && page.continues(&pages[pieces[previous.start].page])
-                        && previous
-                            .clone()
-                            .map(|i| pieces[i].text)
-                            .eq(header.clone().map(|i| pieces[i].text))
-                        && pieces[*prev_end..index]
-                            .iter()
-                            .all(|p| p.margin || p.text.is_empty())
-                    {
-                        units = prev_units.clone();
-                    }
-                }
-            }
-            let mut row = header.end;
-            let end = row
-                + pieces[row..]
-                    .iter()
-                    .take_while(|p| {
-                        p.page == pieces[columns].page && !p.margin && p.text.contains(separator)
-                    })
-                    .count();
-            let prefix_rows: Rc<[usize]> = page_unit
-                .into_iter()
-                .chain(units.clone())
-                .chain(header.clone())
-                .filter(|&i| !pieces[i].text.is_empty())
-                .take(MAX_RANGES_PER_UNIT)
-                .collect();
-            let prefix: u64 = prefix_rows.iter().map(|&i| pieces[i].chars + 1).sum();
-            if row < end && prefix < budget && prefix_rows.len() < MAX_RANGES_PER_UNIT {
-                while row < end {
+            let mut row = table.header.end;
+            if row < table.end
+                && table.prefix_chars < budget
+                && table.prefix.len() < MAX_RANGES_PER_UNIT
+            {
+                while row < table.end {
                     check_time(deadline)?;
-                    let start = row;
-                    let rank = fact_rank(pieces[row].text);
-                    let mut cost = prefix;
-                    while row < end {
-                        let next = cost + pieces[row].chars + 1;
-                        if row > start
-                            && (next > budget.min(TABLE_GROUP_CHARS)
-                                || prefix_rows.len() + row - start == MAX_RANGES_PER_UNIT
-                                || fact_rank(pieces[row].text) != rank)
-                        {
-                            break;
-                        }
-                        cost = next;
-                        row += 1;
-                    }
-                    all.push(Candidate {
-                        window,
-                        prefix: Some(prefix_rows.clone()),
-                        rows: start..row,
-                        kind: ContentUnitKind::TableRow,
-                        heading: section,
-                        level: 0,
-                        cost,
-                        rank: if first { rank.min(3) } else { rank },
-                    });
+                    let group = table.group(pieces, window, row, budget);
+                    row = group.rows.end;
+                    all.push(group.in_section(section, first));
                     first = false;
                 }
-                previous_table = Some((header, units, end));
-                index = end;
+                index = table.end;
+                previous_table = Some(table);
                 continue;
-            } else if row < end || sampled {
+            }
+            if row < table.end || sampled {
                 bounded = true;
-                index = end;
+                index = table.end;
                 continue;
             }
         }
@@ -429,13 +479,15 @@ fn candidates(
         } else {
             4
         };
-        all.push(Candidate {
-            kind,
-            heading: section,
-            level,
-            rank: if first { rank.min(3) } else { rank },
-            ..Candidate::line(window, index, &pieces[index])
-        });
+        all.push(
+            Candidate {
+                kind,
+                level,
+                rank,
+                ..Candidate::line(window, index, &pieces[index])
+            }
+            .in_section(section, first),
+        );
         first = kind == ContentUnitKind::Heading;
         if first {
             section = Some(all.len() - 1);

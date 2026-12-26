@@ -5,7 +5,7 @@
   "daily_parsers/src/lib.rs::office": {"statements":2107,"branches":1184,"nesting":5},
   "daily_parsers/src/lib.rs::pdf_wire": {"statements":103,"branches":87,"nesting":2},
   "daily_parsers/src/lib.rs::settings": {"statements":160,"branches":112,"nesting":3},
-  "daily_parsers/src/lib.rs::text": {"statements":685,"branches":359,"nesting":6},
+  "daily_parsers/src/lib.rs::text": {"statements":694,"branches":356,"nesting":6},
   "daily_report/src/lib.rs::<crate root>": {"statements":5,"branches":0,"nesting":0},
   "daily_report/src/lib.rs::cli": {"statements":10,"branches":7,"nesting":1},
   "daily_report/src/lib.rs::config": {"statements":251,"branches":185,"nesting":3},
