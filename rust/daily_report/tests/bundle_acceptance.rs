@@ -1,16 +1,17 @@
 #![cfg(windows)]
+#[path = "support/command.rs"]
+mod command;
 #[path = "support/http_stub.rs"]
 mod http_stub;
 #[path = "support/model_mock.rs"]
 mod model_mock;
 use serde_json::{json, Value};
-use std::os::windows::process::CommandExt;
 use std::{
     collections::BTreeSet,
     fs::{self, File, FileTimes},
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -194,15 +195,11 @@ try {
 }
 "#).unwrap();
     let invoke = |service: &str, flags: &[&str], key: bool, conflicting_env: bool| {
-        let mut command =
-            Command::new(system.join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+        let mut command = command::isolated(
+            system.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            &std::env::temp_dir(),
+        );
         command
-            .env_clear()
-            .env("SystemRoot", &system)
-            .env("WINDIR", &system)
-            .env("TEMP", std::env::temp_dir())
-            .env("TMP", std::env::temp_dir())
-            .env("PATH", system.join("System32"))
             .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
             .env("DEEPSEEK_API_KEY", "synthetic-company-key");
         if key {
@@ -221,7 +218,6 @@ try {
             .arg("-Program")
             .arg(bundle.join("ai-daily-report.exe"))
             .args(flags)
-            .creation_flags(0x08000000)
             .output()
             .unwrap()
     };
@@ -408,22 +404,12 @@ fn run(
     args: &[&str],
     loaded: &mut BTreeSet<String>,
 ) -> (bool, Value, String) {
-    let system = std::env::var_os("SystemRoot").unwrap();
-    let temp = std::env::temp_dir();
-    let mut command = Command::new(bundle.join("ai-daily-report.exe"));
-    command
-        .env_clear()
-        .env("SystemRoot", &system)
-        .env("WINDIR", &system)
-        .env("TEMP", &temp)
-        .env("TMP", &temp)
-        .env("PATH", Path::new(&system).join("System32"))
-        .env("DEEPSEEK_API_KEY", "synthetic-acceptance-key");
+    let mut command = command::isolated(bundle.join("ai-daily-report.exe"), &std::env::temp_dir());
+    command.env("DEEPSEEK_API_KEY", "synthetic-acceptance-key");
     command
         .arg("--config-dir")
         .arg(config)
         .args(args)
-        .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

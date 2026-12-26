@@ -1,26 +1,40 @@
+#[path = "support/command.rs"]
+mod command;
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Output};
+
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("config")).unwrap();
+    fs::create_dir(root.join("work")).unwrap();
+    let settings = serde_json::json!({
+        "paths": {
+            "work_dir": root.join("work"),
+            "data_dir": root.join("data"),
+            "db_dir": root.join("db"),
+            "reports_dir": root.join("reports"),
+            "log_dir": root.join("logs")
+        }
+    });
+    fs::write(root.join("config/settings.yaml"), settings.to_string()).unwrap();
+    dir
+}
+
+fn run_cli(root: &Path, args: &[&str]) -> Output {
+    command::isolated(env!("CARGO_BIN_EXE_ai-daily-report"), root)
+        .arg("--config-dir")
+        .arg(root.join("config"))
+        .args(args)
+        .output()
+        .unwrap()
+}
 
 #[test]
 fn cli_dry_run_list_and_runs_use_isolated_config_without_model_credentials() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config");
-    fs::create_dir(&config).unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let settings = serde_json::json!({"paths":{
-        "work_dir":work,"data_dir":dir.path().join("data"),"db_dir":dir.path().join("db"),
-        "reports_dir":dir.path().join("reports"),"log_dir":dir.path().join("logs")}});
-    fs::write(config.join("settings.yaml"), settings.to_string()).unwrap();
+    let dir = fixture();
     let call = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
-            .arg("--config-dir")
-            .arg(&config)
-            .args(args)
-            .env_remove("DEEPSEEK_API_KEY")
-            .env_remove("OPENAI_API_KEY")
-            .output()
-            .unwrap();
+        let output = run_cli(dir.path(), args);
         assert!(
             output.status.success(),
             "{}",
@@ -39,23 +53,8 @@ fn cli_dry_run_list_and_runs_use_isolated_config_without_model_credentials() {
 
 #[test]
 fn health_command_reports_unhealthy_config_without_credentials() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config");
-    fs::create_dir(&config).unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let settings = serde_json::json!({"paths":{
-        "work_dir":work,"data_dir":dir.path().join("data"),"db_dir":dir.path().join("db"),
-        "reports_dir":dir.path().join("reports"),"log_dir":dir.path().join("logs")}});
-    fs::write(config.join("settings.yaml"), settings.to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
-        .arg("--config-dir")
-        .arg(&config)
-        .args(["health", "--format", "text"])
-        .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("OPENAI_API_KEY")
-        .output()
-        .unwrap();
+    let dir = fixture();
+    let output = run_cli(dir.path(), &["health", "--format", "text"]);
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -66,33 +65,8 @@ fn health_command_reports_unhealthy_config_without_credentials() {
 
 #[test]
 fn scheduled_log_write_failure_exits_3_for_health_and_completed_daily_but_preserves_daily_errors() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config");
-    fs::create_dir(&config).unwrap();
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
+    let dir = fixture();
     let logs = dir.path().join("logs");
-    let settings = serde_json::json!({
-        "paths": {
-            "work_dir": work,
-            "data_dir": dir.path().join("data"),
-            "db_dir": dir.path().join("db"),
-            "reports_dir": dir.path().join("reports"),
-            "log_dir": logs
-        }
-    });
-    fs::write(config.join("settings.yaml"), settings.to_string()).unwrap();
-
-    let run_cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
-            .arg("--config-dir")
-            .arg(&config)
-            .args(args)
-            .env_remove("DEEPSEEK_API_KEY")
-            .env_remove("OPENAI_API_KEY")
-            .output()
-            .unwrap()
-    };
 
     // Block `logs/personal` with a regular file so `append_scheduled_log` fails after report work.
     fs::create_dir_all(&logs).unwrap();
@@ -101,12 +75,15 @@ fn scheduled_log_write_failure_exits_3_for_health_and_completed_daily_but_preser
 
     // 1) health --scheduled --output <file>: report stays intact on disk & stdout, exits 3.
     let health_out = dir.path().join("health-explicit.json");
-    let health = run_cli(&[
-        "health",
-        "--scheduled",
-        "--output",
-        health_out.to_str().unwrap(),
-    ]);
+    let health = run_cli(
+        dir.path(),
+        &[
+            "health",
+            "--scheduled",
+            "--output",
+            health_out.to_str().unwrap(),
+        ],
+    );
     assert_eq!(health.status.code(), Some(3));
     assert!(health_out.is_file());
     let health_json: Value = serde_json::from_slice(&fs::read(&health_out).unwrap()).unwrap();
@@ -115,7 +92,7 @@ fn scheduled_log_write_failure_exits_3_for_health_and_completed_daily_but_preser
     assert_eq!(health_err["phase"], "scheduled_log");
 
     // 2) daily --scheduled succeeds with `no_changes` (0 LLM calls), prints JSON with scheduled_log_error, exits 3.
-    let daily_ok = run_cli(&["daily", "--scheduled"]);
+    let daily_ok = run_cli(dir.path(), &["daily", "--scheduled"]);
     assert_eq!(daily_ok.status.code(), Some(3));
     let daily_json: Value = serde_json::from_slice(&daily_ok.stdout).unwrap();
     assert_eq!(daily_json["action"], "published");
@@ -133,8 +110,8 @@ fn scheduled_log_write_failure_exits_3_for_health_and_completed_daily_but_preser
     // 3) daily --scheduled fails cleanly in business execution: preserves exit code 1 & original error code.
     fs::remove_dir_all(dir.path().join("data")).unwrap();
     fs::remove_dir_all(dir.path().join("db")).unwrap();
-    fs::remove_dir_all(&work).unwrap();
-    let daily_fail = run_cli(&["daily", "--scheduled"]);
+    fs::remove_dir_all(dir.path().join("work")).unwrap();
+    let daily_fail = run_cli(dir.path(), &["daily", "--scheduled"]);
     assert_eq!(daily_fail.status.code(), Some(1));
     assert!(daily_fail.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&daily_fail.stderr);

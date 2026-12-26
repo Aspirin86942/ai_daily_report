@@ -39,6 +39,11 @@ jobs:
       - name: Run locked workspace tests
         run: cargo test --manifest-path rust/Cargo.toml --workspace --locked --no-fail-fast
 
+      - name: Check CLI test isolation from ambient report settings
+        env:
+          DAILY_REPORT_LLM__MAX_TOKENS: deliberately-invalid-test-value
+        run: cargo test --manifest-path rust/Cargo.toml --locked -p ai-daily-report --test cli_runtime
+
       - name: Run workspace example tests
         run: cargo test --manifest-path rust/Cargo.toml --workspace --examples --locked
 

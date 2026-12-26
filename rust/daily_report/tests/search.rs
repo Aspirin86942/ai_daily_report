@@ -1,3 +1,5 @@
+#[path = "support/command.rs"]
+mod command;
 #[cfg(any(windows, unix))]
 #[path = "../../test_support/redirect.rs"]
 pub mod redirect;
@@ -184,14 +186,8 @@ impl Fixture {
     }
 
     fn cli(&self, arguments: &[&str]) -> process::Output {
-        let mut command = process::Command::new(env!("CARGO_BIN_EXE_ai-daily-report"));
-        command.current_dir(self.directory.path()).env_clear();
-        for key in ["SystemRoot", "PATH", "TEMP", "TMP", "TMPDIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        command
+        command::isolated(env!("CARGO_BIN_EXE_ai-daily-report"), self.directory.path())
+            .current_dir(self.directory.path())
             .arg("--config-dir")
             .arg(self.directory.path().join("config"))
             .arg("search")
@@ -1951,11 +1947,14 @@ fn cli_search_outputs_text_json_and_reindex_without_opening_app() {
         vec!["--config-dir", "search", "daily", "--regenerate"],
         vec!["--config-dir=search", "daily", "--regenerate"],
     ] {
-        let output = process::Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
-            .current_dir(fixture.directory.path())
-            .args(&arguments)
-            .output()
-            .unwrap();
+        let output = command::isolated(
+            env!("CARGO_BIN_EXE_ai-daily-report"),
+            fixture.directory.path(),
+        )
+        .current_dir(fixture.directory.path())
+        .args(&arguments)
+        .output()
+        .unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
     }
     let output = fixture.cli(&["--query", "采购审批", "--format", "json"]);

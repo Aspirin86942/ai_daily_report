@@ -1,3 +1,5 @@
+#[path = "support/command.rs"]
+mod command;
 #[path = "support/worker_path.rs"]
 mod worker_path;
 use ai_daily_report::{
@@ -634,7 +636,7 @@ fn retained_scanner_archive_includes_wal_and_preserves_original() {
     let conn = rusqlite::Connection::open(&source).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE sample(value TEXT);INSERT INTO sample VALUES('retained');PRAGMA user_version=3;").unwrap();
     let before = fs::read(&source).unwrap();
-    let output = std::process::Command::new(old.join("ai-daily-report.exe"))
+    let output = command::isolated(old.join("ai-daily-report.exe"), dir.path())
         .args(["archive-scanner", "--source"])
         .arg(&source)
         .arg("--archive-dir")
@@ -778,14 +780,7 @@ fn strict_doctor_cli_leaves_failed_runs_and_expired_snapshots_untouched() {
     drop(store);
     drop(app);
 
-    let system = std::env::var_os("SystemRoot").unwrap();
-    let output = std::process::Command::new(&exe_dst)
-        .env_clear()
-        .env("SystemRoot", &system)
-        .env("WINDIR", &system)
-        .env("PATH", Path::new(&system).join("System32"))
-        .env("TEMP", dir.path())
-        .env("TMP", dir.path())
+    let output = command::isolated(&exe_dst, dir.path())
         .env("DEEPSEEK_API_KEY", "synthetic-key")
         .arg("--config-dir")
         .arg(dir.path().join("config"))

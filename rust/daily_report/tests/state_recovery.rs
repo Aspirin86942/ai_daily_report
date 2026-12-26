@@ -1,3 +1,5 @@
+#[path = "support/command.rs"]
+mod command;
 use ai_daily_report::{
     infra::locking::ReportLock,
     snapshots::{canonical_json, digest, SnapshotRef, SnapshotStore},
@@ -57,13 +59,7 @@ fn scheduled_failure(resume: bool) {
     } else {
         fs::create_dir(&cfg.index_db_path).unwrap();
     }
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
-        .env_clear()
-        .envs(
-            ["SystemRoot", "WINDIR", "TMP", "TEMP"]
-                .into_iter()
-                .filter_map(|k| std::env::var_os(k).map(|v| (k, v))),
-        )
+    let output = command::isolated(env!("CARGO_BIN_EXE_ai-daily-report"), root)
         .current_dir(root)
         .arg("--config-dir")
         .arg(config)

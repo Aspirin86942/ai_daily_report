@@ -1,3 +1,5 @@
+#[path = "support/command.rs"]
+mod command;
 use ai_daily_report::{
     cli::Cli,
     config::{AppConfig, ReportProfile},
@@ -12,7 +14,7 @@ use chrono::{TimeZone, Utc};
 use clap::Parser;
 use rusqlite::params;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, process::Command, time::Duration};
+use std::{collections::BTreeMap, fs, time::Duration};
 
 #[test]
 fn retired_commands_fail_before_loading_configuration_or_sending_requests() {
@@ -24,7 +26,7 @@ fn retired_commands_fail_before_loading_configuration_or_sending_requests() {
         vec!["coverage", "recover", "--plan", "unused"],
         vec!["ocr", "run", "--engine", "unused"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
+        let result = command::isolated(env!("CARGO_BIN_EXE_ai-daily-report"), dir.path())
             .arg("--config-dir")
             .arg(dir.path().join("missing"))
             .args(&args)
@@ -35,7 +37,7 @@ fn retired_commands_fail_before_loading_configuration_or_sending_requests() {
         assert_eq!(error["error_code"], "FEATURE_RETIRED", "{args:?}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
-    let help = Command::new(env!("CARGO_BIN_EXE_ai-daily-report"))
+    let help = command::isolated(env!("CARGO_BIN_EXE_ai-daily-report"), dir.path())
         .arg("--help")
         .output()
         .unwrap();

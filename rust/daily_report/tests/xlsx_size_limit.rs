@@ -1,4 +1,6 @@
 #![cfg(windows)]
+#[path = "support/command.rs"]
+mod command;
 #[path = "support/http_stub.rs"]
 mod http_stub;
 
@@ -14,7 +16,6 @@ use std::{
     io::{self, Cursor, Read, Seek, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    process::Command,
     sync::mpsc,
     thread,
     time::{Duration, UNIX_EPOCH},
@@ -124,14 +125,7 @@ fn daily_xlsx_size_limit_preserves_admission_and_published_coverage() {
         None
     });
     let exe = fs::canonicalize(exe).unwrap();
-    let system = std::env::var_os("SystemRoot").unwrap();
-    let output = Command::new(&exe)
-        .env_clear()
-        .env("SystemRoot", &system)
-        .env("WINDIR", &system)
-        .env("PATH", Path::new(&system).join("System32"))
-        .env("TEMP", root)
-        .env("TMP", root)
+    let output = command::isolated(&exe, root)
         .env("DEEPSEEK_API_KEY", "synthetic-local")
         .current_dir(root)
         .arg("--config-dir")
