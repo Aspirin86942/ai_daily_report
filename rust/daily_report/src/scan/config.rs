@@ -3,6 +3,7 @@ use daily_parsers::settings::{
     ContextProfile, DiscoveryProfile, ExecutionProfile, NormalizedScannerSettings,
     OfficeParseProfile, ParseProfile, PdfParseProfile, ReportMode, ScannerSettings,
     TextParseProfile, Validate, ADMISSION_POLICY_VERSION, CLASSIFIER_POLICY_VERSION,
+    DEFAULT_CLOUD_FILES_POLICY,
 };
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -16,6 +17,12 @@ pub(super) const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * MIB;
 const DEFAULT_WORKER_MEMORY: u64 = 512 * MIB;
 const MAX_SCAN_DEADLINE_MS: u64 = 120_000;
 pub(super) const MAX_PARSED_FILE_CHARS: u64 = 800_000;
+
+pub(super) fn exceeds_file_chars(content: &str) -> bool {
+    // UTF-8 字节数足够小时无需再扫描文本。新解析和缓存命中均按 Unicode 标量计量。
+    let limit = MAX_PARSED_FILE_CHARS as usize;
+    content.len() > limit && content.chars().count() > limit
+}
 
 fn default_worker_count() -> u64 {
     std::thread::available_parallelism().map_or(1, |count| count.get().min(4)) as u64
@@ -84,7 +91,7 @@ pub fn normalize_scanner_settings(
             cloud_files_policy: raw
                 .cloud_files_policy
                 .clone()
-                .unwrap_or_else(|| "local_only".to_string()),
+                .unwrap_or_else(|| DEFAULT_CLOUD_FILES_POLICY.into()),
         },
         execution: ExecutionProfile {
             max_workers: raw.max_workers.unwrap_or_else(default_worker_count),

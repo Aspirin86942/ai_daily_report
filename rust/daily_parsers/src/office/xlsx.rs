@@ -5,6 +5,7 @@ use crate::office::parts::IndexedParts;
 use crate::office::spreadsheet::{
     probe_order, render_selection, SheetSample, XlsxBudget, DIRECTORY_LIMIT, MAX_SAMPLE_CELLS,
 };
+use crate::settings::{MAX_SHEET_COLUMNS, MAX_SHEET_ROWS};
 use std::io::{Read, Seek};
 use std::time::Instant;
 use xml::{
@@ -84,8 +85,8 @@ pub(super) fn parse<R: Read + Seek>(
         let value_allowance = value_bytes;
         let limited = visit_sheet_rows(
             xml.as_slice(),
-            1_048_576,
-            16_384,
+            MAX_SHEET_ROWS as usize,
+            MAX_SHEET_COLUMNS as usize,
             Some(deadline),
             partial.then_some(xml.len() as u64),
             |n, row| {

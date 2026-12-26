@@ -491,6 +491,16 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    for policy in [
+        "local_only",
+        "on_demand",
+        "pdf_text_presence_v1",
+        "pdf_text_presence_v2",
+    ] {
+        assert_owners(policy, "", &["daily_parsers/src/settings/*"], |tokens| {
+            tokens.strings.contains(policy)
+        });
+    }
     for marker in ["127.0.0.1:3425", "codex/", "bochu/deepseek"] {
         assert_owners(marker, report, &["config/*"], |tokens| {
             tokens

@@ -4,7 +4,7 @@ use super::types::{
     ParseValue, PdfNegative, PdfObservation, PdfWindow, PreparedBatch, MAX_CONTENT_BYTES,
     MAX_RECORD_BYTES, MAX_SNAPSHOT_BYTES,
 };
-use crate::scan::config::MAX_PARSED_FILE_CHARS;
+use crate::scan::config::exceeds_file_chars;
 use crate::{infra::json::valid_hash, ReportError};
 use daily_parsers::{
     contract::{
@@ -12,7 +12,9 @@ use daily_parsers::{
     },
     hex,
     pdf_wire::{validate_extraction_ranges, PdfNegativeKind},
-    settings::{pdf_sample_pages, validate_pdf_policy, validate_text_window, DiagnosticStage},
+    settings::{
+        pdf_sample_pages, validate_pdf_policy, validate_text_window, DiagnosticStage, MAX_PDF_PAGES,
+    },
 };
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
@@ -39,8 +41,8 @@ impl CacheQuery {
 
 impl PdfWindow {
     fn valid(&self) -> bool {
-        (1..=10_000).contains(&self.max_pages)
-            && (1..=10_000).contains(&self.extract_max_pages)
+        (1..=MAX_PDF_PAGES).contains(&self.max_pages)
+            && (1..=MAX_PDF_PAGES).contains(&self.extract_max_pages)
             && validate_pdf_policy(&self.policy_version).is_ok()
             && self
                 .selected_pages
@@ -119,8 +121,7 @@ impl ParsePayload {
             || result.file_path.is_empty()
             || result.file_path.contains('\0')
             || !result.matches_route()
-            || (result.content.len() > MAX_PARSED_FILE_CHARS as usize
-                && result.content.chars().count() > MAX_PARSED_FILE_CHARS as usize)
+            || exceeds_file_chars(&result.content)
         {
             return false;
         }

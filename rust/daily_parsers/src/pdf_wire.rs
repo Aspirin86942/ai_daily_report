@@ -6,7 +6,10 @@ use crate::{
         ParserBackend, ParserLimits, SourceRangeUnit, WorkerDiagnostic, MAX_AUDIT_BYTES,
         OCR_RANGE_LABEL,
     },
-    settings::{pdf_sample_pages, require_range, validate_pdf_policy, ErrorCode, SourceGuardKind},
+    settings::{
+        pdf_sample_pages, require_range, validate_pdf_policy, ErrorCode, SourceGuardKind,
+        MAX_DOCUMENT_EXCERPT_CHARS, MAX_PDF_PAGES,
+    },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -68,7 +71,12 @@ impl InspectAndExtract {
 
     pub fn validate(&self) -> Result<(), String> {
         self.parse.validate()?;
-        require_range(self.inspect_max_pages, 1, 10_000, "inspect_max_pages")?;
+        require_range(
+            self.inspect_max_pages,
+            1,
+            MAX_PDF_PAGES,
+            "inspect_max_pages",
+        )?;
         validate_pdf_policy(&self.policy_version)?;
         if self
             .inspect_timeout_ms
@@ -338,7 +346,7 @@ impl PdfCommand {
             }
             | ParserLimits::PdfImageOcr {
                 excerpt_max_chars, ..
-            } if request.extract => excerpt_max_chars.min(10_000_000) as usize,
+            } if request.extract => excerpt_max_chars.min(MAX_DOCUMENT_EXCERPT_CHARS) as usize,
             _ => 0,
         };
         let content_audit = if chars == 0 { 0 } else { MAX_AUDIT_BYTES };
@@ -346,7 +354,7 @@ impl PdfCommand {
         // are outside ParsedContentAudit and have their own request bounds.
         let content = 6 * chars;
         let path = 6 * request.parse.file_path.len().min(32_767);
-        let page_audit = 96 * request.inspect_max_pages.min(10_000) as usize;
+        let page_audit = 96 * request.inspect_max_pages.min(MAX_PDF_PAGES) as usize;
         (content + content_audit + path + page_audit + 4 * 1024).min(MAX_RESPONSE_FRAME)
     }
 }

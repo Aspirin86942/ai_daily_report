@@ -1,6 +1,7 @@
 use crate::office::parts::{
     attributes, unescape_text, MAX_CELL_BYTES, MAX_ROW_BYTES, MAX_XML_DEPTH,
 };
+use crate::settings::{MAX_SHEET_COLUMNS, MAX_SHEET_ROWS};
 use office_oxide::core::xml::ns;
 use quick_xml::errors::SyntaxError;
 use quick_xml::events::{BytesStart, Event};
@@ -484,7 +485,7 @@ pub(super) fn visit_sheet_rows(
                     .map(|v| {
                         v.parse::<u64>()
                             .ok()
-                            .filter(|n| (1..=1_048_576).contains(n))
+                            .filter(|n| (1..=MAX_SHEET_ROWS).contains(n))
                             .ok_or("invalid worksheet row number")
                     })
                     .transpose()?;
@@ -572,7 +573,7 @@ pub(super) fn visit_sheet_rows(
         }
         if closed {
             row_start = None;
-            if current_row_number > 1_048_576 {
+            if current_row_number > MAX_SHEET_ROWS {
                 if empty {
                     truncated = true;
                     continue;
@@ -747,5 +748,6 @@ fn cell_position(address: &str) -> Option<(usize, u64)> {
         column = column * 26 + usize::from(c.to_ascii_uppercase() - b'A' + 1);
     }
     let row = digits.parse::<u64>().ok()?;
-    (column <= 16_384 && (1..=1_048_576).contains(&row)).then_some((column, row))
+    (column <= MAX_SHEET_COLUMNS as usize && (1..=MAX_SHEET_ROWS).contains(&row))
+        .then_some((column, row))
 }

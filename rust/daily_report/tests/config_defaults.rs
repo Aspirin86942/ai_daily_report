@@ -36,11 +36,13 @@ fn cloud_downloads_require_opt_in_and_excel_limits_survive_normalization() {
     let (_, local) = load("paths: {work_dir: work}");
     let defaults = normalize_scanner_settings(&local.scanner, ReportMode::Daily).unwrap();
     assert_eq!(defaults.discovery.cloud_files_policy, "local_only");
+    assert!(!defaults.discovery.allows_cloud_downloads());
     let (_, configured) = load(
         "paths: {work_dir: work}\nscanner: {cloud_files_policy: on_demand, excel_max_sheets: 16, excel_max_columns: 64}",
     );
     let profile = normalize_scanner_settings(&configured.scanner, ReportMode::Daily).unwrap();
     assert_eq!(profile.discovery.cloud_files_policy, "on_demand");
+    assert!(profile.discovery.allows_cloud_downloads());
     assert_eq!(profile.parse.office.excel_max_sheets, 16);
     assert_eq!(profile.parse.office.excel_max_columns, 64);
     profile.discovery.validate().unwrap();

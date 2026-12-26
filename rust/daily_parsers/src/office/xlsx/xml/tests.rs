@@ -5,6 +5,25 @@ fn deadline() -> Instant {
 }
 
 #[test]
+fn last_worksheet_address_survives_but_out_of_grid_addresses_are_rejected() {
+    for address in ["XFD1048576", "XFE1048576", "XFD1048577"] {
+        let sheet = format!("<worksheet><sheetData><row><c r='{address}'><v>5</v></c></row></sheetData></worksheet>");
+        let mut seen = Vec::new();
+        let result = visit_sheet_rows(sheet.as_bytes(), 1, 16_384, None, None, |n, cells| {
+            seen.push((n, cells[0].column));
+            Ok(true)
+        });
+        if address == "XFD1048576" {
+            result.unwrap();
+            assert_eq!(seen, [(1_048_576, 16_384)]);
+        } else {
+            assert_eq!(result.unwrap_err(), "invalid worksheet cell reference");
+            assert!(seen.is_empty());
+        }
+    }
+}
+
+#[test]
 fn extension_cells_neither_erase_a_real_row_nor_advance_implicit_addresses() {
     for extra in [
         "<m:c/>",

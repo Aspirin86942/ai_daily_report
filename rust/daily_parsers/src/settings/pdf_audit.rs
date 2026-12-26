@@ -1,5 +1,9 @@
+use super::base::MAX_PDF_PAGES;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+pub(super) const PDF_TEXT_PRESENCE_V1: &str = "pdf_text_presence_v1";
+pub(super) const PDF_TEXT_PRESENCE_V2: &str = "pdf_text_presence_v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +23,7 @@ pub struct PdfPageAudit {
 
 pub fn validate_pdf_policy(policy: &str) -> Result<(), String> {
     match policy {
-        "pdf_text_presence_v1" | "pdf_text_presence_v2" => Ok(()),
+        PDF_TEXT_PRESENCE_V1 | PDF_TEXT_PRESENCE_V2 => Ok(()),
         _ => Err("unsupported PDF selection policy".into()),
     }
 }
@@ -41,7 +45,7 @@ pub fn validate_text_window(
 
 pub fn pdf_sample_pages(page_count: u64, max_pages: u64, policy: &str) -> Vec<u64> {
     let count = page_count.min(max_pages);
-    if count <= 2 || policy == "pdf_text_presence_v1" {
+    if count <= 2 || policy == PDF_TEXT_PRESENCE_V1 {
         return (1..=count).collect();
     }
     let mut pages = vec![1, 2, page_count];
@@ -77,7 +81,7 @@ pub fn pdf_extraction_pages(
     if let Some(pages) = selected {
         return pages.to_vec();
     }
-    if policy == "pdf_text_presence_v2" && limit == 2 && page_count > 2 {
+    if policy == PDF_TEXT_PRESENCE_V2 && limit == 2 && page_count > 2 {
         let first = first_text.unwrap_or(1);
         return vec![first, if first == page_count { 1 } else { page_count }];
     }
@@ -141,7 +145,7 @@ impl PdfPageAudit {
     pub fn validate(&self) -> Result<(), String> {
         let mut seen = HashSet::new();
         validate_pdf_policy(&self.policy_version)?;
-        if self.checked_pages.len() > 10_000
+        if self.checked_pages.len() > MAX_PDF_PAGES as usize
             || self
                 .checked_pages
                 .iter()

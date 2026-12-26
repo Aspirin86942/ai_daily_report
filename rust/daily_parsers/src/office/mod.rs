@@ -22,7 +22,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const MAX_XLSX_FILE_BYTES: u64 = 200 * 1024 * 1024;
+pub use crate::settings::MAX_XLSX_FILE_BYTES;
 
 #[derive(serde::Serialize)]
 pub struct OfficeRoute {

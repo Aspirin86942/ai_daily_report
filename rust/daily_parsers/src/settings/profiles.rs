@@ -1,7 +1,11 @@
 use super::base::{
     deserialize_optional_non_null, require_const, require_extension, require_non_empty,
     require_range, validate_csv_encodings, validate_extension_timeouts, validate_label,
-    validate_values, PdfImageOcrSettings, ReportMode, Validate,
+    validate_values, PdfImageOcrSettings, ReportMode, Validate, CLOUD_ON_DEMAND,
+    MAX_DISCOVERY_SECONDS, MAX_DOCUMENT_EXCERPT_CHARS, MAX_DOCX_PARAGRAPHS, MAX_DOCX_TABLES,
+    MAX_DOCX_TABLE_COLUMNS, MAX_DOCX_TABLE_ROWS, MAX_EXCEL_SHEETS, MAX_FILE_SECONDS,
+    MAX_INPUT_FILE_BYTES, MAX_PPTX_SLIDES, MAX_SHEET_COLUMNS, MAX_SHEET_ROWS, MAX_TEXT_CHARS,
+    MAX_TEXT_READ_BYTES, MAX_WORKERS, MAX_XLSX_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +18,12 @@ pub struct DiscoveryProfile {
     pub excluded_dirs: Vec<String>,
     pub follow_symlinks: bool,
     pub cloud_files_policy: String,
+}
+
+impl DiscoveryProfile {
+    pub fn allows_cloud_downloads(&self) -> bool {
+        self.cloud_files_policy == CLOUD_ON_DEMAND
+    }
 }
 
 impl Validate for DiscoveryProfile {
@@ -50,23 +60,28 @@ pub struct ExecutionProfile {
 
 impl Validate for ExecutionProfile {
     fn validate(&self) -> Result<(), String> {
-        require_range(self.max_workers, 1, 64, "max_workers")?;
+        require_range(self.max_workers, 1, MAX_WORKERS, "max_workers")?;
         if let Some(limit) = self.xlsx_max_file_size_bytes {
-            require_range(limit, 1, 200 * 1024 * 1024, "xlsx_max_file_size_bytes")?;
+            require_range(limit, 1, MAX_XLSX_FILE_BYTES, "xlsx_max_file_size_bytes")?;
         }
         require_range(
             self.max_file_size_bytes,
             1,
-            4_294_967_296,
+            MAX_INPUT_FILE_BYTES,
             "max_file_size_bytes",
         )?;
         require_range(
             self.discovery_timeout_ms,
             1000,
-            3_600_000,
+            MAX_DISCOVERY_SECONDS * 1000,
             "discovery_timeout_ms",
         )?;
-        require_range(self.file_timeout_ms, 1000, 3_600_000, "file_timeout_ms")?;
+        require_range(
+            self.file_timeout_ms,
+            1000,
+            MAX_FILE_SECONDS * 1000,
+            "file_timeout_ms",
+        )?;
         validate_extension_timeouts(
             &self.file_timeout_by_extension_ms,
             "file_timeout_by_extension_ms",
@@ -92,10 +107,14 @@ impl Validate for TextParseProfile {
         require_const(&self.backend, "light_text_v2", "text.backend")?;
         validate_csv_encodings(&self.csv_encodings)?;
         validate_positive_limits(&[
-            ("read_head_bytes", self.read_head_bytes, 67_108_864),
-            ("read_tail_bytes", self.read_tail_bytes, 67_108_864),
-            ("text.max_chars", self.max_chars, 10_000_000),
-            ("text.excerpt_max_chars", self.excerpt_max_chars, 10_000_000),
+            ("read_head_bytes", self.read_head_bytes, MAX_TEXT_READ_BYTES),
+            ("read_tail_bytes", self.read_tail_bytes, MAX_TEXT_READ_BYTES),
+            ("text.max_chars", self.max_chars, MAX_TEXT_CHARS),
+            (
+                "text.excerpt_max_chars",
+                self.excerpt_max_chars,
+                MAX_TEXT_CHARS,
+            ),
         ])
     }
 }
@@ -132,18 +151,34 @@ impl Validate for OfficeParseProfile {
     fn validate(&self) -> Result<(), String> {
         require_non_empty(&self.primary_backend, 1024, "primary_backend")?;
         validate_positive_limits(&[
-            ("excel_max_sheets", self.excel_max_sheets, 1024),
-            ("excel_max_rows", self.excel_max_rows, 1_048_576),
-            ("excel_max_columns", self.excel_max_columns, 16_384),
-            ("docx_max_paragraphs", self.docx_max_paragraphs, 1_000_000),
-            ("docx_max_tables", self.docx_max_tables, 100_000),
-            ("docx_table_max_rows", self.docx_table_max_rows, 1_048_576),
-            ("docx_table_max_cols", self.docx_table_max_cols, 16_384),
-            ("pptx_max_slides", self.pptx_max_slides, 100_000),
+            ("excel_max_sheets", self.excel_max_sheets, MAX_EXCEL_SHEETS),
+            ("excel_max_rows", self.excel_max_rows, MAX_SHEET_ROWS),
+            (
+                "excel_max_columns",
+                self.excel_max_columns,
+                MAX_SHEET_COLUMNS,
+            ),
+            (
+                "docx_max_paragraphs",
+                self.docx_max_paragraphs,
+                MAX_DOCX_PARAGRAPHS,
+            ),
+            ("docx_max_tables", self.docx_max_tables, MAX_DOCX_TABLES),
+            (
+                "docx_table_max_rows",
+                self.docx_table_max_rows,
+                MAX_DOCX_TABLE_ROWS,
+            ),
+            (
+                "docx_table_max_cols",
+                self.docx_table_max_cols,
+                MAX_DOCX_TABLE_COLUMNS,
+            ),
+            ("pptx_max_slides", self.pptx_max_slides, MAX_PPTX_SLIDES),
             (
                 "document_excerpt_max_chars",
                 self.document_excerpt_max_chars,
-                10_000_000,
+                MAX_DOCUMENT_EXCERPT_CHARS,
             ),
         ])
     }
@@ -166,7 +201,7 @@ pub struct PdfParseProfile {
 }
 
 fn legacy_pdf_selection_policy() -> String {
-    "pdf_text_presence_v1".into()
+    super::pdf_audit::PDF_TEXT_PRESENCE_V1.into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

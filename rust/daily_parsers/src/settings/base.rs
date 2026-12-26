@@ -22,14 +22,39 @@ pub enum ReportMode {
 pub const OCR_BACKEND: &str = "rust_pdfium_ocr_v1";
 pub const OCR_RANGE_LABEL: &str = "offline_ocr_unverified";
 
+pub const DEFAULT_CLOUD_FILES_POLICY: &str = "local_only";
+pub(super) const CLOUD_ON_DEMAND: &str = "on_demand";
+
+// 只共享同一输入在配置、归一化、解析和缓存之间的硬上限。日报实际配额另行收紧。
+pub(super) const MIB: u64 = 1024 * 1024;
+pub(super) const MAX_WORKERS: u64 = 64;
+pub(super) const MAX_DISCOVERY_SECONDS: u64 = 3600;
+pub(super) const MAX_FILE_SECONDS: u64 = 3600;
+pub(crate) const MAX_INPUT_FILE_BYTES: u64 = 4096 * MIB;
+pub const MAX_XLSX_FILE_BYTES: u64 = 200 * MIB;
+pub(super) const MAX_EXCEL_SHEETS: u64 = 1024;
+pub(crate) const MAX_SHEET_ROWS: u64 = 1_048_576;
+pub(crate) const MAX_SHEET_COLUMNS: u64 = 16_384;
+pub(super) const MAX_DOCX_PARAGRAPHS: u64 = 1_000_000;
+pub(super) const MAX_DOCX_TABLES: u64 = 100_000;
+pub(super) const MAX_DOCX_TABLE_ROWS: u64 = 1_048_576;
+pub(super) const MAX_DOCX_TABLE_COLUMNS: u64 = 16_384;
+pub(super) const MAX_PPTX_SLIDES: u64 = 100_000;
+pub(super) const MAX_TEXT_READ_BYTES: u64 = 64 * MIB;
+pub(super) const MAX_TEXT_CHARS: u64 = 10_000_000;
+pub(crate) const MAX_DOCUMENT_EXCERPT_CHARS: u64 = 10_000_000;
+pub const MAX_PDF_PAGES: u64 = 10_000;
+
 pub trait Validate {
     fn validate(&self) -> Result<(), String>;
 }
 
 pub(super) fn validate_cloud_policy(value: &str) -> Result<(), String> {
     match value {
-        "local_only" | "on_demand" => Ok(()),
-        _ => Err("cloud_files_policy must be local_only or on_demand".into()),
+        DEFAULT_CLOUD_FILES_POLICY | CLOUD_ON_DEMAND => Ok(()),
+        _ => Err(format!(
+            "cloud_files_policy must be {DEFAULT_CLOUD_FILES_POLICY} or {CLOUD_ON_DEMAND}"
+        )),
     }
 }
 
@@ -173,7 +198,7 @@ pub(super) fn validate_extension_timeouts(
         require_range(
             *timeout,
             units_per_second,
-            3600 * units_per_second,
+            MAX_FILE_SECONDS * units_per_second,
             &value_field,
         )?;
     }

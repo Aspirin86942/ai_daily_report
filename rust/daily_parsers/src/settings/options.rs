@@ -1,7 +1,11 @@
 use super::base::{
     deserialize_optional_non_null, require_extension, require_range, require_relative_path,
     validate_cloud_policy, validate_csv_encodings, validate_extension_timeouts, validate_label,
-    validate_values, PdfImageOcrSettings, Validate,
+    validate_values, PdfImageOcrSettings, Validate, MAX_DISCOVERY_SECONDS,
+    MAX_DOCUMENT_EXCERPT_CHARS, MAX_DOCX_PARAGRAPHS, MAX_DOCX_TABLES, MAX_DOCX_TABLE_COLUMNS,
+    MAX_DOCX_TABLE_ROWS, MAX_EXCEL_SHEETS, MAX_FILE_SECONDS, MAX_INPUT_FILE_BYTES, MAX_PDF_PAGES,
+    MAX_PPTX_SLIDES, MAX_SHEET_COLUMNS, MAX_SHEET_ROWS, MAX_TEXT_CHARS, MAX_TEXT_READ_BYTES,
+    MAX_WORKERS, MAX_XLSX_FILE_BYTES, MIB,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,12 +16,12 @@ use std::collections::BTreeMap;
 // ---------------------------------------------------------------------------
 
 pub const ADMISSION_POLICY_VERSION: &str = "budget_refill_v3";
-pub const CLASSIFIER_POLICY_VERSION: &str = "pdf_text_presence_v2";
+pub const CLASSIFIER_POLICY_VERSION: &str = super::pdf_audit::PDF_TEXT_PRESENCE_V2;
 
 // Every override has the same wire contract: missing uses the profile default,
 // explicit null is invalid, and an absent setting is omitted when serializing.
 macro_rules! scanner_settings {
-    ($($field:ident: $value:ty $(=> [$min:literal, $max:literal])?),* $(,)?) => {
+    ($($field:ident: $value:ty $(=> [$min:literal, $max:expr])?),* $(,)?) => {
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct ScannerSettings {
@@ -47,33 +51,34 @@ scanner_settings! {
     excluded_dirs: Vec<String>,
     follow_symlinks: bool,
     cloud_files_policy: String,
-    max_workers: u64 => [1, 64],
-    max_file_size_mb: u64 => [1, 4096],
-    xlsx_max_file_size_mb: u64 => [1, 200],
-    discovery_timeout_seconds: u64 => [1, 3600],
-    file_timeout_seconds: u64 => [1, 3600],
+    max_workers: u64 => [1, MAX_WORKERS],
+    max_file_size_mb: u64 => [1, MAX_INPUT_FILE_BYTES / MIB],
+    xlsx_max_file_size_mb: u64 => [1, MAX_XLSX_FILE_BYTES / MIB],
+    discovery_timeout_seconds: u64 => [1, MAX_DISCOVERY_SECONDS],
+    file_timeout_seconds: u64 => [1, MAX_FILE_SECONDS],
     file_timeout_by_extension: BTreeMap<String, u64>,
     total_max_chars: u64 => [1, 10_000_000],
     context_max_chars: u64 => [100_000, 10_000_000],
     excerpt_priority_paths: Vec<String>,
     legacy_office_enabled: bool,
     pptx_include_notes: bool,
-    direct_text_max_bytes: u64 => [1, 67_108_864],
-    direct_text_read_bytes: u64 => [1, 67_108_864],
-    log_tail_read_bytes: u64 => [1, 67_108_864],
-    text_excerpt_max_chars: u64 => [1, 10_000_000],
-    excel_max_rows: u64 => [1, 1_048_576],
-    pdf_max_pages: u64 => [1, 10_000],
-    text_max_chars: u64 => [1, 10_000_000],
+    direct_text_max_bytes: u64 => [1, MAX_TEXT_READ_BYTES],
+    direct_text_read_bytes: u64 => [1, MAX_TEXT_READ_BYTES],
+    log_tail_read_bytes: u64 => [1, MAX_TEXT_READ_BYTES],
+    text_excerpt_max_chars: u64 => [1, MAX_TEXT_CHARS],
+    excel_max_rows: u64 => [1, MAX_SHEET_ROWS],
+    pdf_max_pages: u64 => [1, MAX_PDF_PAGES],
+    text_max_chars: u64 => [1, MAX_TEXT_CHARS],
     csv_encodings: Vec<String>,
-    excel_max_sheets: u64 => [1, 1024],
-    excel_max_columns: u64 => [1, 16_384],
-    docx_max_paragraphs: u64 => [1, 1_000_000],
-    docx_max_tables: u64 => [1, 100_000],
-    docx_table_max_rows: u64 => [1, 1_048_576],
-    docx_table_max_cols: u64 => [1, 16_384],
-    pptx_max_slides: u64 => [1, 100_000],
-    document_excerpt_max_chars: u64 => [1, 10_000_000],
+    excel_max_sheets: u64 => [1, MAX_EXCEL_SHEETS],
+    excel_max_columns: u64 => [1, MAX_SHEET_COLUMNS],
+    docx_max_paragraphs: u64 => [1, MAX_DOCX_PARAGRAPHS],
+    docx_max_tables: u64 => [1, MAX_DOCX_TABLES],
+    docx_table_max_rows: u64 => [1, MAX_DOCX_TABLE_ROWS],
+    docx_table_max_cols: u64 => [1, MAX_DOCX_TABLE_COLUMNS],
+    pptx_max_slides: u64 => [1, MAX_PPTX_SLIDES],
+    document_excerpt_max_chars: u64 => [1, MAX_DOCUMENT_EXCERPT_CHARS],
+    // 历史汇总配置只参与旧格式读回。现役解析额度改变时不应改写其合法范围。
     summary_excel_max_rows: u64 => [1, 1_048_576],
     summary_pdf_max_pages: u64 => [1, 10_000],
     summary_text_max_chars: u64 => [1, 10_000_000],

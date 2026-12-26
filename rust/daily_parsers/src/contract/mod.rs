@@ -2,6 +2,7 @@
 use crate::discovery::lower_extension;
 use crate::settings::{
     require_range as validate_range, require_source_version, validate_text_window,
+    MAX_DOCUMENT_EXCERPT_CHARS, MAX_INPUT_FILE_BYTES, MAX_PDF_PAGES,
 };
 use crate::settings::{OfficeParseProfile, Validate};
 pub use crate::settings::{PdfPageAudit, PdfPageObservation, SourceGuardKind, OCR_RANGE_LABEL};
@@ -121,11 +122,16 @@ impl ParserLimits {
                 excerpt_max_chars,
                 selected_pages,
             } => {
-                validate_range(*max_pages, 1, 10_000, "max_pages")?;
+                validate_range(*max_pages, 1, MAX_PDF_PAGES, "max_pages")?;
                 if let Some(pages) = selected_pages {
                     validate_selected_pages(pages, *max_pages)?;
                 }
-                validate_range(*excerpt_max_chars, 1, 10_000_000, "excerpt_max_chars")
+                validate_range(
+                    *excerpt_max_chars,
+                    1,
+                    MAX_DOCUMENT_EXCERPT_CHARS,
+                    "excerpt_max_chars",
+                )
             }
             Self::PdfImageOcr {
                 max_pages,
@@ -181,7 +187,7 @@ impl<L> ParseRequest<L> {
         validate_range(
             self.max_file_size_bytes,
             1,
-            4_294_967_296,
+            MAX_INPUT_FILE_BYTES,
             "max_file_size_bytes",
         )?;
         require_source_version(&self.expected_source_version, "expected_source_version")?;
@@ -247,7 +253,7 @@ pub struct ClassifyResult {
 
 impl ClassifyResult {
     pub fn validate_for_max_pages(&self, max_pages: u64) -> Result<(), String> {
-        validate_range(max_pages, 1, 10_000, "max_pages")?;
+        validate_range(max_pages, 1, MAX_PDF_PAGES, "max_pages")?;
         if let Some(audit) = &self.page_audit {
             audit.validate_counts(self.page_count, self.result_examined_pages)?;
         }

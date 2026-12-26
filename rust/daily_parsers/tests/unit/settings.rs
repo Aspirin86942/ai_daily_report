@@ -44,6 +44,120 @@ fn invalid_scanner_settings_are_rejected() {
 const DAILY_PROFILE: &str = include_str!("../settings_fixtures/normalized-settings-daily.json");
 
 #[test]
+fn raw_and_normalized_limits_agree_at_the_last_allowed_unit() {
+    // 独立保留已发布上限，防止两侧同时漂移。转换单位后分别多给 1 MiB 和 1 字节等。
+    let profile: Value = serde_json::from_str(DAILY_PROFILE).unwrap();
+    let check = |field: &str, limit: u64, path: &str, key: &str, converted: u64| {
+        for (extra, expected) in [(0, true), (1, false)] {
+            let raw: ScannerSettings =
+                serde_json::from_value(json!({ (field): limit + extra })).unwrap();
+            assert_eq!(raw.validate().is_ok(), expected, "{field} + {extra}");
+            let mut edited = profile.clone();
+            edited.pointer_mut(path).unwrap()[key] = json!(converted + extra);
+            let normalized: NormalizedScannerSettings = serde_json::from_value(edited).unwrap();
+            let valid = normalized
+                .execution
+                .validate()
+                .and_then(|_| normalized.parse.text.validate())
+                .and_then(|_| normalized.parse.office.validate());
+            assert_eq!(valid.is_ok(), expected, "{path}/{key} + {extra}");
+        }
+    };
+    for (raw, max, key, converted) in [
+        ("max_workers", 64, "max_workers", 64),
+        (
+            "max_file_size_mb",
+            4096,
+            "max_file_size_bytes",
+            4_294_967_296,
+        ),
+        (
+            "xlsx_max_file_size_mb",
+            200,
+            "xlsx_max_file_size_bytes",
+            209_715_200,
+        ),
+        ("file_timeout_seconds", 3600, "file_timeout_ms", 3_600_000),
+        (
+            "discovery_timeout_seconds",
+            3600,
+            "discovery_timeout_ms",
+            3_600_000,
+        ),
+    ] {
+        check(raw, max, "/execution", key, converted);
+    }
+    for (key, max) in [
+        ("excel_max_rows", 1_048_576),
+        ("excel_max_columns", 16_384),
+        ("excel_max_sheets", 1024),
+        ("docx_max_paragraphs", 1_000_000),
+        ("docx_max_tables", 100_000),
+        ("docx_table_max_rows", 1_048_576),
+        ("docx_table_max_cols", 16_384),
+        ("pptx_max_slides", 100_000),
+        ("document_excerpt_max_chars", 10_000_000),
+    ] {
+        check(key, max, "/parse/office", key, max);
+    }
+    for (raw, key, max) in [
+        ("direct_text_read_bytes", "read_head_bytes", 67_108_864),
+        ("log_tail_read_bytes", "read_tail_bytes", 67_108_864),
+        ("text_max_chars", "max_chars", 10_000_000),
+        ("text_excerpt_max_chars", "excerpt_max_chars", 10_000_000),
+    ] {
+        check(raw, max, "/parse/text", key, max);
+    }
+}
+
+#[test]
+fn pdf_limits_bound_raw_settings_requests_and_audited_page_counts() {
+    for (extra, expected) in [(0, true), (1, false)] {
+        let raw = ScannerSettings {
+            pdf_max_pages: Some(10_000 + extra),
+            ..Default::default()
+        };
+        assert_eq!(raw.validate().is_ok(), expected);
+        let audit = PdfPageAudit {
+            policy_version: "pdf_text_presence_v2".into(),
+            checked_pages: (1..=10_000 + extra).collect(),
+            observations: None,
+        };
+        assert_eq!(audit.validate().is_ok(), expected);
+        for (max_pages, excerpt_max_chars) in [(10_000 + extra, 1), (1, 10_000_000 + extra)] {
+            let limits = crate::contract::ParserLimits::Pdf {
+                max_pages,
+                excerpt_max_chars,
+                selected_pages: None,
+            };
+            assert_eq!(limits.validate().is_ok(), expected);
+        }
+    }
+}
+
+#[test]
+fn absent_pdf_policy_keeps_v1_sampling_and_new_profiles_use_v2() {
+    let old: PdfParseProfile = serde_json::from_value(json!({
+        "backend":"rust_pdfium_v3","max_pages":3,"excerpt_max_chars":128
+    }))
+    .unwrap();
+    assert_eq!(old.selection_policy_version, "pdf_text_presence_v1");
+    assert_eq!(
+        pdf_sample_pages(20, 3, &old.selection_policy_version),
+        [1, 2, 3]
+    );
+    assert_eq!(CLASSIFIER_POLICY_VERSION, "pdf_text_presence_v2");
+    assert_eq!(
+        pdf_sample_pages(20, 3, CLASSIFIER_POLICY_VERSION),
+        [1, 2, 20]
+    );
+    assert_eq!(
+        pdf_extraction_pages(20, 2, Some(5), None, CLASSIFIER_POLICY_VERSION),
+        [5, 20]
+    );
+}
+
+#[test]
 fn retained_normalized_profiles_round_trip() {
     for fixture in [
         DAILY_PROFILE,

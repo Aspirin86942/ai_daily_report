@@ -148,7 +148,7 @@ impl<'a> Scheduler<'a> {
             #[cfg(windows)]
             let batch = {
                 let mut batch = batch;
-                if profile.discovery.cloud_files_policy == "on_demand" {
+                if profile.discovery.allows_cloud_downloads() {
                     self.prepare_cloud_files(&mut batch, &mut attempts_left);
                 }
                 batch

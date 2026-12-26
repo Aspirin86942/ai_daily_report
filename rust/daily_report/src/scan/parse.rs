@@ -1,6 +1,6 @@
 use super::{
     cache::{CacheKey, CacheQuery, PdfNegative, PdfObservation, PdfWindow},
-    config::{DEFAULT_MAX_FILE_SIZE_BYTES, MAX_PARSED_FILE_CHARS},
+    config::{exceeds_file_chars, DEFAULT_MAX_FILE_SIZE_BYTES, MAX_PARSED_FILE_CHARS},
     pdf::{PdfClient, PdfClientError},
     source_guard::{observe, source_changed, source_sha256, Access, SourceGuard},
 };
@@ -674,7 +674,7 @@ fn parsed_outcome(
     if !file.accepts(&result)
         || result.file_path != file.file.path
         || result.observed_source_version != file.file.source_version
-        || result.content.chars().count() > MAX_PARSED_FILE_CHARS as usize
+        || exceeds_file_chars(&result.content)
         || result
             .evidence_audit
             .as_ref()

@@ -176,7 +176,7 @@ impl Scanner {
         let (found, resolved_root) = match discovery::discover_for_scan_until(
             &discovery_request,
             discovery_deadline,
-            profile.discovery.cloud_files_policy == "on_demand",
+            profile.discovery.allows_cloud_downloads(),
         ) {
             Ok((found, resolved)) => {
                 warnings.extend(found.issues.into_iter().map(|issue| {
