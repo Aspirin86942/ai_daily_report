@@ -609,36 +609,115 @@ fn failed_responses_keep_usage_evidence_and_the_reserved_audit() {
     }
     let config = llm();
     let full = selection(vec![row("a.xlsx", 1, "复核")]);
+    let failures = [
+        (
+            429,
+            br#"{"error":{"type":"insufficient_quota"},"usage":{"total_tokens":7,"request_audit":"forged"}}"#.as_slice(),
+            "MODEL_QUOTA_EXHAUSTED",
+            Some(7),
+        ),
+        (
+            429,
+            br#"{"error":{"code":"PRIVATE-CODE","type":"INSUFFICIENT_QUOTA","message":"PRIVATE-BODY"},"usage":{"total_tokens":3}}"#,
+            "MODEL_QUOTA_EXHAUSTED",
+            Some(3),
+        ),
+        (
+            429,
+            br#"{"code":"PRIVATE-ROOT","message":"no\n credits   remaining: PRIVATE-NOTE"}"#,
+            "MODEL_QUOTA_EXHAUSTED",
+            None,
+        ),
+        (
+            401,
+            br#"{"error":{"message":"Invalid API key: PRIVATE-KEY","code":"invalid_api_key_PRIVATE"}}"#,
+            "MODEL_AUTH_FAILED",
+            None,
+        ),
+        (
+            403,
+            br#"{"error":{"type":"PRIVATE-TYPE"}}"#,
+            "MODEL_AUTH_FAILED",
+            None,
+        ),
+        (
+            500,
+            br#"{"error":{"code":"rate_limit_exceeded","message":"PRIVATE-INPUT"}}"#,
+            "MODEL_HTTP_ERROR",
+            None,
+        ),
+        (
+            200,
+            br#"{"choices":[{"finish_reason":"length"}],"usage":{"total_tokens":8}}"#,
+            "MODEL_OUTPUT_TRUNCATED",
+            Some(8),
+        ),
+        (
+            200,
+            br#"{"choices":[{"finish_reason":"stop","message":{"refusal":"no"}}],"usage":{"total_tokens":9}}"#,
+            "MODEL_RESPONSE_INVALID",
+            Some(9),
+        ),
+        (
+            200,
+            br#"{"choices":[],"usage":{"total_tokens":10}}"#,
+            "MODEL_RESPONSE_INVALID",
+            Some(10),
+        ),
+        (
+            200,
+            br#"{"choices":[],"usage":[{"total_tokens":42}]}"#,
+            "MODEL_RESPONSE_INVALID",
+            None,
+        ),
+        (
+            401,
+            b"not-json",
+            "MODEL_AUTH_FAILED",
+            None,
+        ),
+        (
+            200,
+            b"\xff",
+            "MODEL_RESPONSE_INVALID",
+            None,
+        ),
+    ];
     for plan in [
         prepare_detailed_scan(&config, &context(), &full).unwrap(),
         bounded_plan(&config, &full),
     ] {
-        for (status, body, code, tokens) in [
-        (429, br#"{"error":{"type":"insufficient_quota"},"usage":{"total_tokens":7,"request_audit":"forged"}}"#.as_slice(), "MODEL_QUOTA_EXHAUSTED", json!(7)),
-        (200, br#"{"choices":[{"finish_reason":"length"}],"usage":{"total_tokens":8}}"#, "MODEL_OUTPUT_TRUNCATED", json!(8)),
-        (200, br#"{"choices":[{"finish_reason":"stop","message":{"refusal":"no"}}],"usage":{"total_tokens":9}}"#, "MODEL_RESPONSE_INVALID", json!(9)),
-        (200, br#"{"choices":[],"usage":{"total_tokens":10}}"#, "MODEL_RESPONSE_INVALID", json!(10)),
-        (200, br#"{"choices":[],"usage":[{"total_tokens":42}]}"#, "MODEL_RESPONSE_INVALID", Value::Null),
-        (401, b"not-json", "MODEL_AUTH_FAILED", Value::Null),
-        (200, b"\xff", "MODEL_RESPONSE_INVALID", Value::Null),
-    ] {
-        let fixture = QuotaRun::new(&plan);
-        let service = Service(status, body);
-        let error = fixture.runner(&config, &service).execute(&plan).unwrap_err();
-        assert_eq!(error.code, code);
-        let calls = fixture.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["status"], "failed");
-        assert_eq!(calls[0]["error_code"], code);
-        assert_eq!(calls[0]["response_sha256"], digest(body));
-        let usage: Value = serde_json::from_str(calls[0]["usage_json"].as_str().unwrap()).unwrap();
-        assert_eq!(usage["total_tokens"], tokens);
-        assert_eq!(usage["request_audit"]["model_plan_version"], plan.version);
-        if tokens.is_null() {
-            assert_eq!(usage.as_object().unwrap().len(), 2);
-            assert!(usage.get("job_id").is_some());
+        for &(status, body, code, tokens) in &failures {
+            let fixture = QuotaRun::new(&plan);
+            let service = Service(status, body);
+            let error = fixture
+                .runner(&config, &service)
+                .execute(&plan)
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            // CLI 与调度日志都使用此对象。摘要不能转发上游任意字段，原始响应仍须独立留证。
+            let diagnostic = error.as_json();
+            assert_eq!(diagnostic["retryable"], false);
+            assert!(!diagnostic.to_string().contains("PRIVATE-"));
+            if status >= 400 {
+                assert!(error
+                    .message
+                    .starts_with(&format!("模型服务返回 HTTP {status}")));
+            }
+            let calls = fixture.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["status"], "failed");
+            assert_eq!(calls[0]["error_code"], code);
+            assert_eq!(calls[0]["response_sha256"], digest(body));
+            let usage: Value =
+                serde_json::from_str(calls[0]["usage_json"].as_str().unwrap()).unwrap();
+            assert_eq!(usage["total_tokens"], json!(tokens));
+            assert_eq!(usage["request_audit"]["model_plan_version"], plan.version);
+            if tokens.is_none() {
+                assert_eq!(usage.as_object().unwrap().len(), 2);
+                assert!(usage.get("job_id").is_some());
+            }
         }
-    }
     }
 }
 

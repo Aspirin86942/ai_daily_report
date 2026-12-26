@@ -78,62 +78,69 @@ fn decode_success(
     validation::validate_response(frozen, content)
 }
 
-fn http_error_field(value: Option<&Value>) -> Option<String> {
-    let text = value?
-        .as_str()?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!text.is_empty()).then_some(text)
+const QUOTA_TAGS: [&str; 4] = [
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "quota_exceeded",
+    "billing_hard_limit_reached",
+];
+
+// 上游的 code、type 也可能包含密钥或请求原文。诊断只能使用本地常量，原始响应另行审计。
+fn diagnostic_tag(value: Option<&Value>) -> Option<&'static str> {
+    let tag = value?.as_str()?.trim();
+    QUOTA_TAGS
+        .into_iter()
+        .chain(["rate_limit_exceeded", "invalid_api_key"])
+        .find(|known| tag.eq_ignore_ascii_case(known))
 }
 
-fn quota_exhausted(code: Option<&str>, kind: Option<&str>, message: Option<&str>) -> bool {
-    let tagged = [code, kind].into_iter().flatten().any(|tag| {
-        matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "insufficient_quota"
-                | "credit_balance_exhausted"
-                | "quota_exceeded"
-                | "billing_hard_limit_reached"
-        )
-    });
-    tagged
-        || message.is_some_and(|message| {
-            let lower = message.to_ascii_lowercase();
-            [
-                "no credits remaining",
-                "credit_balance_exhausted",
-                "insufficient_quota",
-                "insufficient balance",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-        })
+fn quota_exhausted(tags: [Option<&str>; 2], message: &str) -> bool {
+    if tags
+        .into_iter()
+        .flatten()
+        .any(|tag| QUOTA_TAGS.contains(&tag))
+    {
+        return true;
+    }
+    // 保留旧分类对混合空白和大小写的处理，避免为长错误页的每个词分配切片。
+    let mut lower = String::with_capacity(message.len());
+    for token in message.split_whitespace() {
+        if !lower.is_empty() {
+            lower.push(' ');
+        }
+        lower.push_str(token);
+    }
+    lower.make_ascii_lowercase();
+    [
+        "no credits remaining",
+        "credit_balance_exhausted",
+        "insufficient_quota",
+        "insufficient balance",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn classify_http_error(status: u16, parsed: &Value) -> ReportError {
     let field = |key: &str| parsed["error"].get(key).or_else(|| parsed.get(key));
-    let code = http_error_field(field("code"));
-    let kind = http_error_field(parsed["error"].get("type"));
-    let message = http_error_field(field("message"));
+    let code = diagnostic_tag(field("code"));
+    let kind = diagnostic_tag(parsed["error"].get("type"));
+    let message = field("message").and_then(Value::as_str).unwrap_or_default();
     let classification = match status {
-        429 if quota_exhausted(code.as_deref(), kind.as_deref(), message.as_deref()) => {
-            "MODEL_QUOTA_EXHAUSTED"
-        }
+        429 if quota_exhausted([code, kind], message) => "MODEL_QUOTA_EXHAUSTED",
         401 | 403 => "MODEL_AUTH_FAILED",
         _ => "MODEL_HTTP_ERROR",
     };
-    let detail = match (code.or(kind), message) {
-        (Some(tag), Some(message)) if !message.contains(&tag) => format!("{tag}: {message}"),
-        (_, Some(message)) => message,
-        (tag, None) => tag.unwrap_or_default(),
+    let detail = code.or(kind).or_else(|| {
+        message
+            .split_whitespace()
+            .eq(["Invalid", "API", "key"])
+            .then_some("Invalid API key")
+    });
+    let summary = match detail {
+        Some(tag) => format!("模型服务返回 HTTP {status}（{tag}）"),
+        None => format!("模型服务返回 HTTP {status}"),
     };
-    let mut summary = format!("模型服务返回 HTTP {status}");
-    if !detail.is_empty() {
-        summary.push('（');
-        summary.extend(detail.chars().take(160));
-        summary.push('）');
-    }
     ReportError::new(classification, summary)
 }
 
