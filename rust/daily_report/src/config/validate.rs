@@ -8,6 +8,10 @@ use chrono::Utc;
 use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
 
+fn chat_endpoint(base: &str) -> String {
+    format!("{base}/chat/completions")
+}
+
 impl Llm {
     fn api_base(&self) -> &str {
         match self.base_url.trim() {
@@ -18,13 +22,27 @@ impl Llm {
     }
 
     fn magpie_native_endpoint(&self) -> Result<Option<&'static str>, ReportError> {
-        let local = self.api_base() == MAGPIE_BASE_URL;
+        let base = self.api_base();
+        let bochu = self.model_id.starts_with("bochu/deepseek");
         let codex = self.model_id.strip_prefix("codex/");
-        // 目录记录上游原生接口。两种本机模型都通过 Magpie 的 Chat 入口发送。
-        let native = match self.provider.as_str() {
-            "deepseek" if self.model_id.starts_with("bochu/deepseek") => {
-                Some("/v1/chat/completions")
+        if !self.local_magpie {
+            // 比较实际请求地址。先规范化基础地址会漏掉以 /. 或 /.. 结尾的等价路径。
+            // 同地址的历史 openai/* 网关仍走原认证流程。
+            if (bochu || codex.is_some())
+                && url::Url::parse(&chat_endpoint(base))
+                    .is_ok_and(|url| url.as_str() == chat_endpoint(MAGPIE_BASE_URL))
+            {
+                return Err(invalid("llm.local_magpie"));
             }
+            return Ok(None);
+        }
+        // 主动启用本机路由时仍要求固定地址，与 Windows 任务读回契约一致。
+        if base != MAGPIE_BASE_URL {
+            return Err(invalid("llm.local_magpie"));
+        }
+        // 目录记录上游原生接口。两种本机模型都通过 Magpie 的 Chat 入口发送。
+        match self.provider.as_str() {
+            "deepseek" if bochu => Ok(Some("/v1/chat/completions")),
             "openai"
                 if codex.is_some_and(|id| {
                     id.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -33,17 +51,10 @@ impl Llm {
                             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 }) =>
             {
-                Some("/v1/responses")
+                Ok(Some("/v1/responses"))
             }
-            _ => None,
-        };
-        // 漏配开关或错配 Codex 名称时不能把网关凭据转给本机代理。
-        if self.local_magpie != (local && native.is_some())
-            || (local && codex.is_some() && !self.local_magpie)
-        {
-            return Err(invalid("llm.local_magpie"));
+            _ => Err(invalid("llm.local_magpie")),
         }
-        Ok(native.filter(|_| local))
     }
 
     pub(crate) fn verified_token_limits(&self) -> Result<(u64, u64), ReportError> {
@@ -143,7 +154,7 @@ impl AppConfig {
     }
 
     pub fn endpoint(&self) -> String {
-        format!("{}/chat/completions", self.llm.api_base())
+        chat_endpoint(self.llm.api_base())
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {

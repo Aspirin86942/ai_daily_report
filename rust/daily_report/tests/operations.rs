@@ -129,6 +129,84 @@ fn gateway_authorizes_only_the_post_and_bounds_response_bytes() {
 }
 
 #[test]
+fn magpie_equivalent_urls_cannot_be_loaded_as_authenticated_gateways() {
+    let (dir, _) = fixture();
+    for url in [
+        "http://127.0.0.1:3425/v1",
+        "HTTP://127.0.0.1:3425/v1",
+        "http://127.1:3425/v1",
+        "http://127.0.0.1:03425/old/../v1",
+        "http://127.0.0.1:3425/v1/.",
+        "http://127.0.0.1:3425/v1/old/..",
+        "http://127.0.0.1:3425/v1/%2e",
+    ] {
+        for (provider, model) in [
+            ("openai", "codex/gpt-6.2-sol"),
+            ("deepseek", "bochu/deepseek-flash"),
+            ("openai", "bochu/deepseek-flash"),
+            ("deepseek", "codex/"),
+        ] {
+            let env = BTreeMap::from([
+                ("DAILY_REPORT_LLM__PROVIDER".into(), provider.into()),
+                ("DAILY_REPORT_LLM__MODEL_ID".into(), model.into()),
+                ("DAILY_REPORT_LLM__BASE_URL".into(), url.into()),
+                ("OPENAI_API_KEY".into(), "synthetic-upstream-key".into()),
+                ("DEEPSEEK_API_KEY".into(), "synthetic-company-key".into()),
+            ]);
+            let result = AppConfig::load_with_env(dir.path(), None, &env);
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("accepted {model} at {url}"));
+            assert_eq!(error.code, "CONFIG_INVALID");
+            assert!(error.message.contains("llm.local_magpie"));
+        }
+    }
+}
+
+#[test]
+fn magpie_route_checks_preserve_explicit_gateway_and_legacy_openai_access() {
+    let (dir, _) = fixture();
+    let mut env = BTreeMap::from([
+        ("DAILY_REPORT_LLM__PROVIDER".into(), "openai".into()),
+        (
+            "DAILY_REPORT_LLM__MODEL_ID".into(),
+            "openai/gpt-6.1-terra".into(),
+        ),
+        (
+            "DAILY_REPORT_LLM__BASE_URL".into(),
+            "http://127.0.0.1:3425/v1".into(),
+        ),
+        ("OPENAI_API_KEY".into(), "synthetic-gateway-key".into()),
+    ]);
+    let load = |vars: &BTreeMap<String, String>| AppConfig::load_with_env(dir.path(), None, vars);
+    let mut legacy = load(&env).unwrap();
+    assert_eq!(legacy.api_key(), "synthetic-gateway-key");
+    assert!(!legacy.llm.local_magpie);
+    legacy.llm.model_id = "codex/gpt-6.2-sol".into();
+    legacy.llm.base_url = "HTTP://127.1:3425/v1/old/..".into();
+    let app = App::open(legacy, now()).unwrap();
+    assert_eq!(
+        app.transport.prepare().unwrap_err().code,
+        "MODEL_TRANSPORT_INVALID"
+    );
+    env.insert(
+        "DAILY_REPORT_LLM__MODEL_ID".into(),
+        "codex/gpt-6.2-sol".into(),
+    );
+    env.insert(
+        "DAILY_REPORT_LLM__BASE_URL".into(),
+        "https://gateway.example.org/v1".into(),
+    );
+    assert_eq!(load(&env).unwrap().api_key(), "synthetic-gateway-key");
+    env.insert("DAILY_REPORT_LLM__LOCAL_MAGPIE".into(), "true".into());
+    env.insert(
+        "DAILY_REPORT_LLM__BASE_URL".into(),
+        "HTTP://127.1:3425/v1".into(),
+    );
+    assert_eq!(load(&env).unwrap_err().code, "CONFIG_INVALID");
+}
+
+#[test]
 fn magpie_is_opt_in_local_only_and_never_inherits_provider_credentials() {
     let (dir, original) = fixture();
     let env = BTreeMap::from([
