@@ -17,7 +17,7 @@ mod tests;
 mod worker_path;
 
 use self::{
-    cache::{CacheBatch, CachedNegative, CachedParse, ScanCache},
+    cache::ScanCache,
     parse::{Candidate, Completed, Outcome, PDF},
     pdf::{pdf_worker_identity, PdfClient},
     scheduler::Scheduler,
@@ -263,7 +263,7 @@ impl Scanner {
             None
         };
         let mut snapshot_ms = parse::elapsed_ms(snapshot_started);
-        let mut batch = CacheBatch::default();
+        let mut snapshot = None;
         let mut parse_ms = 0;
         if snapshot_source.is_none() {
             let parse_started = Instant::now();
@@ -277,7 +277,7 @@ impl Scanner {
                         .any(|result| !result.reused && result.query.is_some())
             }) {
                 let manifest_started = Instant::now();
-                batch.snapshot = snapshot_manifest(&files, &scheduler, key)?;
+                snapshot = snapshot_manifest(&files, &scheduler, key)?;
                 snapshot_ms += parse::elapsed_ms(manifest_started);
             }
         }
@@ -297,39 +297,8 @@ impl Scanner {
             Some(files) => evidence::assemble::<true>(scan, files),
             None => evidence::assemble::<false>(scan, &mut Vec::new()),
         };
-        for completed in files
-            .into_iter()
-            .flat_map(|file| [file.completed, file.ocr.map(|ocr| *ocr)])
-            .flatten()
-        {
-            if completed.reused {
-                continue;
-            }
-            let Some(query) = completed.query else {
-                continue;
-            };
-            match completed.outcome {
-                Outcome::Parsed {
-                    result,
-                    source_sha256,
-                    ..
-                } => batch.parsed.push(CachedParse {
-                    query,
-                    result: *result,
-                    source_sha256,
-                    pdf_observation: completed.pdf.and_then(|pdf| pdf.into_observation()),
-                }),
-                Outcome::Negative(kind) => {
-                    if let Some(evidence) = completed.pdf.and_then(|pdf| pdf.into_negative(kind)) {
-                        batch.negatives.push(CachedNegative { query, evidence });
-                    }
-                }
-                _ => {}
-            }
-        }
-        batch.hits = std::mem::take(&mut scheduler.hits).into_used();
-        result.stats.refill_rounds = std::mem::take(&mut scheduler.rounds);
-        drop(scheduler);
+        let (batch, rounds) = scheduler.finish(files, snapshot);
+        result.stats.refill_rounds = rounds;
         let commit_started = Instant::now();
         if let Err(error) = cache.commit(batch) {
             if result.status == EngineStatus::Ok {

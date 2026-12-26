@@ -1,3 +1,4 @@
+use super::cache::{CacheBatch, CachedNegative};
 use super::*;
 use crate::scan::sources::ScannedFile;
 use daily_parsers::{
@@ -1480,6 +1481,47 @@ fn real_pdf_reservations_refund_only_before_dispatch_on_access_denial() {
     let restored = run(&scanner);
     assert!(restored.stats.snapshot_hit);
     assert_same_admission(&baseline, &restored);
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "requires a matching PDF worker and PDFium")]
+fn real_pdf_mixed_scan_refreshes_hits_without_rewriting_cached_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = scan_test_worker();
+    let scanner = fixture(tmp.path(), json!({"max_workers": 1}), Some(&worker));
+    let root = tmp.path().join("input");
+    fs::write(root.join("old.md"), "Existing content 12").unwrap();
+    fs::write(root.join("blank.pdf"), pdf(&[None])).unwrap();
+    let cold = run(&scanner);
+    assert_eq!(cold.stats.parse_attempt_count, 1);
+    assert_eq!(cold.stats.classify_attempt_count, 1);
+    let db = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
+    // 写入时刻和访问日采用不同标记，命中只能刷新访问日，不能覆盖已有解析和负结果。
+    for table in ["parse_cache", "pdf_negative_cache"] {
+        assert_eq!(
+            db.execute(
+                &format!("UPDATE {table} SET written_at_ms=1, last_access_day=1"),
+                []
+            )
+            .unwrap(),
+            1
+        );
+    }
+    fs::write(root.join("new.md"), "New content 34").unwrap();
+    let (mixed, observed) = run_benchmark(&scanner);
+    assert!(!mixed.stats.snapshot_hit);
+    assert_eq!(mixed.stats.parse_attempt_count, 1);
+    assert_eq!(mixed.stats.classify_attempt_count, 0);
+    assert!(pdf_runtime(&observed).any(|pdf| pdf.reused && pdf.requests == 0));
+    for (table, total) in [("parse_cache", 2), ("pdf_negative_cache", 1)] {
+        let sql =
+            format!("SELECT count(*), sum(written_at_ms=1), min(last_access_day)>1 FROM {table}");
+        let actual: (i64, i64, bool) = db.query_row(&sql, [], |row| row.try_into()).unwrap();
+        assert_eq!(actual, (total, 1, true), "{table}");
+    }
+    let replay = run(&scanner);
+    assert!(replay.stats.snapshot_hit);
+    assert_same_admission(&mixed, &replay);
 }
 
 #[test]

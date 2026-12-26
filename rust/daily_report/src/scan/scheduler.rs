@@ -1,7 +1,7 @@
 use super::{
     cache::{
-        CacheHits, CacheKey, CacheQuery, CacheValue, PdfNegative, PdfObservation, PdfWindow,
-        ScanCache,
+        CacheBatch, CacheHits, CacheKey, CacheQuery, CacheSnapshot, CacheValue, CachedNegative,
+        CachedParse, PdfNegative, PdfObservation, PdfWindow, ScanCache,
     },
     config::{char_budget, MIB},
     parse::{self, Candidate, Completed, Outcome, PdfScan, PDF},
@@ -178,6 +178,48 @@ impl<'a> Scheduler<'a> {
         SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
         self.run_waves(files, cache, pdf_identity, None)?;
         Ok(())
+    }
+
+    // 摘录和审计读取完结果后，只能结算一次。先原生结果后 OCR，命中仅刷新实际使用的记录。
+    // 消耗调度器可保证提交缓存前释放线程池和 PDF 子进程。
+    pub fn finish(
+        self,
+        files: Vec<Candidate>,
+        snapshot: Option<CacheSnapshot>,
+    ) -> (CacheBatch, Vec<RefillRoundAudit>) {
+        let mut batch = CacheBatch {
+            snapshot,
+            ..CacheBatch::default()
+        };
+        for completed in files
+            .into_iter()
+            .flat_map(|file| [file.completed, file.ocr.map(|ocr| *ocr)])
+            .flatten()
+        {
+            let (false, Some(query)) = (completed.reused, completed.query) else {
+                continue;
+            };
+            match completed.outcome {
+                Outcome::Parsed {
+                    result,
+                    source_sha256,
+                    ..
+                } => batch.parsed.push(CachedParse {
+                    query,
+                    result: *result,
+                    source_sha256,
+                    pdf_observation: completed.pdf.and_then(|pdf| pdf.into_observation()),
+                }),
+                Outcome::Negative(kind) => {
+                    if let Some(evidence) = completed.pdf.and_then(|pdf| pdf.into_negative(kind)) {
+                        batch.negatives.push(CachedNegative { query, evidence });
+                    }
+                }
+                Outcome::Failed { .. } | Outcome::Omitted(_) => {}
+            }
+        }
+        batch.hits = self.hits.into_used();
+        (batch, self.rounds)
     }
 
     pub(super) fn discard_replay(&mut self, untouched: bool) {
