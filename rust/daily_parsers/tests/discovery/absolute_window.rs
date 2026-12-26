@@ -602,7 +602,54 @@ fn directory_redirection_is_checked_even_when_link_creation_needs_a_fallback() {
         assert!(report.files.is_empty());
         assert_eq!(report.issues.len(), 1);
         assert_eq!(report.issues[0].kind, kind);
+        if follow {
+            assert_eq!(report.issues[0].message, "link target is outside work_dir");
+        }
     }
+}
+
+#[test]
+fn followed_directory_aliases_keep_the_first_path_and_diagnose_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    write_at(base, "real/note.md", "2026-10-11T10:00:00Z");
+    redirect::link_directory(&base.join("real"), &base.join("alias"));
+    redirect::link_directory(base, &base.join("back"));
+    let mut input = request(base);
+    input.follow_symlinks = true;
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let report = discover_files_until(&input, stop).unwrap();
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(
+        std::path::Path::new(&report.files[0].path),
+        base.join("alias/note.md")
+    );
+    assert!(report.files[0].still_at_discovered_path(&base.canonicalize().unwrap()));
+    assert_eq!(report.issues.len(), 2);
+    assert_eq!(report.issues[0].kind, DiscoveryIssueKind::Walk);
+    assert_eq!(report.issues[0].message, "directory link cycle");
+    assert_eq!(report.issues[1].kind, DiscoveryIssueKind::Alias);
+    assert_eq!(
+        std::path::Path::new(report.issues[1].path.as_deref().unwrap()),
+        base.join("real/note.md")
+    );
+}
+
+#[test]
+fn unresolved_link_keeps_the_outside_root_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("real");
+    fs::create_dir(&target).unwrap();
+    redirect::link_directory(&target, &root.join("alias"));
+    fs::rename(target, root.join("moved")).unwrap();
+    let mut input = request(root);
+    input.follow_symlinks = true;
+    let report = discover_files_with_diagnostics(&input).unwrap();
+    assert!(report.files.is_empty());
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].kind, DiscoveryIssueKind::OutsideRoot);
+    assert_eq!(report.issues[0].message, "link target is outside work_dir");
 }
 
 #[test]

@@ -109,67 +109,86 @@ pub(super) fn visit_files(
                     continue;
                 }
             }
-            let issue = match inspected {
+            // 普通项保留枚举时的类型。只有已准入的链接改用目标类型，筛选和报告仍用链接名。
+            let (kind, access, metadata) = match inspected {
                 Ok((EntryAccess::CloudUnavailable, metadata)) if eligible && kind.is_file() => {
-                    // 只把占位文件的目录元数据交给日期筛选，绝不打开目录占位符。
-                    visit(path, &metadata, EntryAccess::CloudUnavailable, report)?;
-                    continue;
+                    (kind, EntryAccess::CloudUnavailable, metadata)
                 }
                 Ok((access @ (EntryAccess::Local | EntryAccess::LocalCloud), metadata)) => {
-                    if kind.is_dir() {
-                        pending.push((path, ancestors.clone()));
-                    } else if eligible {
-                        visit(path, &metadata, access, report)?;
-                    }
-                    continue;
+                    (kind, access, metadata)
                 }
                 Ok((EntryAccess::Link, _)) if request.follow_symlinks => {
-                    check(&path)?;
-                    match fs::canonicalize(&path) {
-                        Ok(target) if target.starts_with(root) => {
-                            check(&target)?;
-                            match fs::metadata(&target) {
-                                Ok(meta) if meta.is_dir() => {
-                                    pending.push((path, ancestors.clone()))
-                                }
-                                Ok(meta) if eligible => {
-                                    visit(path, &meta, EntryAccess::Link, report)?
-                                }
-                                Ok(_) => {}
-                                Err(error) => report.record_issue(
-                                    DiscoveryIssueKind::Metadata,
-                                    &path,
-                                    error.to_string(),
-                                ),
-                            }
-                            continue;
-                        }
-                        _ => (
-                            DiscoveryIssueKind::OutsideRoot,
-                            "link target is outside work_dir",
-                        ),
-                    }
+                    let Some(metadata) = link_metadata(&path, root, check, report)? else {
+                        continue;
+                    };
+                    (metadata.file_type(), EntryAccess::Link, metadata)
                 }
                 Ok((EntryAccess::Link, _)) => {
-                    (DiscoveryIssueKind::LinkExcluded, "link traversal disabled")
+                    report.record_issue(
+                        DiscoveryIssueKind::LinkExcluded,
+                        &path,
+                        "link traversal disabled".into(),
+                    );
+                    continue;
                 }
                 Ok((EntryAccess::CloudUnavailable, _)) => {
                     report.record_cloud_unavailable(&path);
                     continue;
                 }
-                Ok((EntryAccess::UnknownReparse, _)) => (
-                    DiscoveryIssueKind::UnknownReparse,
-                    "unknown reparse tag excluded",
-                ),
-                Err(_) => (
-                    DiscoveryIssueKind::Metadata,
-                    "cannot inspect entry metadata",
-                ),
+                Ok((EntryAccess::UnknownReparse, _)) => {
+                    report.record_issue(
+                        DiscoveryIssueKind::UnknownReparse,
+                        &path,
+                        "unknown reparse tag excluded".into(),
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    report.record_issue(
+                        DiscoveryIssueKind::Metadata,
+                        &path,
+                        "cannot inspect entry metadata".into(),
+                    );
+                    continue;
+                }
             };
-            report.record_issue(issue.0, &path, issue.1.into());
+            if kind.is_dir() {
+                pending.push((path, ancestors.clone()));
+            } else if eligible {
+                visit(path, &metadata, access, report)?;
+            }
         }
     }
     Ok(())
+}
+
+// 越界或无法解析的链接保留旧诊断。只有完成路径校验才能读取目标元数据，超时必须向上传播。
+fn link_metadata(
+    path: &Path,
+    root: &Path,
+    check: &impl Fn(&Path) -> io::Result<()>,
+    report: &mut DiscoveryReport,
+) -> io::Result<Option<Metadata>> {
+    check(path)?;
+    let target = match fs::canonicalize(path) {
+        Ok(target) if target.starts_with(root) => target,
+        _ => {
+            report.record_issue(
+                DiscoveryIssueKind::OutsideRoot,
+                path,
+                "link target is outside work_dir".into(),
+            );
+            return Ok(None);
+        }
+    };
+    check(&target)?;
+    match fs::metadata(&target) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) => {
+            report.record_issue(DiscoveryIssueKind::Metadata, path, error.to_string());
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(windows)]
