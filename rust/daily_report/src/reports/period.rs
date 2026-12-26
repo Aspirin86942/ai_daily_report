@@ -1,10 +1,6 @@
 use crate::{types::Period, ReportError};
 use serde_json::Value;
 
-fn invalid() -> ReportError {
-    ReportError::new("MODEL_RESPONSE_INVALID", "模型响应结构、内容范围或引用无效")
-}
-
 type PeriodField = (&'static str, Option<&'static str>);
 
 pub(crate) fn fields(kind: &str) -> Result<&'static [PeriodField], ReportError> {
@@ -27,13 +23,15 @@ pub(crate) fn fields(kind: &str) -> Result<&'static [PeriodField], ReportError> 
             ("work_summary", Some("工作总结")),
             ("next_plan", Some("下步计划")),
         ]),
-        _ => Err(invalid()),
+        _ => Err(ReportError::invalid_model_response()),
     }
 }
 
 pub fn validate_identity(kind: &str, value: &Value) -> Result<String, ReportError> {
     let fields = fields(kind)?;
-    let object = value.as_object().ok_or_else(invalid)?;
+    let object = value
+        .as_object()
+        .ok_or_else(ReportError::invalid_model_response)?;
     if object.len() != fields.len()
         || fields.iter().any(|&(field, _)| {
             object
@@ -42,13 +40,15 @@ pub fn validate_identity(kind: &str, value: &Value) -> Result<String, ReportErro
                 .is_none_or(|s| s.chars().count() > 20_000)
         })
     {
-        return Err(invalid());
+        return Err(ReportError::invalid_model_response());
     }
-    let label = value[fields[0].0].as_str().ok_or_else(invalid)?;
+    let label = value[fields[0].0]
+        .as_str()
+        .ok_or_else(ReportError::invalid_model_response)?;
     let period = if kind == "weekly" {
         let week = Period::weekly(label)?;
         if value["date_range"] != format!("{} ~ {}", week.start, week.end) {
-            return Err(invalid());
+            return Err(ReportError::invalid_model_response());
         }
         week
     } else {

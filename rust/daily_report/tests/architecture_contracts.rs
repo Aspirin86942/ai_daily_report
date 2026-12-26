@@ -647,6 +647,22 @@ fn single_source_of_truth_invariants() {
         &["personal/step.rs"],
         |tokens| tokens.strings.contains("summary_prompt_version"),
     );
+    for marker in [
+        "REPORT_ALREADY_RUNNING",
+        "IO_FAILED",
+        "PROCESSING_READ_FAILED",
+        "MAGPIE_UNAVAILABLE",
+        "MODEL_CONNECTION_FAILED",
+        "MODEL_CONNECT_TIMEOUT",
+        "MODEL_RESPONSE_INTERRUPTED",
+        "MODEL_TIMEOUT",
+        "MODEL_RESPONSE_INVALID",
+        "模型响应结构、内容范围或引用无效",
+    ] {
+        assert_owners(marker, report, &["lib.rs"], |tokens| {
+            tokens.strings.contains(marker)
+        });
+    }
     assert_owners(
         "CLI and scheduled error fields",
         report,

@@ -12,6 +12,99 @@ fn now() -> DateTime<Utc> {
 }
 
 #[test]
+fn retryable_errors_keep_their_cli_and_scheduler_contract() {
+    for code in [
+        "REPORT_ALREADY_RUNNING",
+        "IO_FAILED",
+        "PROCESSING_READ_FAILED",
+        "MAGPIE_UNAVAILABLE",
+    ] {
+        let error = ReportError::new(code, "失败");
+        assert_eq!(
+            error.as_json(),
+            json!({"error_code": code, "message": "失败", "retryable": true})
+        );
+    }
+    for code in [
+        "MODEL_TIMEOUT_OTHER",
+        "MODEL_CALL_RESULT_UNKNOWN",
+        "MAGPIE_INVALID",
+        "PROCESSING_CACHE_FULL",
+        "OTHER",
+    ] {
+        assert!(!ReportError::new(code, "").retryable(), "{code}");
+    }
+    let io = ReportError::from(std::io::Error::other("读取失败"));
+    assert_eq!(io.code, "IO_FAILED");
+    assert!(io.retryable());
+}
+
+#[test]
+fn transport_failures_retain_their_specific_code_and_retry_policy() {
+    use ai_daily_report::model::transport::TransportFailure;
+
+    for (failure, expected, retryable) in [
+        (
+            TransportFailure::Connection,
+            "MODEL_CONNECTION_FAILED",
+            true,
+        ),
+        (
+            TransportFailure::ConnectTimeout,
+            "MODEL_CONNECT_TIMEOUT",
+            true,
+        ),
+        (
+            TransportFailure::Interrupted,
+            "MODEL_RESPONSE_INTERRUPTED",
+            true,
+        ),
+        (TransportFailure::Timeout, "MODEL_TIMEOUT", true),
+        (
+            TransportFailure::InvalidResponse,
+            "MODEL_RESPONSE_TOO_LARGE",
+            false,
+        ),
+        (
+            TransportFailure::Configuration,
+            "MODEL_TRANSPORT_INVALID",
+            false,
+        ),
+        (
+            TransportFailure::PermissionDenied,
+            "ARCHIVE_MODEL_PERMISSION_DENIED",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            ReportError::new(failure.code(), "失败").as_json(),
+            json!({"error_code": expected, "message": "失败", "retryable": retryable}),
+            "{failure:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_personal_and_historical_model_responses_return_the_same_public_error() {
+    use ai_daily_report::{model, reports::period};
+
+    for error in [
+        model::invalid_response(),
+        period::validate_identity("weekly", &json!({})).unwrap_err(),
+        period::validate_identity("monthly", &json!(null)).unwrap_err(),
+    ] {
+        assert_eq!(
+            error.as_json(),
+            json!({
+                "error_code": "MODEL_RESPONSE_INVALID",
+                "message": "模型响应结构、内容范围或引用无效",
+                "retryable": false
+            })
+        );
+    }
+}
+
+#[test]
 fn scheduled_log_records_kind_run_date_phase_and_duration() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("config")).unwrap();

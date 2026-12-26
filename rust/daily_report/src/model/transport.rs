@@ -1,8 +1,7 @@
 use crate::{
     config::{valid_endpoint_url, AppConfig, ModelRoute},
     types::MAX_HTTP_RESPONSE_BYTES,
-    ReportError, MODEL_CONNECTION_FAILED, MODEL_CONNECT_TIMEOUT, MODEL_RESPONSE_INTERRUPTED,
-    MODEL_TIMEOUT,
+    ReportError,
 };
 use reqwest::{
     blocking::{Client, Response},
@@ -34,10 +33,10 @@ pub enum TransportFailure {
 impl TransportFailure {
     pub fn code(self) -> &'static str {
         match self {
-            Self::Timeout => MODEL_TIMEOUT,
-            Self::ConnectTimeout => MODEL_CONNECT_TIMEOUT,
-            Self::Connection => MODEL_CONNECTION_FAILED,
-            Self::Interrupted => MODEL_RESPONSE_INTERRUPTED,
+            Self::Timeout => ReportError::MODEL_TIMEOUT,
+            Self::ConnectTimeout => ReportError::MODEL_CONNECT_TIMEOUT,
+            Self::Connection => ReportError::MODEL_CONNECTION_FAILED,
+            Self::Interrupted => ReportError::MODEL_RESPONSE_INTERRUPTED,
             Self::InvalidResponse => "MODEL_RESPONSE_TOO_LARGE",
             Self::Configuration => "MODEL_TRANSPORT_INVALID",
             Self::PermissionDenied => "ARCHIVE_MODEL_PERMISSION_DENIED",
@@ -192,7 +191,7 @@ fn check_catalog(client: &Client, url: &str, model: &str, native: &str) -> Resul
 
     let unavailable = || {
         ReportError::new(
-            "MAGPIE_UNAVAILABLE",
+            ReportError::MAGPIE_UNAVAILABLE,
             "本机 Magpie 不可用，请检查服务是否已启动",
         )
     };

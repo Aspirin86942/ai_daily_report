@@ -294,7 +294,10 @@ impl CacheQuota {
         let occupied = self.material_info(&next)?;
         if let Some(info) = &occupied {
             if !info.is_file() {
-                return Err(ReportError::new("IO_FAILED", "临时台账路径不可用"));
+                return Err(ReportError::new(
+                    ReportError::IO_FAILED,
+                    "临时台账路径不可用",
+                ));
             }
             let file = control_file(&next)?;
             let metadata = file.metadata()?;
@@ -509,7 +512,7 @@ impl CacheQuota {
         for entry in walkdir::WalkDir::new(root).follow_links(false).max_open(16) {
             check_deadline(self.deadline)?;
             let entry = entry.map_err(|_| match ledger {
-                Some(_) => ReportError::new("PROCESSING_READ_FAILED", "无法核对处理区"),
+                Some(_) => ReportError::new(ReportError::PROCESSING_READ_FAILED, "无法核对处理区"),
                 None => full(),
             })?;
             reject_redirects(entry.path(), "PROCESSING_PATH_REDIRECTED")?;

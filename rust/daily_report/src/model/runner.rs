@@ -276,7 +276,7 @@ impl ModelRunner<'_> {
                 Ok(output) => break (output, call_id, false),
                 Err(error) => error,
             };
-            if error.code != "MODEL_RESPONSE_INVALID"
+            if error.code != ReportError::MODEL_RESPONSE_INVALID
                 || invalid_retries >= self.llm.invalid_response_retries
             {
                 return Err(error);

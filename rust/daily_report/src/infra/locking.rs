@@ -104,7 +104,7 @@ impl ReportLock {
             }
             if Instant::now() >= deadline {
                 return Err(ReportError::new(
-                    "REPORT_ALREADY_RUNNING",
+                    ReportError::REPORT_ALREADY_RUNNING,
                     "同一报告库已有运行任务",
                 ));
             }

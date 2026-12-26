@@ -379,7 +379,7 @@ fn validate_shape(
 }
 
 pub fn invalid_response() -> ReportError {
-    ReportError::new("MODEL_RESPONSE_INVALID", "模型响应结构、内容范围或引用无效")
+    ReportError::invalid_model_response()
 }
 
 impl FrozenStep<'_> {

@@ -21,11 +21,6 @@ pub mod types;
 #[path = "../../test_support/redirect.rs"]
 pub mod test_redirect;
 
-pub(crate) const MODEL_TIMEOUT: &str = "MODEL_TIMEOUT";
-pub(crate) const MODEL_CONNECT_TIMEOUT: &str = "MODEL_CONNECT_TIMEOUT";
-pub(crate) const MODEL_CONNECTION_FAILED: &str = "MODEL_CONNECTION_FAILED";
-pub(crate) const MODEL_RESPONSE_INTERRUPTED: &str = "MODEL_RESPONSE_INTERRUPTED";
-
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct ReportError {
@@ -34,6 +29,26 @@ pub struct ReportError {
 }
 
 impl ReportError {
+    // 仅集中决定重试行为的错误码。其他错误由各自业务模块定义。
+    pub(crate) const REPORT_ALREADY_RUNNING: &str = "REPORT_ALREADY_RUNNING";
+    pub(crate) const IO_FAILED: &str = "IO_FAILED";
+    pub(crate) const PROCESSING_READ_FAILED: &str = "PROCESSING_READ_FAILED";
+    pub(crate) const MAGPIE_UNAVAILABLE: &str = "MAGPIE_UNAVAILABLE";
+    pub(crate) const MODEL_CONNECTION_FAILED: &str = "MODEL_CONNECTION_FAILED";
+    pub(crate) const MODEL_CONNECT_TIMEOUT: &str = "MODEL_CONNECT_TIMEOUT";
+    pub(crate) const MODEL_RESPONSE_INTERRUPTED: &str = "MODEL_RESPONSE_INTERRUPTED";
+    pub(crate) const MODEL_TIMEOUT: &str = "MODEL_TIMEOUT";
+
+    // 仅模型步骤可以按配置重试无效输出，不建议调度器重跑整次任务。
+    pub(crate) const MODEL_RESPONSE_INVALID: &str = "MODEL_RESPONSE_INVALID";
+
+    pub(crate) fn invalid_model_response() -> Self {
+        Self::new(
+            Self::MODEL_RESPONSE_INVALID,
+            "模型响应结构、内容范围或引用无效",
+        )
+    }
+
     /// 命令行与调度日志共享的错误字段，调用方只补充自己的执行上下文。
     pub fn as_json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -46,16 +61,17 @@ impl ReportError {
     pub fn retryable(&self) -> bool {
         matches!(
             self.code,
-            "REPORT_ALREADY_RUNNING"
-                | "IO_FAILED"
-                | "PROCESSING_READ_FAILED"
-                | "MAGPIE_UNAVAILABLE"
-                | MODEL_CONNECTION_FAILED
-                | MODEL_CONNECT_TIMEOUT
-                | MODEL_RESPONSE_INTERRUPTED
-                | MODEL_TIMEOUT
+            Self::REPORT_ALREADY_RUNNING
+                | Self::IO_FAILED
+                | Self::PROCESSING_READ_FAILED
+                | Self::MAGPIE_UNAVAILABLE
+                | Self::MODEL_CONNECTION_FAILED
+                | Self::MODEL_CONNECT_TIMEOUT
+                | Self::MODEL_RESPONSE_INTERRUPTED
+                | Self::MODEL_TIMEOUT
         )
     }
+
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -66,7 +82,7 @@ impl ReportError {
 
 impl From<std::io::Error> for ReportError {
     fn from(value: std::io::Error) -> Self {
-        Self::new("IO_FAILED", value.to_string())
+        Self::new(Self::IO_FAILED, value.to_string())
     }
 }
 

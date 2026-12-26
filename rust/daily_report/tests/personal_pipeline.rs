@@ -1252,6 +1252,8 @@ fn invalid_sources_never_publish_as_facts_and_requests_remain_bounded() {
         )
         .unwrap_err();
         assert_eq!(error.code, "MODEL_RESPONSE_INVALID");
+        // 步骤内按配置再尝试一次，仍失败时对外不建议重跑整次任务。
+        assert!(!error.retryable());
         assert!(app.store.current("2026-10-19").unwrap().is_none());
         assert_eq!(sent.load(Ordering::SeqCst), attempt * 2);
     }
