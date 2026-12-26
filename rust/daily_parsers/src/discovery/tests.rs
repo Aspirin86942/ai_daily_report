@@ -266,8 +266,10 @@ fn date_range_includes_final_day_nanoseconds_and_excludes_next_day() {
         .and_hms_opt(0, 0, 0)
         .unwrap();
 
-    assert!(is_within_date_range(final_day_last_ns, start_date, end_date).unwrap());
-    assert!(!is_within_date_range(next_day_start, start_date, end_date).unwrap());
+    let window = DiscoveryWindow::Local(start_date..=end_date);
+    let utc = |time| Local.from_local_datetime(&time).unwrap().to_utc();
+    assert!(window.contains(utc(final_day_last_ns)));
+    assert!(!window.contains(utc(next_day_start)));
 }
 
 #[test]
@@ -276,7 +278,15 @@ fn date_range_accepts_the_maximum_valid_end_date() {
         .and_hms_nano_opt(23, 59, 59, 999_999_999)
         .unwrap();
 
-    assert!(is_within_date_range(final_instant, NaiveDate::MIN, NaiveDate::MAX).unwrap());
+    let request: DiscoveryRequest = serde_json::from_value(serde_json::json!({
+        "work_dir": "/work", "allowed_extensions": [".md"], "ignored_patterns": [],
+        "start_date": NaiveDate::MIN, "end_date": NaiveDate::MAX,
+    }))
+    .unwrap();
+    let DiscoveryWindow::Local(days) = DiscoveryWindow::from_request(&request).unwrap() else {
+        panic!("expected local calendar days");
+    };
+    assert!(days.contains(&final_instant.date()));
 }
 
 #[cfg(unix)]

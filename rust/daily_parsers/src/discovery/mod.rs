@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTimeError, UNIX_EPOCH};
 
@@ -110,7 +111,7 @@ fn discover_files_report(
     include_cloud: bool,
     check: impl Fn(&Path) -> io::Result<()> + Sync,
 ) -> io::Result<(DiscoveryReport, PathBuf)> {
-    validate_window(request)?;
+    let window = DiscoveryWindow::from_request(request)?;
     check(&request.work_dir)?;
     let root_access = access::inspect(&request.work_dir).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -182,7 +183,7 @@ fn discover_files_report(
             Ok(value) => value,
             Err(error) => return failed(ModifiedTime, "cannot read modified time", error),
         };
-        if !time_in_window(modified_local.to_utc(), request) {
+        if !window.contains(modified_local.to_utc()) {
             return Ok(());
         }
 
@@ -216,12 +217,12 @@ fn discover_files_report(
         let modified = access::current_write_time(path);
         check(path)?;
         let in_window = if let Some(modified) = modified {
-            time_in_window(modified, request)
+            window.contains(modified)
         } else {
             let actual = read_candidate_metadata(path, path);
             check(path)?;
             match actual {
-                Ok(actual) => !matches!(metadata_in_window(&actual, request), Ok(false)),
+                Ok(actual) => window.may_include(&actual),
                 Err(issue) => {
                     report.issues.push(issue);
                     return Ok(());
@@ -256,12 +257,12 @@ fn discover_files_report(
                     );
                     return Ok(());
                 }
-                if matches!(metadata_in_window(enumerated, request), Ok(false)) {
+                if !window.may_include(enumerated) {
                     return Ok(());
                 }
                 return observe(&path, Some(enumerated), report);
             }
-            if !matches!(metadata_in_window(enumerated, request), Ok(false)) {
+            if window.may_include(enumerated) {
                 return observe(&path, None, report);
             }
             #[cfg(windows)]
@@ -380,43 +381,43 @@ fn resolve_excluded_dirs(
         .collect()
 }
 
-fn is_within_date_range(
-    modified_at: chrono::NaiveDateTime,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-) -> io::Result<bool> {
-    Ok(modified_at.date() >= start_date && modified_at.date() <= end_date)
+// 只在遍历开始前解释一次互斥的窗口格式。日期可含最大日，不能靠结束日加一转换。
+enum DiscoveryWindow {
+    Local(RangeInclusive<NaiveDate>),
+    Utc(Range<DateTime<Utc>>),
 }
 
-fn validate_window(request: &DiscoveryRequest) -> io::Result<()> {
-    match (request.window_start_utc, request.window_end_utc) {
-        (None, None) if request.start_date <= request.end_date => Ok(()),
-        (Some(start), Some(end)) if start < end => Ok(()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid scan window",
-        )),
+impl DiscoveryWindow {
+    fn from_request(request: &DiscoveryRequest) -> io::Result<Self> {
+        match (request.window_start_utc, request.window_end_utc) {
+            (None, None) if request.start_date <= request.end_date => {
+                Ok(Self::Local(request.start_date..=request.end_date))
+            }
+            (Some(start), Some(end)) if start < end => Ok(Self::Utc(start..end)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid scan window",
+            )),
+        }
     }
-}
 
-fn metadata_in_window(metadata: &Metadata, request: &DiscoveryRequest) -> io::Result<bool> {
-    if request.window_start_utc.is_some() {
-        Ok(time_in_window(metadata.modified()?.into(), request))
-    } else {
-        is_within_date_range(
-            observed_file_time(metadata)?.0.naive_local(),
-            request.start_date,
-            request.end_date,
-        )
+    fn contains(&self, modified: DateTime<Utc>) -> bool {
+        match self {
+            Self::Local(days) => days.contains(&modified.with_timezone(&Local).date_naive()),
+            Self::Utc(times) => times.contains(&modified),
+        }
     }
-}
 
-fn time_in_window(modified: DateTime<Utc>, request: &DiscoveryRequest) -> bool {
-    if let (Some(start), Some(end)) = (request.window_start_utc, request.window_end_utc) {
-        modified >= start && modified < end
-    } else {
-        let date = modified.with_timezone(&Local).date_naive();
-        request.start_date <= date && date <= request.end_date
+    fn may_include(&self, metadata: &Metadata) -> bool {
+        // 枚举时间缺失或无法转换时仍须复核，让最终观测记录具体原因。
+        match self {
+            Self::Local(days) => observed_file_time(metadata)
+                .map(|(modified, _)| days.contains(&modified.date_naive())),
+            Self::Utc(times) => metadata
+                .modified()
+                .map(|modified| times.contains(&DateTime::<Utc>::from(modified))),
+        }
+        .unwrap_or(true)
     }
 }
 

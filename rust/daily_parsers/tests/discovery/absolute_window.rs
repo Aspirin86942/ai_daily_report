@@ -106,6 +106,67 @@ fn excluded_directory_link_does_not_report_a_coverage_gap() {
 }
 
 #[test]
+fn local_window_includes_both_calendar_days_and_excludes_their_neighbors() {
+    use chrono::{Local, TimeZone};
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = request(dir.path());
+    input.window_start_utc = None;
+    input.window_end_utc = None;
+    input.start_date = NaiveDate::from_ymd_opt(2026, 5, 24).unwrap();
+    input.end_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+    for (day, hour) in [(23, 23), (24, 0), (25, 23), (26, 0)] {
+        let local = Local.with_ymd_and_hms(2026, 5, day, hour, 30, 0).unwrap();
+        write_at(dir.path(), &format!("{day}.md"), &local.to_rfc3339());
+    }
+    let report = discover_files_with_diagnostics(&input).unwrap();
+    assert!(report.issues.is_empty());
+    assert_eq!(report.files.len(), 2);
+    assert!(report.files[0].path.ends_with("24.md"));
+    assert!(report.files[1].path.ends_with("25.md"));
+}
+
+#[test]
+fn local_window_reports_invalid_file_time_instead_of_silently_excluding_it() {
+    let dir = tempfile::tempdir().unwrap();
+    write_at(dir.path(), "early.md", "1969-12-30T12:00:00Z");
+    let mut input = request(dir.path());
+    let absolute = discover_files_with_diagnostics(&input).unwrap();
+    assert!(absolute.files.is_empty() && absolute.issues.is_empty());
+    input.window_start_utc = None;
+    input.window_end_utc = None;
+    let local = discover_files_with_diagnostics(&input).unwrap();
+    assert!(local.files.is_empty());
+    assert_eq!(local.issues.len(), 1);
+    assert_eq!(local.issues[0].kind, DiscoveryIssueKind::ModifiedTime);
+    assert!(local.issues[0].message.contains("before unix epoch"));
+}
+
+#[test]
+fn invalid_window_precedes_deadline_and_valid_utc_bounds_override_reversed_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut input = request(&dir.path().join("missing"));
+    input.start_date = NaiveDate::MAX;
+    input.end_date = NaiveDate::MIN;
+    let expired = std::time::Instant::now();
+    let failure =
+        |input: &DiscoveryRequest| discover_files_until(input, expired).unwrap_err().kind();
+    assert_eq!(failure(&input), std::io::ErrorKind::TimedOut);
+    let start = input.window_start_utc;
+    let end = input.window_end_utc;
+    for (a, b) in [
+        (None, None),
+        (start, None),
+        (None, end),
+        (end, start),
+        (start, start),
+    ] {
+        input.window_start_utc = a;
+        input.window_end_utc = b;
+        assert_eq!(failure(&input), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
 fn utc_start_is_inclusive_end_is_exclusive_even_when_local_dates_differ() {
     let dir = tempfile::tempdir().unwrap();
     write_at(dir.path(), "before.md", "2026-10-10T15:59:59.999999Z");
