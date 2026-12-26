@@ -290,6 +290,17 @@ fn retry_codes_and_error_fields() {
 #[test]
 fn run_phases_and_call_metadata() {
     assert_owners(
+        "metadata value upsert",
+        REPORT,
+        &["store/core.rs"],
+        |tokens| {
+            tokens
+                .strings
+                .iter()
+                .any(|sql| super::sql::upserts_metadata_values(sql))
+        },
+    );
+    assert_owners(
         "stored period body",
         REPORT,
         &["store/periods.rs"],

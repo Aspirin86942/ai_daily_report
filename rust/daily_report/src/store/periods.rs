@@ -1,8 +1,10 @@
-use super::core::{metadata, timestamp, RunRecord, Store, CURRENT_PERIOD_PREFIX, REPORT_TABLES};
+use super::core::{
+    metadata, timestamp, upsert_metadata, RunRecord, Store, CURRENT_PERIOD_PREFIX, REPORT_TABLES,
+};
 use super::queries::{daily_pointer, read_run};
 use crate::{infra::json::read_frozen_report_json, reports::period, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
 fn table(kind: &str) -> Result<(&'static str, &'static str), ReportError> {
@@ -132,11 +134,6 @@ impl StoredPeriod<'_> {
             ),
             rusqlite::params_from_iter(values),
         )?;
-        tx.execute(
-            "INSERT INTO report_metadata(key,value) VALUES (?,?)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key(&run.run_kind, &label), id],
-        )?;
-        Ok(())
+        upsert_metadata(tx, &key(&run.run_kind, &label), id)
     }
 }

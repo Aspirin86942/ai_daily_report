@@ -175,6 +175,17 @@ fn staged_period_rejects_bad_content_before_writing_files_or_confirming_rows() {
         params![saved, id],
     )
     .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_period BEFORE INSERT ON report_metadata
+         WHEN NEW.key LIKE 'current_period:%' BEGIN SELECT RAISE(ABORT,'blocked'); END",
+    )
+    .unwrap();
+    assert_eq!(
+        store.mark_published(&id, &expected, now).unwrap_err().code,
+        "REPORT_DATABASE_FAILED"
+    );
+    assert_pending();
+    conn.execute_batch("DROP TRIGGER block_period").unwrap();
     assert_eq!(publisher.publish(&id, now).unwrap(), target);
     let row: String = conn
         .query_row(

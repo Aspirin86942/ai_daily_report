@@ -366,6 +366,21 @@ pub(super) fn metadata(conn: &Connection, key: &str) -> Result<Option<String>, R
         .optional()?)
 }
 
+// 调用计数、压缩摘要和正式版本指针必须与对应业务数据同一事务提交。
+// 首次登记、仅插入和带条件的凭据更新各自保留原写入规则。
+pub(super) fn upsert_metadata(
+    tx: &Transaction<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), ReportError> {
+    tx.execute(
+        "INSERT INTO report_metadata(key,value) VALUES (?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
 pub(super) fn changed_one(changed: usize, code: &'static str) -> Result<(), ReportError> {
     if changed == 1 {
         Ok(())

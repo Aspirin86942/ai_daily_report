@@ -1,6 +1,6 @@
 //! Personal run accounting and bounded diagnostic retention.
 use super::core::{
-    finish_optional_write, metadata, timestamp, RunRecord, RunStatus, Store,
+    finish_optional_write, metadata, timestamp, upsert_metadata, RunRecord, RunStatus, Store,
     PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX,
 };
 use super::queries::{
@@ -237,16 +237,16 @@ fn compact_run_details(tx: &Transaction<'_>, run: &RunRecord) -> Result<i64, Rep
 }
 
 fn update_personal_summary(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     run: &RunRecord,
     current: bool,
     compacted: bool,
 ) -> Result<(), ReportError> {
     let id = &run.run_id;
     let key = personal_summary_key(&run.scope_id, &run.target_date);
-    let calls = used(conn, &personal_calls_key(&run.scope_id, &run.target_date))?;
+    let calls = used(tx, &personal_calls_key(&run.scope_id, &run.target_date))?;
     let mut summary = checked_summary(
-        metadata(conn, &key)?.as_deref().unwrap_or("{}"),
+        metadata(tx, &key)?.as_deref().unwrap_or("{}"),
         &run.target_date,
     )?;
     summary["calls"] = json!(calls.max(summary["calls"].as_u64().unwrap_or(0)));
@@ -299,9 +299,7 @@ fn update_personal_summary(
     if current {
         save_run(&mut summary["published"]);
     }
-    conn.execute("INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key,crate::infra::json::frozen_report_json(&summary)?])?;
-    Ok(())
+    upsert_metadata(tx, &key, &crate::infra::json::frozen_report_json(&summary)?)
 }
 
 fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
@@ -309,21 +307,18 @@ fn used(conn: &Connection, key: &str) -> Result<u64, ReportError> {
 }
 
 pub(super) fn record_call(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     run_id: &str,
     scope: &str,
     target_date: &str,
 ) -> Result<(), ReportError> {
-    if !is_personal_run(conn, run_id)? {
+    if !is_personal_run(tx, run_id)? {
         return Ok(());
     }
     let key = personal_calls_key(scope, target_date);
-    let count = used(conn, &key)?;
-    conn.execute(
-        "INSERT INTO report_metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key, json!({"used":count.saturating_add(1),"last_run_id":run_id}).to_string()],
-    )?;
-    Ok(())
+    let count = used(tx, &key)?;
+    let value = json!({"used":count.saturating_add(1),"last_run_id":run_id});
+    upsert_metadata(tx, &key, &value.to_string())
 }
 
 #[cfg(test)]
@@ -576,11 +571,13 @@ mod tests {
         let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
         let id = historical_run(&store, now, &timestamp(now));
         store.fail(&id, "MODEL_TIMEOUT", false, now).unwrap();
-        let conn = store.connection().unwrap();
-        conn.execute("INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at)
+        let mut conn = store.connection().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO report_model_calls(run_id,generation_id,request_fingerprint,logical_step,attempt,call_date,status,started_at)
             VALUES(?1,?1,'req','summary',1,'2026-11-01','unknown',?2)",params![id,timestamp(now)]).unwrap();
         let date = now.date_naive().to_string();
-        record_call(&conn, &id, DEFAULT_SCOPE_ID, &date).unwrap();
+        record_call(&tx, &id, DEFAULT_SCOPE_ID, &date).unwrap();
+        tx.commit().unwrap();
         conn.execute(
             "INSERT INTO report_run_sources VALUES(?,'s',zeroblob(8388608-3072))",
             [&id],

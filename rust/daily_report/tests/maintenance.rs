@@ -142,6 +142,43 @@ fn reservation_uses_the_stored_generation_and_rolls_back_personal_accounting() {
 }
 
 #[test]
+fn personal_call_update_and_later_call_insert_roll_back_together() {
+    let fixture = Harness::new();
+    let (run, request) = fixture.prepare(2);
+    fixture.store.register_personal_run(&run).unwrap();
+    let first = fixture.reserve(&run, &request).unwrap();
+    fixture.finish(first, &request, "failed");
+    let conn = fixture.store.connection().unwrap();
+    let count = || {
+        fixture
+            .store
+            .personal_calls("personal_work", &now().date_naive().to_string())
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    // 既有计数必须走更新语义。后续登记失败时也必须保留更新前的值。
+    for write in [
+        "UPDATE OF value ON report_metadata WHEN OLD.key LIKE 'personal_calls:%'",
+        "INSERT ON report_model_calls",
+    ] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_count BEFORE {write} BEGIN SELECT RAISE(ABORT,'blocked'); END"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture.reserve(&run, &request).unwrap_err().code,
+            "REPORT_DATABASE_FAILED"
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(fixture.store.calls(&run).unwrap().len(), 1);
+        conn.execute_batch("DROP TRIGGER fail_count").unwrap();
+    }
+    fixture.reserve(&run, &request).unwrap();
+    assert_eq!(count(), 2);
+    assert_eq!(fixture.store.calls(&run).unwrap()[1]["attempt"], 2);
+}
+
+#[test]
 fn completion_preserves_legacy_reservation_fields_against_response_overrides() {
     let fixture = Harness::new();
     let (run, request) = fixture.prepare(1);

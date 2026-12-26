@@ -882,6 +882,35 @@ fn registry_ownership_distinguishes_sqlite_target_positions() {
 }
 
 #[test]
+fn metadata_ownership_distinguishes_direct_values_from_conditional_receipts() {
+    let update = "ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+    let direct = format!("INSERT INTO main.[report_metadata](key,value) VALUES(?,?) {update}");
+    assert!(super::sql::upserts_metadata_values(&direct));
+    let nested = "INSERT INTO report_metadata VALUES(?, (SELECT value FROM runs WHERE id=?))";
+    assert!(super::sql::upserts_metadata_values(&format!(
+        "{nested} {update}"
+    )));
+    assert!(super::sql::upserts_metadata_values(&format!(
+        "{nested} ON CONFLICT(key) DO UPDATE SET value=(SELECT 1 WHERE (?))"
+    )));
+    assert!(super::sql::upserts_metadata_values(
+        "insert /* test */ into 'report_metadata' values(?,?) ON CONFLICT (key) DO UPDATE SET value=?"
+    ));
+    for sql in [
+        format!("{direct} WHERE ?"),
+        format!("{nested} {update} WHERE EXISTS(SELECT 1 WHERE ?)"),
+        format!("INSERT INTO report_metadata SELECT key,value FROM runs WHERE status=? {update}"),
+        format!("INSERT INTO report_metadata_backup VALUES(?,?) {update}"),
+        format!("INSERT INTO report_metadata.other VALUES(?,?) {update}"),
+        format!("INSERT INTO other VALUES(?,?) {update}; SELECT * FROM report_metadata"),
+        format!("SELECT '{direct}'"),
+        format!("/* {direct} */ INSERT OR IGNORE INTO report_metadata VALUES(?,?)"),
+    ] {
+        assert!(!super::sql::upserts_metadata_values(&sql), "{sql}");
+    }
+}
+
+#[test]
 fn phase_ownership_matches_whole_sets_in_any_order() {
     let expected = &["'generating'", "'prepared'"];
     assert!(super::has_phase_set(
