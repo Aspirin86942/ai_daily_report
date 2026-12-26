@@ -331,6 +331,7 @@ fn unraw(name: &str) -> &str {
 #[derive(Default)]
 pub(super) struct ProductionTokens {
     pub(super) strings: BTreeSet<String>,
+    pub(super) label_sets: Vec<BTreeSet<String>>,
     pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
@@ -347,12 +348,13 @@ impl ProductionTokens {
 
     pub(super) fn parse(production: &str) -> Self {
         let mut facts = Self::default();
-        facts.collect(production.parse().expect("tokenize production Rust"));
+        facts.collect(production.parse().expect("tokenize production Rust"), false);
         facts
     }
 
-    fn collect(&mut self, stream: TokenStream) {
+    fn collect(&mut self, stream: TokenStream, label_list: bool) {
         let tokens: Vec<_> = stream.into_iter().collect();
+        let mut labels = BTreeSet::new();
         // 只把同一层的 "key": 视作一组，避免将嵌套对象或字段读取误判成重复定义。
         let mut keys = BTreeSet::new();
         for (index, token) in tokens.iter().enumerate() {
@@ -365,10 +367,20 @@ impl ProductionTokens {
                         {
                             keys.insert(literal.value());
                         }
-                        self.strings.insert(literal.value());
+                        let value = literal.value();
+                        if label_list && !value.is_empty() {
+                            labels.insert(value.clone());
+                        }
+                        self.strings.insert(value);
                     }
                 }
-                TokenTree::Group(group) => self.collect(group.stream()),
+                TokenTree::Group(group) => {
+                    // 仅识别同一数组或 matches! 中的非空标签，文件内其他字符串不参与。
+                    let is_list = group.delimiter() == proc_macro2::Delimiter::Bracket
+                        || matches!(&tokens[..index], [.., TokenTree::Ident(name), TokenTree::Punct(bang)]
+                            if name == "matches" && bang.as_char() == '!');
+                    self.collect(group.stream(), is_list);
+                }
                 TokenTree::Ident(name) => match &tokens[index + 1..] {
                     [TokenTree::Punct(a), TokenTree::Punct(b), TokenTree::Ident(method), ..]
                         if a.as_char() == ':' && b.as_char() == ':' =>
@@ -395,6 +407,9 @@ impl ProductionTokens {
         }
         if !keys.is_empty() {
             self.object_keys.push(keys);
+        }
+        if labels.len() > 1 {
+            self.label_sets.push(labels);
         }
     }
 }

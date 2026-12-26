@@ -1,6 +1,6 @@
 use crate::contract::{
-    ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT,
-    MAX_RANGE_LABEL_CHARS,
+    column_label, ContentUnitKind, SourceRange, SourceRangeUnit, CHINESE_TOTAL_LABELS,
+    MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT, MAX_RANGE_LABEL_CHARS,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -297,9 +297,7 @@ pub(super) fn unit_columns<'a>(
 }
 
 pub(super) fn total(value: &str) -> bool {
-    ["合计", "小计", "总计", "总额"]
-        .iter()
-        .any(|word| value.contains(word))
+    CHINESE_TOTAL_LABELS.iter().any(|word| value.contains(word))
         || value.trim().eq_ignore_ascii_case("total")
 }
 
@@ -630,10 +628,6 @@ pub(super) fn is_header_row(cells: &[String]) -> bool {
     is_header_row_values(cells.iter().map(String::as_str))
 }
 
-fn column_label(value: &str) -> &str {
-    value.split(['(', '（']).next().unwrap_or(value).trim()
-}
-
 fn possible_header<T: AsRef<str>>(cells: &[(usize, T)]) -> bool {
     const KEYS: &[&str] = &[
         "项目",
@@ -713,6 +707,21 @@ fn is_header_row_values<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spreadsheet_totals_allow_chinese_infixes_but_only_exact_english_total() {
+        for word in ["合计", "小计", "总计", "总额"] {
+            assert!(total(&format!("本期{word}说明")));
+        }
+        assert!(total(" tOTal "));
+        for label in ["subtotal", "Grand Total", "total:", ""] {
+            assert!(!total(label));
+        }
+        for label in [" 金额 (元) ", "实际金额（万元）", " Amount(USD)"] {
+            assert!(amount_header(label));
+        }
+        assert!(!amount_header("（金额）"));
+    }
 
     #[test]
     fn discarding_a_pending_note_reopens_the_sample_for_a_total() {

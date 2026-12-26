@@ -1,12 +1,12 @@
 use super::common::{
-    check_time, column_label, is_attention_fact, matches_label, preview_metadata, LightTextError,
+    check_time, is_attention_fact, matches_label, preview_metadata, LightTextError,
     LightTextWarning, Selection, TextOutcome,
 };
 use super::daily_text::audited_text;
 use super::windows::RawExcerpt;
 use crate::contract::{
-    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
-    MAX_RANGES_PER_UNIT, MAX_READ_RANGES,
+    column_label, AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit,
+    CHINESE_TOTAL_LABELS, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT, MAX_READ_RANGES,
 };
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -62,7 +62,7 @@ fn is_unit_row<'a>(label: &str, mut fields: impl Iterator<Item = &'a str>) -> bo
 
 fn is_total_row(label: &str) -> bool {
     let label = label.trim_end_matches([':', '：']).trim_end();
-    ["合计", "总计", "小计", "总额"]
+    CHINESE_TOTAL_LABELS
         .iter()
         .any(|word| label.ends_with(word))
         || matches_label(label, &["total", "subtotal", "grand total"])

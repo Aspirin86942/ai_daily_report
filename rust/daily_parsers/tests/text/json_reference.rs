@@ -1,4 +1,4 @@
-use daily_parsers::contract::SourceRangeUnit;
+use daily_parsers::contract::{ContentUnitKind, SourceRangeUnit};
 use daily_parsers::settings::TextParseProfile;
 use daily_parsers::text::{parse_light_text, LightTextWarning};
 use std::fs;
@@ -98,6 +98,30 @@ fn utf8_and_gb18030_csv_keep_exact_preview_bytes_and_source_offsets() {
             }));
         assert!(!parsed.truncated);
     }
+}
+
+#[test]
+fn tabular_text_recognizes_a_unit_qualified_column_and_keeps_both_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("units.txt");
+    fs::write(&path, "编号\t金额（元）\r\n乙\t42").unwrap();
+    let parsed = parse_light_text(&path, ".txt", &profile(), 4096).unwrap();
+    assert!(parsed.content.ends_with("编号\t金额（元）\n乙\t42"));
+    parsed.evidence_audit.validate(&parsed.content).unwrap();
+    let row = parsed.evidence_audit.content_units.unwrap().pop().unwrap();
+    assert_eq!(row.kind, ContentUnitKind::TableRow);
+    let ranges: Vec<_> = row
+        .ranges
+        .iter()
+        .map(|r| (r.unit, r.start, r.end))
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            (SourceRangeUnit::TextChar, 0, 8),
+            (SourceRangeUnit::TextChar, 10, 14),
+        ]
+    );
 }
 
 #[test]

@@ -3,7 +3,9 @@ use super::model::{
     Field, PreviewSheet, XlsxBudget, XlsxRow,
 };
 use super::summary::{xlsx_band_rows, xlsx_unidentified_numeric_rows, xlsx_window_summaries};
-use crate::contract::{AuditTextBuilder, ContentUnitKind, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT};
+use crate::contract::{
+    AuditTextBuilder, ContentUnitKind, CHINESE_TOTAL_LABELS, MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT,
+};
 use crate::office::common::{escape_markdown_cell, OfficeContent};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -39,7 +41,8 @@ impl Candidate<'_> {
             None if self.source.cells.iter().any(|cell| exception(cell)) => 0,
             None if self.source.kind == ContentUnitKind::Total
                 && self.source.cells.iter().all(|v| {
-                    matches!(v.as_str(), "" | "合计" | "总计" | "小计" | "总额")
+                    v.is_empty()
+                        || CHINESE_TOTAL_LABELS.contains(&v.as_str())
                         || v.eq_ignore_ascii_case("total")
                 }) =>
             {
@@ -510,6 +513,26 @@ mod tests {
                 (7, ContentUnitKind::TableRow),
             ]
         );
+    }
+
+    #[test]
+    fn bare_total_labels_yield_to_total_rows_with_content() {
+        let priority = |label: &str, value: &str| {
+            let row = XlsxRow {
+                kind: ContentUnitKind::Total,
+                text: label.into(),
+                cells: vec![label.into(), value.into()],
+                ranges: vec![],
+                separator: None,
+            };
+            SheetSelection::new("Sheet", [&row].into_iter(), &[]).rows[0].priority()
+        };
+        for label in ["合计", "小计", "总计", "总额", "ToTal"] {
+            assert_eq!(priority(label, ""), 3);
+            assert_eq!(priority(label, "20"), 2);
+        }
+        assert_eq!(priority("本期合计说明", ""), 2);
+        assert_eq!(priority(" total ", ""), 2);
     }
 
     #[test]

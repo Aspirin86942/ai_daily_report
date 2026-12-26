@@ -1,11 +1,11 @@
 use super::common::{
-    check_time, column_label, label_value, markdown_separator, matches_label, priority_marker,
-    text_segments, LightTextError, LightTextWarning, Selection, TextOutcome,
+    check_time, label_value, markdown_separator, matches_label, priority_marker, text_segments,
+    LightTextError, LightTextWarning, Selection, TextOutcome,
 };
 use super::windows::RawExcerpt;
 use crate::contract::{
-    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
-    MAX_RANGES_PER_UNIT,
+    column_label, AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit,
+    MAX_CONTENT_UNITS, MAX_RANGES_PER_UNIT,
 };
 use std::collections::HashMap;
 use std::ops::Range;

@@ -16,6 +16,14 @@ pub use content_audit::{
     MAX_RANGE_LABEL_CHARS, MAX_READ_RANGES,
 };
 
+/// 只用于识别表头。正文和来源证据保留包含单位的原单元格。
+pub(crate) fn column_label(cell: &str) -> &str {
+    cell.split(['(', '（']).next().unwrap_or(cell).trim()
+}
+
+// 不同格式分别判断结尾、包含或整格匹配，不能共用同一个行分类器。
+pub(crate) const CHINESE_TOTAL_LABELS: &[&str] = &["合计", "小计", "总计", "总额"];
+
 pub const OCR_PAGES_PER_FILE: u64 = 3;
 pub const OCR_CHARS_PER_FILE: u64 = 8192;
 pub const OCR_TIMEOUT_MS: u64 = 15_000;

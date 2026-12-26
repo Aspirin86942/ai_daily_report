@@ -39,6 +39,40 @@ fn punctuation_before_a_condition_stays_with_the_fact_and_original_span() {
 }
 
 #[test]
+fn csv_column_units_stay_verbatim_and_total_labels_must_end_the_first_field() {
+    use ContentUnitKind::{Heading, TableHeader, TableRow, Total};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("columns.csv");
+    let input = "名称,数量(吨)\n项目甲,1\n项目（类别）,金额（元）\n应付合计：,2\n小计,3\n本期总计,4\n总额,5\n合计说明,6\nsUbToTaL,7\nGrand Total,8";
+    std::fs::write(&path, input).unwrap();
+    let parsed = parse_light_text(&path, ".csv", &profile(input.len(), 4096), 4096).unwrap();
+    assert!(parsed.content.contains("数量(吨)"));
+    assert!(parsed.content.contains("项目（类别） | 金额（元）"));
+    parsed.evidence_audit.validate(&parsed.content).unwrap();
+    let units = parsed.evidence_audit.content_units.unwrap();
+    let kinds = units.iter().map(|u| u.kind).collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            Heading,
+            TableHeader,
+            TableRow,
+            TableHeader,
+            Total,
+            Total,
+            Total,
+            Total,
+            TableRow,
+            Total,
+            Total
+        ]
+    );
+    for (row, unit) in units[1..].iter().enumerate() {
+        assert_eq!(unit.ranges[0].start, (row + 1) as u64);
+    }
+}
+
+#[test]
 fn csv_dependencies_are_charged_once_across_interleaved_units_and_headers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("units.csv");

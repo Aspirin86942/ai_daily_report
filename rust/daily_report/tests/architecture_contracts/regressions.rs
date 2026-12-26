@@ -772,6 +772,21 @@ fn phase_ownership_matches_whole_sets_in_any_order() {
 }
 
 #[test]
+fn label_sets_keep_arrays_and_patterns_separate() {
+    let facts = super::source::ProductionTokens::parse(
+        r#"
+        let _ = ["a", "b"];
+        let _ = ["c", "d", lookup("a")];
+        let _ = matches!(s, "" | "d" | "c");
+        let _ = value["b"] == "a";
+        "#,
+    );
+    let ab = std::collections::BTreeSet::from(["a", "b"].map(String::from));
+    let cd = std::collections::BTreeSet::from(["c", "d"].map(String::from));
+    assert_eq!(facts.label_sets, [ab, cd.clone(), cd]);
+}
+
+#[test]
 fn object_keys_do_not_mix_readers_or_nested_values() {
     let facts = super::source::ProductionTokens::parse(
         r#"

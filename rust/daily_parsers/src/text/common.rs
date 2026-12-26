@@ -46,10 +46,6 @@ pub(super) fn matches_label(value: &str, labels: &[&str]) -> bool {
     labels.iter().any(|label| value.eq_ignore_ascii_case(label))
 }
 
-pub(super) fn column_label(cell: &str) -> &str {
-    cell.split(['(', '（']).next().unwrap_or("").trim()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightTextWarning {
     JsonPreviewFallback,

@@ -528,6 +528,13 @@ fn writes_indexed_reports(sql: &str) -> bool {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    let totals = ["合计", "小计", "总计", "总额"].map(String::from).into();
+    assert_owners(
+        "Chinese table total labels",
+        "daily_parsers/src/",
+        &["contract/mod.rs"],
+        |tokens| tokens.label_sets.contains(&totals),
+    );
     for variant in ["ParserLimits::Pdf", "ParserLimits::PdfImageOcr"] {
         assert_owners(
             variant,
