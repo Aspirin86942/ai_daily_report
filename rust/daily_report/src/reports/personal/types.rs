@@ -173,7 +173,7 @@ impl Selection {
             if !ids.insert(&source.source_id) || !matches_excerpt(source, &material.text) {
                 return Err(invalid("选入材料身份或正文不一致"));
             }
-            if source.source_kind == "file" {
+            if source.source_kind == ReportSource::FILE_KIND {
                 if join_evidence_quotes(&material.evidence) != material.text {
                     return Err(invalid("来源缺少独立依据"));
                 }
@@ -201,7 +201,7 @@ impl Selection {
     pub fn user_notes(&self) -> String {
         self.materials
             .iter()
-            .find(|m| m.source.source_id == "user_input")
+            .find(|m| m.source.source_id == ReportSource::USER_ID)
             .map(|m| m.text.clone())
             .unwrap_or_default()
     }
@@ -264,13 +264,13 @@ pub(crate) fn validate_item_sources(
                 return Err(invalid("事项引用重复或不可用来源"));
             }
             if item.statement_kind == StatementKind::Observed
-                && (source.unverified() || source.source_kind == "user_statement")
+                && (source.unverified() || source.source_kind == ReportSource::USER_KIND)
             {
                 return Err(invalid("未确认材料或用户陈述不能标为确定观察"));
             }
         }
         if item.statement_kind == StatementKind::UserStatement
-            && !item.source_ids.iter().any(|id| id == "user_input")
+            && !item.source_ids.iter().any(|id| id == ReportSource::USER_ID)
         {
             return Err(invalid("用户陈述缺少用户来源"));
         }
@@ -308,7 +308,7 @@ fn matches_excerpt(source: &ReportSource, text: &str) -> bool {
 }
 
 fn validate_evidence(source: &ReportSource, refs: &[EvidenceRef]) -> Result<(), ReportError> {
-    if source.source_kind == "user_statement" {
+    if source.source_kind == ReportSource::USER_KIND {
         if !refs.is_empty() || source.content_sha256.as_ref() != Some(&source.excerpt_sha256) {
             return Err(invalid("用户原文或来源不一致"));
         }
@@ -436,7 +436,7 @@ fn validate_file_metadata(
         return Ok(());
     }
     let mismatch = || invalid("材料块缺少匹配的文件级元数据");
-    if limits["shared_file_metadata"] != true || source.source_kind != "file" {
+    if limits["shared_file_metadata"] != true || source.source_kind != ReportSource::FILE_KIND {
         return Err(mismatch());
     }
     if personal["file_source_id"] == source.source_id && limits["scan_admission"].is_object() {
@@ -482,7 +482,7 @@ impl PersonalReport {
         let mut sources = Vec::with_capacity(selection.materials.len());
         let mut evidence = BTreeMap::new();
         for material in selection.materials {
-            if material.source.source_kind == "file" {
+            if material.source.source_kind == ReportSource::FILE_KIND {
                 evidence.insert(material.source.source_id.clone(), material.evidence);
             }
             sources.push(material.source);
@@ -604,7 +604,7 @@ impl PersonalReport {
                 return Err(invalid("来源编号重复"));
             }
             let refs = self.references(source);
-            let text = if source.source_kind == "user_statement" {
+            let text = if source.source_kind == ReportSource::USER_KIND {
                 Cow::Borrowed(self.user_notes.as_str())
             } else {
                 join_evidence_quotes(refs)
@@ -618,7 +618,7 @@ impl PersonalReport {
             .evidence
             .keys()
             .any(|id| !sources.contains_key(id.as_str()))
-            || !self.user_notes.is_empty() && !sources.contains_key("user_input")
+            || !self.user_notes.is_empty() && !sources.contains_key(ReportSource::USER_ID)
             || self.quality == "no_changes"
                 && (!self.items.is_empty()
                     || !self.sources.is_empty()
@@ -667,7 +667,7 @@ impl PersonalReport {
     pub fn retain_cited(&mut self) {
         let ids = cited_ids(&self.items);
         self.sources
-            .retain(|s| ids.contains(s.source_id.as_str()) || s.source_id == "user_input");
+            .retain(|s| ids.contains(s.source_id.as_str()) || s.source_id == ReportSource::USER_ID);
         self.evidence.retain(|id, _| ids.contains(id.as_str()));
     }
 }

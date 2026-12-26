@@ -501,6 +501,10 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    // 类型名称也用于事项类别和普通文件描述。只对用户来源的保留编号限制所有者。
+    assert_owners("user source ID", report, &["reports/data.rs"], |tokens| {
+        tokens.strings.contains("user_input")
+    });
     assert_owners("file source ID prefix", report, &["types.rs"], |tokens| {
         tokens
             .strings

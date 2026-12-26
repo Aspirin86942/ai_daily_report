@@ -57,11 +57,16 @@ pub struct ReportSource {
 }
 
 impl ReportSource {
+    // 来源类型决定读取和授权规则，保留编号用于定位引用。两者仅在校验后才互相对应。
+    pub(crate) const USER_ID: &str = "user_input";
+    pub(crate) const FILE_KIND: &str = "file";
+    pub(super) const USER_KIND: &str = "user_statement";
+
     pub fn user(text: &str, observed: DateTime<Utc>) -> Self {
         let hash = digest(text.as_bytes());
         Self {
-            source_id: "user_input".into(),
-            source_kind: "user_statement".into(),
+            source_id: Self::USER_ID.into(),
+            source_kind: Self::USER_KIND.into(),
             relative_path: None,
             extension: None,
             size_bytes: text.len() as u64,
@@ -95,8 +100,15 @@ impl ReportSource {
             || self.coverage_limits["ocr"]["text_unverified"] == true
     }
     pub fn validate(&self) -> Result<(), ReportError> {
-        let valid_id = self.source_id == "user_input" || valid_file_source_id(&self.source_id);
-        if !valid_id
+        let valid_identity = match self.source_kind.as_str() {
+            Self::FILE_KIND => {
+                valid_file_source_id(&self.source_id)
+                    && self.relative_path.as_deref().is_some_and(relative)
+            }
+            Self::USER_KIND => self.source_id == Self::USER_ID && self.relative_path.is_none(),
+            _ => false,
+        };
+        if !valid_identity
             || !matches!(
                 self.parse_status.as_str(),
                 "success" | "error" | "timeout" | "not_parsed"
@@ -106,14 +118,6 @@ impl ReportSource {
             || self.model_chars > self.excerpt_chars
             || !utc(&self.observed_at_utc)
             || self.modified_at_utc.as_ref().is_some_and(|s| !utc(s))
-            || match self.source_kind.as_str() {
-                "file" => {
-                    self.source_id == "user_input"
-                        || self.relative_path.as_ref().is_none_or(|p| !relative(p))
-                }
-                "user_statement" => self.source_id != "user_input" || self.relative_path.is_some(),
-                _ => true,
-            }
         {
             return Err(ReportError::new(
                 "REPORT_SOURCE_INVALID",

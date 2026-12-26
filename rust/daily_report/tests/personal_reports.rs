@@ -42,6 +42,42 @@ fn sample() -> PersonalReport {
 }
 
 #[test]
+fn source_identity_binds_kind_id_and_path_without_changing_wire_fields() {
+    let user = ReportSource::user("补充", Utc::now());
+    let wire = serde_json::to_value(&user).unwrap();
+    assert_eq!(wire["source_kind"], "user_statement");
+    assert_eq!(wire["source_id"], "user_input");
+    assert_eq!(wire.get("relative_path"), Some(&serde_json::Value::Null));
+    let file_id = format!("src_{}", "a".repeat(64));
+    let path = Some("目录/A.txt");
+    for (kind, id, relative, valid) in [
+        ("user_statement", "user_input", None, true),
+        ("user_statement", "user_input", path, false),
+        ("user_statement", file_id.as_str(), None, false),
+        ("file", "user_input", path, false),
+        ("file", &file_id, path, true),
+        ("file", &file_id, None, false),
+        ("file", &file_id, Some("../文件"), false),
+        ("file", &file_id[..file_id.len() - 1], path, false),
+        ("file", &format!("src_{}", "A".repeat(64)), path, false),
+        ("file", &file_id.replace("src_", "doc_"), path, false),
+        ("unknown", &file_id, path, false),
+    ] {
+        let mut source = user.clone();
+        source.source_kind = kind.into();
+        source.source_id = id.into();
+        source.relative_path = relative.map(str::to_owned);
+        let result = source.validate();
+        assert_eq!(result.is_ok(), valid, "{kind}/{id} {relative:?}");
+        if let Err(error) = result {
+            assert_eq!(error.code, "REPORT_SOURCE_INVALID");
+        }
+        let json = serde_json::to_string(&source).unwrap();
+        assert_eq!(serde_json::from_str::<ReportSource>(&json).unwrap(), source);
+    }
+}
+
+#[test]
 fn user_material_keeps_conditions_and_renders_independent_evidence() {
     let report = sample();
     report.validate().unwrap();

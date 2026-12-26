@@ -137,7 +137,9 @@ pub(crate) fn denied_sources<'a>(
     config: Option<&AppConfig>,
     sources: impl Iterator<Item = &'a ReportSource>,
 ) -> Result<BTreeSet<String>, ReportError> {
-    let mut files = sources.filter(|s| s.source_kind == "file").peekable();
+    let mut files = sources
+        .filter(|s| s.source_kind == ReportSource::FILE_KIND)
+        .peekable();
     let mut denied = BTreeSet::new();
     if files.peek().is_none() {
         return Ok(denied);

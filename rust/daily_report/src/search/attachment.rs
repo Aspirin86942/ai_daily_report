@@ -1,4 +1,5 @@
 use super::{terms, types::Fragment};
+use crate::reports::data::ReportSource;
 use crate::reports::personal::{
     compact_ranges_label, context_visible, range_label, source_label, PersonalReport,
 };
@@ -196,7 +197,7 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
                         report
                             .sources
                             .iter()
-                            .position(|source| source.source_id == "user_input")
+                            .position(|source| source.source_id == ReportSource::USER_ID)
                     })
                     .flatten(),
                 ..Default::default()

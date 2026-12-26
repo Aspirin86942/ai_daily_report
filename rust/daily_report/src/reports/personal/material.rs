@@ -115,7 +115,7 @@ impl<'a> MaterialRenderer<'a> {
                 }
             }
         }
-        if source.source_kind == "user_statement" {
+        if source.source_kind == ReportSource::USER_KIND {
             add("用户陈述", &self.report.user_notes, &[], None);
         }
         let mut view = context! {

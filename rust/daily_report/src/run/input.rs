@@ -197,7 +197,7 @@ pub(super) fn report_source(
 ) -> Result<ReportSource, ReportError> {
     let source = ReportSource {
         source_id: file.source_id.clone(),
-        source_kind: "file".into(),
+        source_kind: ReportSource::FILE_KIND.into(),
         relative_path: Some(file.relative_path.clone()),
         extension: Some(file.extension.clone()),
         size_bytes: file.size_bytes,

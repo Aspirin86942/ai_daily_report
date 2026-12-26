@@ -6,7 +6,10 @@ use crate::{
     config::Llm,
     infra::json::canonical_json,
     model::plan::{request_too_large, PlannedStep},
-    reports::personal::{source_map, Material, Selection},
+    reports::{
+        data::ReportSource,
+        personal::{source_map, Material, Selection},
+    },
     types::RunContext,
     ReportError,
 };
@@ -57,7 +60,7 @@ pub(crate) fn prepare_scan(
             materials.push(material);
             summary.selected_chars += material.source.excerpt_chars;
         } else {
-            summary.omit_request_block(path.unwrap_or("user_input"))?;
+            summary.omit_request_block(path.unwrap_or(ReportSource::USER_ID))?;
         }
     }
     step.target["selection"] = json!({"materials":materials, "summary":summary, "gaps":full.gaps});
@@ -82,7 +85,7 @@ fn choose_blocks(materials: &[Material], budget: usize) -> Result<(Vec<bool>, u6
         }
         // A request that cannot carry the operator's supplement must not silently
         // generate a report using files alone. The full input remains frozen.
-        if material.source.source_id == "user_input" {
+        if material.source.source_id == ReportSource::USER_ID {
             return Err(request_too_large());
         }
     }
