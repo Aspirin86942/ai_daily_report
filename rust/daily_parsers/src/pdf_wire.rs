@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -439,6 +439,22 @@ pub fn pinned_pdfium_sha256() -> &'static str {
     SHA256.as_str()
 }
 
+/// Open a source PDF, PDFium DLL or OCR model for hashing. The caller verifies
+/// the contents and holds the file through use. Only Windows enforces read-only
+/// sharing on this handle.
+pub fn open_for_verification(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        // 从计算摘要到加载或读取结束，禁止其他句柄并发写入或替换被校验的文件。
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
 /// Keep the returned file alive until the pinned DLL is loaded.
 pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
     let directory = program_dir.canonicalize()?;
@@ -449,11 +465,7 @@ pub fn open_pinned_pdfium(program_dir: &Path) -> io::Result<(PathBuf, File)> {
             "PDFium DLL is outside the worker directory",
         ));
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-    let mut file = options.open(&path)?;
+    let mut file = open_for_verification(&path)?;
     if crate::reader_sha256(&mut file)? != pinned_pdfium_sha256() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

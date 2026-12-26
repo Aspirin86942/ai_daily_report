@@ -1,16 +1,11 @@
 use crate::error::PdfError;
-use daily_parsers::reader_sha256;
+use daily_parsers::{pdf_wire::open_for_verification, reader_sha256};
 use rusto_core::{
     config::InitializeConfig,
     engine::RustO,
     types::{DetectTextResult, OcrRunOptions, TextResult},
 };
-use std::{
-    fs::{File, OpenOptions},
-    io::Read,
-    path::Path,
-    sync::LazyLock,
-};
+use std::{fs::File, io::Read, path::Path, sync::LazyLock};
 
 #[derive(serde::Deserialize)]
 struct ModelFile {
@@ -20,11 +15,7 @@ struct ModelFile {
 }
 
 fn verified_model(path: &Path, size: usize, digest: &str) -> Result<File, PdfError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-    let mut file = options.open(path).map_err(|err| match err.kind() {
+    let mut file = open_for_verification(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => PdfError::OcrModelMissing,
         _ => PdfError::OcrUnavailable,
     })?;

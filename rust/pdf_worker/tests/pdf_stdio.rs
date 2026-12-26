@@ -411,6 +411,54 @@ fn explicit_file_size_page_selection_and_character_limits_are_enforced() {
 }
 
 #[test]
+fn pinned_pdfium_allows_readers_but_blocks_write_and_rename_until_drop() {
+    use daily_parsers::pdf_wire::{open_pinned_pdfium, PDFIUM_FILENAME};
+    let dir = tempfile::tempdir().unwrap();
+    let dll = dir.path().join(PDFIUM_FILENAME);
+    let renamed = dir.path().join("moved.dll");
+    // 临时文件只继承内容，避免原 DLL 的只读属性掩盖句柄释放后的写入结果。
+    std::io::copy(
+        &mut File::open(worker_program().with_file_name(PDFIUM_FILENAME)).unwrap(),
+        &mut File::create(&dll).unwrap(),
+    )
+    .unwrap();
+    let (_, held) = open_pinned_pdfium(dir.path()).unwrap();
+    File::open(&dll).unwrap();
+    let writer = || File::options().write(true).open(&dll);
+    assert!(writer().is_err());
+    assert!(fs::rename(&dll, &renamed).is_err());
+    drop(held);
+    writer().unwrap();
+    fs::rename(&dll, &renamed).unwrap();
+}
+
+#[test]
+fn content_guard_rejects_an_open_writer_before_pdfium_then_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.pdf");
+    write_pdf(&path, &["BT /F1 11 Tf 35 700 Td (Stable) Tj ET"], 0, 0);
+    let mut input = request(&path, 1, 200);
+    input.expected_source_guard = Some(PdfSourceGuard {
+        kind: daily_parsers::settings::SourceGuardKind::ContentSha256V1,
+        sha256: daily_parsers::reader_sha256(File::open(&path).unwrap()).unwrap(),
+    });
+    let mut worker = Worker::open();
+    // 只持有写权限，文件内容及时间戳未变，失败原因只能是校验句柄的共享约束。
+    let writer = File::options().write(true).open(&path).unwrap();
+    File::open(&path).unwrap();
+    let response = worker.read(input.clone());
+    assert!(response.negative_kind().is_none());
+    assert_eq!(response.native_document_opens, 0);
+    assert!(response.extraction.is_none());
+    let diagnostic = response.classification.diagnostic.unwrap();
+    assert_eq!(diagnostic.error_code, "PARSER_START_FAILED");
+    assert!(diagnostic.retryable);
+    drop(writer);
+    let retried = worker.read(input);
+    assert_eq!(retried.extraction.unwrap().unwrap().content, "Stable");
+}
+
+#[test]
 fn wrong_source_hash_and_changed_same_size_file_have_no_cacheable_result() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("replaced.pdf");

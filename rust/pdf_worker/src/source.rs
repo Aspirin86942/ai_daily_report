@@ -1,7 +1,7 @@
 use crate::error::PdfError;
 use daily_parsers::{
     discovery::{file_identity_sha256, source_version_from_metadata},
-    pdf_wire::{InspectAndExtract, PdfSourceGuard},
+    pdf_wire::{open_for_verification, InspectAndExtract, PdfSourceGuard},
     reader_sha256,
     settings::SourceGuardKind,
 };
@@ -64,12 +64,7 @@ impl OpenSource {
         request: &InspectAndExtract,
         deadline: Instant,
     ) -> Result<Self, PdfError> {
-        let mut options = File::options();
-        options.read(true);
-        // Without metadata proof, deny writes and replacement while hashing and reading.
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-        let file = options.open(path).map_err(|_| PdfError::SourceIo)?;
+        let file = open_for_verification(path).map_err(|_| PdfError::SourceIo)?;
         let bytes = check_version(&file, request)?;
         let state = ReadState::new(deadline, None);
         let sha256 = reader_sha256(state.input(&file, false).take(bytes + 1));
