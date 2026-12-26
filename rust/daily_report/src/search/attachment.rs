@@ -1,5 +1,6 @@
 use super::{terms, types::Fragment};
 use crate::reports::data::ReportSource;
+use crate::reports::personal::material::{original_link, Caption, CaptionKind};
 use crate::reports::personal::{material, source_label, PersonalReport};
 use daily_parsers::contract::SourceRange;
 use serde::Deserialize;
@@ -13,7 +14,7 @@ struct Section<'a> {
     start: usize,
     anchor: Option<&'a str>,
     source: Option<usize>,
-    caption: Option<&'a str>,
+    caption: Option<Caption<'a>>,
     reference: Option<usize>,
     context: Option<&'a Value>,
 }
@@ -34,12 +35,15 @@ fn source_index(anchor: &str, report: &PersonalReport) -> Option<usize> {
         .then_some(index)
 }
 
-fn caption_kind(line: &str) -> &str {
-    line.split_once(" · ").map_or(line, |(kind, _)| kind)
-}
-
-fn original_link(line: &str) -> Option<&str> {
-    line.strip_prefix("[查看相同原文](#")?.strip_suffix(')')
+fn followed_by_material(lines: &[&str]) -> bool {
+    lines
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            anchor(line).is_some()
+                || original_link(line).is_some()
+                || line.starts_with("文件版本：")
+        })
 }
 
 fn html_text(text: &str) -> String {
@@ -126,8 +130,6 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
             in_code = !line.ends_with("</code></pre>");
             continue;
         }
-        let kind = caption_kind(line);
-        let is_reference = matches!(kind, "本次读取" | "变更前" | "变更后");
         let next = if let Some(id) = anchor(line) {
             let source = source_index(id, report);
             if source.is_some()
@@ -149,37 +151,30 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
                 source,
                 ..Default::default()
             }
-        } else if section.source.is_some()
-            && (is_reference || matches!(kind, "表头、标题或单位" | "用户陈述"))
-            && lines[index + 1..]
-                .iter()
-                .find(|line| !line.trim().is_empty())
-                .is_some_and(|line| {
-                    anchor(line).is_some()
-                        || original_link(line).is_some()
-                        || line.starts_with("文件版本：")
-                })
+        } else if let Some(caption) = Caption::parse(line)
+            .filter(|_| section.source.is_some() && followed_by_material(&lines[index + 1..]))
         {
             // Repeated originals link to a previous part and have no part anchor of their own.
+            let (reference, context) = match caption.kind {
+                CaptionKind::Reference => {
+                    let ordinal = next_reference;
+                    next_reference += 1;
+                    (Some(ordinal), None)
+                }
+                CaptionKind::Context => (None, contexts.next()),
+                CaptionKind::UserStatement => (None, None),
+            };
             Section {
                 start: index,
                 anchor: section.anchor.map(|a| a.split('-').next().unwrap_or(a)),
                 source: section.source,
-                caption: Some(line),
-                reference: is_reference.then(|| {
-                    let ordinal = next_reference;
-                    next_reference += 1;
-                    ordinal
-                }),
-                context: if kind == "表头、标题或单位" {
-                    contexts.next()
-                } else {
-                    None
-                },
+                caption: Some(caption),
+                reference,
+                context,
             }
         } else if line.starts_with("## ")
-            || line.starts_with("附件因字节上限省略了")
-            || line.starts_with("省略补充材料 ")
+            || line.starts_with(material::OMISSION_PREFIX)
+            || line.starts_with(material::SHORT_OMISSION_PREFIX)
         {
             Section {
                 start: index,
@@ -225,9 +220,8 @@ impl Section<'_> {
         if text.trim().is_empty() {
             return;
         }
-        let mut range = self
-            .caption
-            .and_then(|line| line.split_once(" · ").map(|(_, r)| markdown_text(r)));
+        let detail = self.caption.as_ref().and_then(|caption| caption.detail);
+        let mut range = detail.map(markdown_text);
         let mut source_ranges = None;
         let source = self.source.map(|i| &report.sources[i]);
         let reference = source
@@ -279,12 +273,8 @@ impl Section<'_> {
         } else {
             if report.schema_version == 5 {
                 if let Some(r) = reference {
-                    let unit = self
-                        .caption
-                        .and_then(|line| line.split_once(" · "))
-                        .map(|(_, unit)| unit);
                     let hash_line = format!("内容指纹：\x60{}\x60", r.quote_sha256);
-                    if unit == Some(&crate::reports::evidence_text(&r.unit_id))
+                    if detail == Some(&crate::reports::evidence_text(&r.unit_id))
                         && slice.contains(&hash_line.as_str())
                     {
                         source_ranges = Some(json!(r.ranges));

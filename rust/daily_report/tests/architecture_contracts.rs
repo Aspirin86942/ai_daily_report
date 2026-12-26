@@ -501,6 +501,32 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    // 历史模板保留原样。Rust 发布及检索必须共用解析标题、链接和截断说明的词表。
+    for label in [
+        "本次读取",
+        "变更前",
+        "变更后",
+        "表头、标题或单位",
+        "用户陈述",
+    ] {
+        assert_owners(label, report, &["reports/personal/material.rs"], |tokens| {
+            tokens.strings.contains(label)
+        });
+    }
+    for prefix in ["[查看相同原文](#", "附件因字节上限省略了", "省略补充材料 "]
+    {
+        assert_owners(
+            prefix,
+            report,
+            &["reports/personal/material.rs"],
+            |tokens| {
+                tokens
+                    .strings
+                    .iter()
+                    .any(|literal| literal.contains(prefix))
+            },
+        );
+    }
     assert_owners(
         "PDFium companion filename",
         "",

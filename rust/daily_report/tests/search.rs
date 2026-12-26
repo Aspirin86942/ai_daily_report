@@ -2753,6 +2753,117 @@ fn cli_finds_shared_heading_at_current_source_range_and_only_lends_its_own_text(
 }
 
 #[test]
+fn published_captions_keep_both_generations_of_reference_locations() {
+    use ai_daily_report::reports::personal::{DETAILED_SCAN_TEMPLATE, SCAN_TEMPLATE};
+    let fixture = Fixture::new();
+    let quote = "核算资料独立定位";
+    let (mut report, range) = attachment_report(quote);
+    let mut args = arguments(quote);
+    args.source = Some("S001".into());
+    for (version, template, anchor) in [
+        (5, SCAN_TEMPLATE, "s001"),
+        (6, DETAILED_SCAN_TEMPLATE, "s001-p1"),
+    ] {
+        report.schema_version = version;
+        for (side, caption) in [
+            ("current", "本次读取"),
+            ("before", "变更前"),
+            ("after", "变更后"),
+        ] {
+            let reference = &mut report.evidence.values_mut().next().unwrap()[0];
+            reference.side = side.into();
+            reference.unit_id = "行_号 · 版本".into();
+            report.evidence_attachment = None;
+            report.evidence_attachment = report.render_attachment(template).unwrap();
+            let markdown = &report.evidence_attachment.as_ref().unwrap().markdown;
+            let detail = if version == 5 {
+                r"行\_号 · 版本"
+            } else {
+                "汇总 · 第 12–13 行，第 2–3 列"
+            };
+            assert!(markdown
+                .lines()
+                .any(|l| l == format!("{caption} · {detail}")));
+            fixture.put("daily", &report.date, json!(report));
+            let hits = fixture.execute(&args);
+            assert_eq!(hits["total"], 1, "v{version} {side}");
+            let loc = &hits["results"][0]["location"];
+            assert_eq!(loc["anchor"], anchor);
+            assert_eq!(loc["source_ranges"], json!([range]));
+        }
+    }
+}
+
+#[test]
+fn user_caption_and_code_like_lines_in_the_note_keep_the_user_source() {
+    use ai_daily_report::reports::{data::ReportSource, personal::DETAILED_SCAN_TEMPLATE};
+    let fixture = Fixture::new();
+    let (mut report, _) = attachment_report("表格里的原文");
+    let note = "个人备注\n变更后 · 假标题\n[查看相同原文](#s001-p1)\n补充说明定位";
+    report.schema_version = 6;
+    report.user_notes = note.into();
+    report
+        .sources
+        .push(ReportSource::user(note, chrono::Utc::now()));
+    report.evidence_attachment = report.render_attachment(DETAILED_SCAN_TEMPLATE).unwrap();
+    let markdown = &report.evidence_attachment.as_ref().unwrap().markdown;
+    assert!(markdown.lines().any(|l| l == "用户陈述"));
+    fixture.put("daily", &report.date, json!(report));
+    let mut args = arguments("补充说明定位");
+    args.source = Some("S002".into());
+    let hits = fixture.execute(&args);
+    // User notes are searchable both as a report field and as published material.
+    assert_eq!(hits["total"], 2);
+    let locations: Vec<_> = hits["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit.get("location"))
+        .collect();
+    let [loc] = locations.as_slice() else {
+        panic!("{hits}")
+    };
+    assert_eq!(loc["anchor"], "s002-p1");
+    assert_eq!(loc["source_id"], "user_input");
+    assert!(loc["source_ranges"].is_null());
+    assert!(loc["original_link"].is_null());
+}
+
+#[test]
+fn attachment_notes_end_source_scope_and_unpositioned_quotes_keep_their_anchor() {
+    use ai_daily_report::{reports::personal::EvidenceAttachment, snapshots::digest};
+    let fixture = Fixture::new();
+    let quote = "附件无页码示例";
+    let (mut report, _) = attachment_report(quote);
+    report.schema_version = 6;
+    report.evidence.values_mut().next().unwrap()[0]
+        .ranges
+        .clear();
+    for note in ["附件因字节上限省略了 2 块补充材料", "省略补充材料 2 块"] {
+        let markdown = format!(
+            "<a id=\"s001\"></a>\n本次读取\n\n<a id=\"s001-p1\"></a>\n<pre><code>{quote}</code></pre>\n\n{note}，范围核对说明。\n"
+        );
+        report.evidence_attachment = Some(EvidenceAttachment {
+            sha256: digest(markdown.as_bytes()),
+            markdown,
+        });
+        fixture.put("daily", &report.date, json!(report));
+        let mut args = arguments(quote);
+        args.source = Some("S001".into());
+        let hits = fixture.execute(&args);
+        assert_eq!(hits["total"], 1);
+        let loc = &hits["results"][0]["location"];
+        assert_eq!(loc["anchor"], "s001-p1");
+        assert_eq!(loc["source_ranges"], json!([]));
+        assert_eq!(loc["line_end"], 5);
+        let args = arguments("范围核对说明");
+        let notes = fixture.execute(&args);
+        assert_eq!(notes["total"], 1);
+        assert_eq!(notes["results"][0]["sources"], json!([]));
+    }
+}
+
+#[test]
 fn only_published_attachment_text_is_searchable_with_its_path_anchor_and_range() {
     use ai_daily_report::{
         reports::personal::{DETAILED_SCAN_TEMPLATE, SCAN_TEMPLATE},

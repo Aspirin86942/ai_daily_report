@@ -12,6 +12,47 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
+// Frozen templates may use the same caption with an escaped unit ID (v5),
+// a displayed range (v6), or no detail at all. Keep the suffix verbatim.
+const BEFORE: &str = "变更前";
+const AFTER: &str = "变更后";
+const CURRENT: &str = "本次读取";
+const CONTEXT: &str = "表头、标题或单位";
+const USER_STATEMENT: &str = "用户陈述";
+const ORIGINAL_LINK: &str = "[查看相同原文](#";
+pub(crate) const OMISSION_PREFIX: &str = "附件因字节上限省略了";
+pub(crate) const SHORT_OMISSION_PREFIX: &str = "省略补充材料 ";
+
+pub(crate) enum CaptionKind {
+    Reference,
+    Context,
+    UserStatement,
+}
+
+pub(crate) struct Caption<'a> {
+    pub(crate) kind: CaptionKind,
+    pub(crate) detail: Option<&'a str>,
+}
+
+impl<'a> Caption<'a> {
+    pub(crate) fn parse(line: &'a str) -> Option<Self> {
+        let (label, detail) = line
+            .split_once(" · ")
+            .map_or((line, None), |(s, d)| (s, Some(d)));
+        let kind = match label {
+            BEFORE | AFTER | CURRENT => CaptionKind::Reference,
+            CONTEXT => CaptionKind::Context,
+            USER_STATEMENT => CaptionKind::UserStatement,
+            _ => return None,
+        };
+        Some(Self { kind, detail })
+    }
+}
+
+pub(crate) fn original_link(line: &str) -> Option<&str> {
+    line.strip_prefix(ORIGINAL_LINK)?.strip_suffix(')')
+}
+
 pub(super) enum MaterialView<'a> {
     Detailed,
     Bounded {
@@ -99,14 +140,14 @@ impl<'a> MaterialRenderer<'a> {
                     .headings
                     .get(&(path, context.text.trim()))
                     .and_then(Option::as_deref);
-                add("表头、标题或单位", context.text, &context.ranges, shared);
+                add(CONTEXT, context.text, &context.ranges, shared);
             }
         }
         for reference in refs {
             let kind = match reference.side.as_str() {
-                "before" => "变更前",
-                "after" => "变更后",
-                _ => "本次读取",
+                "before" => BEFORE,
+                "after" => AFTER,
+                _ => CURRENT,
             };
             let printed_at = add(kind, &reference.quote, &reference.ranges, None);
             for line in reference.quote.lines() {
@@ -116,7 +157,7 @@ impl<'a> MaterialRenderer<'a> {
             }
         }
         if source.source_kind == ReportSource::USER_KIND {
-            add("用户陈述", &self.report.user_notes, &[], None);
+            add(USER_STATEMENT, &self.report.user_notes, &[], None);
         }
         let mut view = context! {
             section => "material", label, anchor => &anchor, path => source.relative_path.as_deref(),
@@ -156,7 +197,7 @@ impl MaterialPart<'_> {
 
     fn published_in(&self, printed: &mut impl FnMut(&str) -> bool) -> bool {
         let literal = match &self.previous {
-            Some(prev) => format!("[查看相同原文](#{prev})"),
+            Some(prev) => format!("{ORIGINAL_LINK}{prev})"),
             None => format!(
                 "<a id=\"{}\"></a>\n<pre><code>{}</code></pre>",
                 self.anchor,
@@ -168,7 +209,7 @@ impl MaterialPart<'_> {
 }
 
 fn part_range(source: &ReportSource, kind: &str, ranges: &[SourceRange], complete: bool) -> String {
-    if ranges.is_empty() && kind == "本次读取" {
+    if ranges.is_empty() && kind == CURRENT {
         let metadata = &source.coverage_limits["personal"];
         if let (Some(start), Some(end)) = (
             metadata["excerpt_start"].as_u64(),

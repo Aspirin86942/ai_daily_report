@@ -1,4 +1,6 @@
-use super::material::{range_label, MaterialRenderer, MaterialView};
+use super::material::{
+    range_label, MaterialRenderer, MaterialView, OMISSION_PREFIX, SHORT_OMISSION_PREFIX,
+};
 use super::types::{
     cited_ids, compile_template, fragment, invalid, material_labels, source_label, too_large,
     validate_attachment_link, EvidenceAttachment, PersonalReport, ATTACHMENT_REDUCED,
@@ -140,11 +142,11 @@ impl PersonalReport {
                 format!("{} 至 {}", self.block_scope(first), self.block_scope(last))
             };
             let message =
-                format!("附件因字节上限省略了 {count} 块补充材料，按路径排列的范围为 {span}。");
+                format!("{OMISSION_PREFIX} {count} 块补充材料，按路径排列的范围为 {span}。");
             let mut note = format!("\n{}\n", template::markdown_inline(&message));
             if end + note.len() > available {
                 note = format!(
-                    "\n省略补充材料 {count} 块（{} 至 {}，按路径排列）。\n",
+                    "\n{SHORT_OMISSION_PREFIX}{count} 块（{} 至 {}，按路径排列）。\n",
                     source_label(first),
                     source_label(last)
                 );
