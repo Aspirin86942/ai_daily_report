@@ -163,3 +163,110 @@ fn constrained_order_interleaves_quantities_and_qualifications_before_detail() {
         .collect();
     assert_eq!(order, [5, 3, 8, 2, 1, 6, 7, 4, 0]);
 }
+
+#[test]
+fn full_prose_respects_serialized_audit_bytes_without_losing_boundaries() {
+    use daily_parsers::contract::{ContentUnit, MAX_AUDIT_BYTES};
+    let text = format!(
+        "{}{}{}尾",
+        "前".repeat(10_000),
+        "项。".repeat(2_001),
+        format!("{}。", "字".repeat(300)).repeat(2)
+    );
+    let end = 10_000 + 2 * 2_001;
+    let page_end = text.chars().count() as u64 - 1;
+    let page = SourceRange::new(SourceRangeUnit::PdfPage, 9, 10, Some("附注📄".into()));
+    let unit = |id: &str, kind, start, end| ContentUnit {
+        unit_id: id.into(),
+        kind,
+        text_start: start,
+        text_end: end,
+        ranges: vec![SourceRange::new(
+            SourceRangeUnit::TextChar,
+            start + 50_000,
+            end + 50_000,
+            None,
+        )],
+    };
+    let mut input = ParsedContentAudit {
+        content_units: Some(vec![
+            unit("s1", Heading, 0, 10_000),
+            unit("body", Paragraph, 10_000, end),
+            ContentUnit {
+                ranges: vec![page.clone()],
+                ..unit("page", Paragraph, end, page_end)
+            },
+            unit("s7", TableRow, page_end, page_end + 1),
+        ]),
+        read_ranges: Some(
+            (0..8_000)
+                .map(|i| SourceRange::new(SourceRangeUnit::Byte, i, i + 1, Some(String::new())))
+                .collect(),
+        ),
+        ..ParsedContentAudit::default()
+    };
+    let split = |audit: &ParsedContentAudit| {
+        let item = ExcerptInput {
+            relative_path: "sample.docx",
+            file_identity: "file",
+            extension: ".docx",
+            content: &text,
+            content_chars: text.chars().count(),
+            evidence_audit: Some(audit),
+            size_bytes: text.len() as u64,
+            truncated: false,
+        };
+        let mut result = audit.clone();
+        let starts = full_unit_starts(&mut result, &pieces(&item, false), false);
+        (result, starts)
+    };
+    // 完整布局、末尾撤销一次、跨两个原始段落撤销三次。各位置位数不变，
+    // 正好省下被移除的单元和一个逗号，额外一字节必须再合并一次。
+    let (full, starts) = split(&input);
+    assert_eq!(starts, [0, 1, 2002, 2004, 2005]);
+    let full_units = full.content_units.as_ref().unwrap();
+    let cost = |i: usize| serde_json::to_vec(&full_units[i]).unwrap().len() + 1;
+    let headroom = MAX_AUDIT_BYTES - serde_json::to_vec(&full).unwrap().len();
+    for (excess, expected) in [
+        (0, [0, 1, 2002, 2004, 2005]),
+        (1, [0, 1, 2002, 2003, 2004]),
+        (cost(2003) + cost(2001) + 1, [0, 1, 2000, 2001, 2002]),
+    ] {
+        let padding = headroom + excess;
+        let ranges = input.read_ranges.as_mut().unwrap();
+        let count = ranges.len();
+        for (index, range) in ranges.iter_mut().enumerate() {
+            range.label = Some("x".repeat(padding / count + usize::from(index < padding % count)));
+        }
+        input.validate(&text).unwrap();
+        let (result, starts) = split(&input);
+        result.validate(&text).unwrap();
+        let units = result.content_units.as_ref().unwrap();
+        assert_eq!(starts, expected);
+        assert_eq!(result.read_ranges, input.read_ranges);
+        assert_eq!(units[0].unit_id, "s1");
+        assert_eq!(units[1].unit_id, "body");
+        assert_eq!(units[2].unit_id, "s2");
+        assert_eq!(units[starts[2]].unit_id, "page");
+        assert_eq!(units[starts[3]].unit_id, "s7");
+        assert_eq!(units[starts[3] - 1].text_end, page_end);
+        assert_eq!(units[starts[2] - 1].text_end, end);
+        assert!(units
+            .windows(2)
+            .all(|pair| pair[0].text_end == pair[1].text_start));
+        for part in &units[..starts[2]] {
+            assert_eq!(
+                (part.ranges[0].start, part.ranges[0].end),
+                (part.text_start + 50_000, part.text_end + 50_000)
+            );
+        }
+        for part in &units[starts[2]..starts[3]] {
+            assert_eq!(part.ranges, std::slice::from_ref(&page));
+        }
+        assert_eq!(units[starts[3]], full_units[2004]);
+        if excess == 0 {
+            assert_eq!(serde_json::to_vec(&result).unwrap().len(), MAX_AUDIT_BYTES);
+            assert_eq!(result.content_units, full.content_units);
+        }
+    }
+}

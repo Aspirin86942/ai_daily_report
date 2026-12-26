@@ -92,6 +92,55 @@ pub(in crate::scan) fn range_gaps(
     }
 }
 
+// v12 uses four ID bytes to distribute splits between paragraphs. IDs can
+// grow beyond that estimate after many splits or collisions with parser IDs.
+const SPLIT_ID_ESTIMATE: &str = "s512";
+
+fn encoded_size(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value)
+        .expect("serializable content audit")
+        .len()
+}
+
+fn estimated_split_bytes(unit: &ContentUnit) -> usize {
+    // Only the generated ID can exceed the estimate. Offsets use the original
+    // end positions, and a split repeats at most the original range and label.
+    let len = unit.text_end - unit.text_start;
+    encoded_size(&ContentUnit {
+        unit_id: SPLIT_ID_ESTIMATE.into(),
+        text_start: unit.text_end,
+        text_end: unit.text_end,
+        kind: unit.kind,
+        ranges: part_ranges(&unit.ranges, len, len).into_owned(),
+    }) + 1
+}
+
+fn fit_split_audit(audit: &mut ParsedContentAudit, starts: &mut [usize]) {
+    let mut excess = encoded_size(audit).saturating_sub(MAX_AUDIT_BYTES);
+    let units = audit.content_units.as_mut().expect("mapped content units");
+    // 原文与旁证不能丢。只撤销同一原始单元内的末尾切分，后续原始单元仍各自独立。
+    for source_end in (1..starts.len()).rev() {
+        while starts[source_end] > starts[source_end - 1] + 1 && excess > 0 {
+            let index = starts[source_end] - 1;
+            let tail = units.remove(index);
+            let previous = &mut units[index - 1];
+            let before = encoded_size(previous) + 1 + encoded_size(&tail);
+            previous.text_end = tail.text_end;
+            if let Some((first, last)) = previous.ranges.first_mut().zip(tail.ranges.first()) {
+                first.end = last.end;
+            }
+            excess = excess.saturating_sub(before - encoded_size(previous));
+            for boundary in &mut starts[source_end..] {
+                *boundary -= 1;
+            }
+        }
+        if excess == 0 {
+            break;
+        }
+    }
+    debug_assert_eq!(excess, 0, "unsplit input was within the audit limit");
+}
+
 pub(super) fn full_unit_starts(
     audit: &mut ParsedContentAudit,
     pieces: &[Piece],
@@ -103,11 +152,13 @@ pub(super) fn full_unit_starts(
     if csv || slots == 0 || long == 0 {
         return (0..=units.len()).collect();
     }
-    let mut bytes = MAX_AUDIT_BYTES
-        .saturating_sub(serde_json::to_vec(audit).expect("serializable audit").len());
+    let mut bytes = MAX_AUDIT_BYTES.saturating_sub(encoded_size(audit));
+    let mut extra_id_bytes = 0;
     let units = audit.content_units.take().unwrap();
     let ids: HashSet<_> = units.iter().map(|u| u.unit_id.clone()).collect();
-    let mut next_id = 0;
+    let mut free_ids = (1..)
+        .map(|n| format!("s{n}"))
+        .filter(|id| !ids.contains(id));
     let mut mapped = Vec::with_capacity(units.len());
     let mut starts = Vec::with_capacity(units.len() + 1);
     for (unit, piece) in units.into_iter().zip(pieces) {
@@ -122,20 +173,8 @@ pub(super) fn full_unit_starts(
             mapped.push(unit);
             continue;
         }
-        // A new unit's offsets are at most the original ends; this reserves enough
-        // serialized bytes even when the original paragraph has a long range label.
         let len = unit.text_end - unit.text_start;
-        let upper = ContentUnit {
-            unit_id: "s512".into(),
-            text_start: unit.text_end,
-            text_end: unit.text_end,
-            kind: unit.kind,
-            ranges: part_ranges(&unit.ranges, len, len).into_owned(),
-        };
-        let cost = serde_json::to_vec(&upper)
-            .expect("serializable content unit")
-            .len()
-            + 1;
+        let cost = estimated_split_bytes(&unit);
         let extra = share.min(bytes / cost);
         if extra == 0 {
             mapped.push(unit);
@@ -155,13 +194,9 @@ pub(super) fn full_unit_starts(
             } else {
                 slots -= 1;
                 bytes -= cost;
-                loop {
-                    next_id += 1;
-                    let id = format!("s{next_id}");
-                    if !ids.contains(id.as_str()) {
-                        break id;
-                    }
-                }
+                let id = free_ids.next().expect("bounded source ID set");
+                extra_id_bytes += id.len().saturating_sub(SPLIT_ID_ESTIMATE.len());
+                id
             };
             mapped.push(ContentUnit {
                 unit_id,
@@ -175,6 +210,9 @@ pub(super) fn full_unit_starts(
     }
     starts.push(mapped.len());
     audit.content_units = Some(mapped);
+    if extra_id_bytes > bytes {
+        fit_split_audit(audit, &mut starts);
+    }
     starts
 }
 
