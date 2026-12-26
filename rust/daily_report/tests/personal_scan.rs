@@ -638,6 +638,44 @@ fn expanded_context_admits_all_files_before_bounding_personal_material() {
 }
 
 #[test]
+fn file_and_continuation_ids_use_unchanged_path_bytes_and_unicode_offsets() {
+    use ai_daily_report::snapshots::digest;
+
+    let f = Fixture::new();
+    let path = "核对-A甲.md";
+    let text = (1..=30)
+        .map(|n| format!("## 小节 {n}\n第 {n} 项涉及金额 120 元，等待核对。🦀\n"))
+        .collect::<String>();
+    f.file(path, &text, utc_window(f.day).unwrap().0);
+    let file_id = format!("src_{}", digest(path.as_bytes()));
+    for _ in 0..2 {
+        let mut request = f.request();
+        request.dry_run = true;
+        let outcome = run_daily(request, &f.app).unwrap();
+        assert_eq!(outcome.model_calls, 0);
+        let selection: Selection = serde_json::from_str(&outcome.markdown).unwrap();
+        assert!(selection.materials.len() > 1);
+        let mut start = 0;
+        for material in selection.materials {
+            let source = &material.source;
+            let expected = if start == 0 {
+                file_id.clone()
+            } else {
+                format!("src_{}", digest(format!("{file_id}/{start}").as_bytes()))
+            };
+            let personal = &source.coverage_limits["personal"];
+            assert_eq!(personal["file_source_id"], file_id);
+            assert_eq!(personal["excerpt_start"], start);
+            assert_eq!(source.source_id, expected);
+            assert_eq!(material.evidence[0].source_id, expected);
+            source.validate().unwrap();
+            start += material.text.chars().count();
+        }
+    }
+    assert!(f.app.scan(&f.request()).unwrap().stats.snapshot_hit);
+}
+
+#[test]
 fn scan_dry_run_keeps_budgets_and_reports_unread_ranges_without_model_calls() {
     let mut f = Fixture::new();
     // 显式限制材料总量，确保较低的用户设置仍触发可审计的截断。

@@ -501,6 +501,12 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    assert_owners("file source ID prefix", report, &["types.rs"], |tokens| {
+        tokens
+            .strings
+            .iter()
+            .any(|value| value == "src_" || value.starts_with("src_{"))
+    });
     // 扫描的额度与 OCR 原因会写入快照和来源审计，日报解释应复用扫描契约。
     for label in [
         "semantic_file_quota_exhausted",

@@ -4,9 +4,8 @@ use super::{
     config::{char_budget, MAX_PARSED_FILE_CHARS},
     parse::{self, Candidate, Completed, Outcome},
     reason,
-    source_guard::file_source_id,
 };
-use crate::infra::json::digest;
+use crate::{infra::json::digest, types::file_source_id};
 use chrono::{DateTime, Utc};
 use daily_parsers::{
     contract::{

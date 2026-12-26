@@ -1,4 +1,3 @@
-use crate::infra::json::digest;
 use daily_parsers::{
     discovery::{file_identity_sha256, source_version_from_metadata, DiscoveredFileOut},
     hex,
@@ -126,10 +125,6 @@ pub(super) fn check_deadline(deadline: Instant) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-pub(super) fn file_source_id(relative_path: &str) -> String {
-    format!("src_{}", digest(relative_path.as_bytes()))
 }
 
 #[cfg(windows)]

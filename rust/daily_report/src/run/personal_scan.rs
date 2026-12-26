@@ -9,7 +9,7 @@ use crate::{
         personal::{omission, Material, Selection, MAX_FILE_CHARS},
     },
     scan::sources::{range_spans, ranges_for, AllocatedExcerpt, ExcerptBlock},
-    types::ReportRequest,
+    types::{file_source_id, ReportRequest},
     ReportError,
 };
 use daily_parsers::contract::{ContentUnit, ContentUnitKind, SourceRangeUnit};
@@ -133,10 +133,7 @@ impl ExcerptFile<'_> {
         let mut block = source.clone();
         let file_id = &source.source_id;
         if first != 0 {
-            block.source_id = format!(
-                "src_{}",
-                digest(format!("{file_id}/{start_char}").as_bytes())
-            );
+            block.source_id = file_source_id(&format!("{file_id}/{start_char}"));
         }
         let units = self.excerpt.units.as_deref().unwrap_or_default();
         let block_units = &units[first..boundary.end];

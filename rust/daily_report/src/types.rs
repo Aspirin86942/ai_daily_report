@@ -8,6 +8,18 @@ use chrono::{
 pub use daily_parsers::settings::ReportMode;
 use serde::{Deserialize, Serialize};
 
+const FILE_SOURCE_PREFIX: &str = "src_";
+
+// 已发布的引用绑定原始 UTF-8 字节。调用方分别提供相对路径或后续证据块的定位键，
+// 这里不能做路径规范化、大小写折叠或把字符位置换成字节位置。
+pub(crate) fn file_source_id(key: &str) -> String {
+    format!("{FILE_SOURCE_PREFIX}{}", digest(key.as_bytes()))
+}
+
+pub(crate) fn valid_file_source_id(id: &str) -> bool {
+    id.strip_prefix(FILE_SOURCE_PREFIX).is_some_and(valid_hash)
+}
+
 pub(crate) fn snapshot_relative_path(run_id: &str, kind: &str, sha256: &str) -> String {
     format!("{run_id}/{kind}-{sha256}.json")
 }

@@ -1,5 +1,6 @@
 use crate::{
     infra::json::{digest, valid_hash},
+    types::valid_file_source_id,
     ReportError,
 };
 use chrono::{DateTime, Utc};
@@ -94,8 +95,7 @@ impl ReportSource {
             || self.coverage_limits["ocr"]["text_unverified"] == true
     }
     pub fn validate(&self) -> Result<(), ReportError> {
-        let valid_id = self.source_id == "user_input"
-            || self.source_id.strip_prefix("src_").is_some_and(valid_hash);
+        let valid_id = self.source_id == "user_input" || valid_file_source_id(&self.source_id);
         if !valid_id
             || !matches!(
                 self.parse_status.as_str(),
