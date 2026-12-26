@@ -422,10 +422,22 @@ fn selected_template_override_bytes_and_request_survive_recovery() {
     // 冻结计划中的旧容量仍可回放，不接受未经定义的容量。
     let mut plan: ai_daily_report::model::plan::PlannedStep =
         serde_json::from_value(input["plan"].clone()).unwrap();
+    plan.validate(&app.config.llm).unwrap();
+    let request_bytes = plan.bytes().unwrap();
+    plan.target["summary_prompt_version"] = json!(8);
+    assert_eq!(
+        plan.validate_identity(&app.config.llm).unwrap_err().code,
+        "MODEL_PLAN_INVALID"
+    );
+    plan.target["summary_prompt_version"] = json!(9);
     plan.output_capacity_bytes = 1_000_000;
     plan.validate(&app.config.llm).unwrap();
+    assert_eq!(plan.bytes().unwrap(), request_bytes);
     plan.output_capacity_bytes = 1_000_001;
-    assert!(plan.validate(&app.config.llm).is_err());
+    assert_eq!(
+        plan.validate(&app.config.llm).unwrap_err().code,
+        "MODEL_PLAN_INVALID"
+    );
     assert_eq!(input["plan"]["target"]["summary_prompt_version"], 9);
     assert_eq!(input["plan"]["target"]["publication"]["max_chars"], 20_000);
     assert_eq!(input["template"], render);

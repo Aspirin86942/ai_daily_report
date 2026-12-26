@@ -1,23 +1,16 @@
 use super::{
     bounded::PublicationRules,
-    step::{
-        freeze_request, request_source, BOUNDED_PROMPT_VERSION, DETAILED_PROMPT_VERSION,
-        SUMMARY_STEP,
-    },
+    step::{freeze_request, request_source, summary_step},
 };
 use crate::{
     config::Llm,
     infra::json::canonical_json,
-    model::plan::{
-        request_too_large, PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION,
-    },
-    reports::personal::{
-        source_map, Material, Selection, HISTORICAL_REPORT_BYTES, MAX_REPORT_BYTES,
-    },
+    model::plan::{request_too_large, PlannedStep},
+    reports::personal::{source_map, Material, Selection},
     types::RunContext,
     ReportError,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 /// Freeze the complete evidence blocks that actually fit one detailed summary request.
@@ -35,43 +28,15 @@ pub(crate) fn prepare_scan(
     full: &Selection,
     publication: Option<&PublicationRules>,
 ) -> Result<PlannedStep, ReportError> {
-    let (version, prompt_version) = if publication.is_some() {
+    if publication.is_some() {
         full.validate_admission()?;
-        (BOUNDED_PLAN_VERSION, BOUNDED_PROMPT_VERSION)
     } else {
         full.validate_historical(true)?;
-        (DETAILED_PLAN_VERSION, DETAILED_PROMPT_VERSION)
-    };
-    let mut target = json!({"date":context.target_date,"window_start_utc":context.window_start_utc,
-        "window_end_utc":context.window_end_utc,"selection":Selection::default(),
-        "summary_prompt_version":prompt_version});
-    if let Some(publication) = publication {
-        target["publication"] = serde_json::to_value(publication)?;
     }
-    let mut step = PlannedStep {
-        version,
-        kind: StepKind::PersonalSummary,
-        logical_step: SUMMARY_STEP.into(),
-        revision: 0,
-        parent_sha256: None,
-        prompt_sha256: String::new(),
-        schema_sha256: String::new(),
-        target,
-        entries: vec![],
-        facts: vec![],
-        source_map: json!({}),
-        coverage: json!({}),
-        output_capacity_bytes: if publication.is_some() {
-            MAX_REPORT_BYTES
-        } else {
-            HISTORICAL_REPORT_BYTES
-        },
-        request: Value::Null,
-    };
     let output_tokens = llm
         .max_tokens
         .min(llm.verified_max_output_tokens.unwrap_or(llm.max_tokens));
-    freeze_request(&mut step, llm, output_tokens)?;
+    let mut step = summary_step(llm, context, publication, output_tokens)?;
     let remaining = step
         .byte_limit(llm)?
         .checked_sub(step.bytes()?.len())

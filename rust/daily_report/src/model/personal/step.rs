@@ -3,13 +3,15 @@ use crate::{
     config::Llm,
     infra::json::{canonical_json, digest, valid_hash},
     model::plan::{
-        payload, PlannedStep, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION, LEGACY_PLAN_VERSION,
+        payload, PlannedStep, StepKind, BOUNDED_PLAN_VERSION, DETAILED_PLAN_VERSION,
+        LEGACY_PLAN_VERSION,
     },
     reports::personal::{
         body_chars, source_map, validate_item_sources, Material, PersonalItem, Selection,
         HISTORICAL_REPORT_BYTES, MAX_REPORT_BYTES, MAX_SUMMARY_CHARS, MAX_SUMMARY_CHARS_EXTENDED,
         MAX_SUMMARY_ITEMS,
     },
+    types::RunContext,
     ReportError,
 };
 use serde::Deserialize;
@@ -30,10 +32,69 @@ const COMPACT_PROMPT_EXTENDED: &str =
     include_str!("../../../../../templates/personal_daily_compact_prompt_v7.md");
 pub const SCAN_PROMPT_DETAILED: &str =
     include_str!("../../../../../templates/personal_daily_scan_prompt_v8.md");
-pub(super) const DETAILED_PROMPT_VERSION: u32 = 8;
-pub(super) const BOUNDED_PROMPT_VERSION: u32 = 9;
-pub(super) const SUMMARY_STEP: &str = "personal_summary";
+pub(super) const RESPONSE_SCHEMA_VERSION: u32 = 5;
+const SUMMARY_STEP: &str = "personal_summary";
 const COMPACTION_STEP: &str = "personal_summary.compact";
+
+// 同一组配对同时约束新计划和回放。v6 的多版提示词及压缩子步骤由 legacy_prompt 解析。
+struct ScanFormat {
+    plan_version: u32,
+    prompt_version: u32,
+    capacity: usize,
+}
+
+const DETAILED: ScanFormat = ScanFormat {
+    plan_version: DETAILED_PLAN_VERSION,
+    prompt_version: 8,
+    capacity: HISTORICAL_REPORT_BYTES,
+};
+const BOUNDED: ScanFormat = ScanFormat {
+    plan_version: BOUNDED_PLAN_VERSION,
+    prompt_version: 9,
+    capacity: MAX_REPORT_BYTES,
+};
+
+pub(super) fn summary_step(
+    llm: &Llm,
+    context: &RunContext,
+    publication: Option<&PublicationRules>,
+    output_tokens: u64,
+) -> Result<PlannedStep, ReportError> {
+    let format = if publication.is_some() {
+        BOUNDED
+    } else {
+        DETAILED
+    };
+    let mut target = json!({
+        "date": context.target_date,
+        "window_start_utc": context.window_start_utc,
+        "window_end_utc": context.window_end_utc,
+        "selection": Selection::default(),
+        "summary_prompt_version": format.prompt_version,
+    });
+    if let Some(publication) = publication {
+        target["publication"] = serde_json::to_value(publication)?;
+    }
+    let mut step = PlannedStep {
+        version: format.plan_version,
+        kind: StepKind::PersonalSummary,
+        logical_step: SUMMARY_STEP.into(),
+        revision: 0,
+        parent_sha256: None,
+        prompt_sha256: String::new(),
+        schema_sha256: String::new(),
+        target,
+        entries: vec![],
+        facts: vec![],
+        source_map: json!({}),
+        coverage: json!({}),
+        output_capacity_bytes: format.capacity,
+        request: Value::Null,
+    };
+    // 先冻结无材料的请求，选材时才能扣除准确的提示词、契约及请求头开销。
+    freeze_request(&mut step, llm, output_tokens)?;
+    Ok(step)
+}
 
 use invalid_response as invalid;
 
@@ -51,7 +112,7 @@ fn historical_prompt<'a>(template: &'a str, request: &Value) -> Cow<'a, str> {
 }
 
 fn schema() -> Value {
-    json!({"schema_version":5,"items":[{"title":"简短标题","text":"事项正文",
+    json!({"schema_version":RESPONSE_SCHEMA_VERSION,"items":[{"title":"简短标题","text":"事项正文",
         "kind":"progress|attention|next_step","statement_kind":"observed|user_statement|uncertain|suggestion","source_ids":["输入来源编号"]}]})
 }
 
@@ -268,12 +329,8 @@ fn validate_shape(
     selection: &Selection,
     compacting: bool,
 ) -> Result<Option<PublicationRules>, ReportError> {
-    let bounded = step.version == BOUNDED_PLAN_VERSION;
-    let prompt = if bounded {
-        BOUNDED_PROMPT_VERSION
-    } else {
-        DETAILED_PROMPT_VERSION
-    };
+    let bounded = step.version == BOUNDED.plan_version;
+    let format = if bounded { BOUNDED } else { DETAILED };
     let fields = 5 + usize::from(bounded) + usize::from(compacting);
     let invalid = || {
         ReportError::new(
@@ -286,7 +343,7 @@ fn validate_shape(
         )
     };
     let date = step.target["date"].as_str().ok_or_else(invalid)?;
-    if step.target["summary_prompt_version"] != prompt
+    if step.target["summary_prompt_version"] != format.prompt_version
         || step
             .target
             .as_object()
@@ -302,9 +359,9 @@ fn validate_shape(
         }
         || step.revision != 0
         || step.coverage != json!({})
-        // 已冻结的 v8 计划保留原容量，新容量只适用于带独立附件的 v8 计划。
-        || !(step.output_capacity_bytes == HISTORICAL_REPORT_BYTES
-            || bounded && step.output_capacity_bytes == MAX_REPORT_BYTES)
+        // 早期 v8 计划使用历史容量，不能在回放时按现行上限重写。
+        || (step.output_capacity_bytes != format.capacity
+            && step.output_capacity_bytes != HISTORICAL_REPORT_BYTES)
     {
         return Err(invalid());
     }

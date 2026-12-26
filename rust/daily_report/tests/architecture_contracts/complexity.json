@@ -13,7 +13,7 @@
   "daily_report/src/lib.rs::health": {"statements":146,"branches":79,"nesting":2},
   "daily_report/src/lib.rs::infra": {"statements":273,"branches":181,"nesting":3},
   "daily_report/src/lib.rs::maintenance": {"statements":107,"branches":72,"nesting":5},
-  "daily_report/src/lib.rs::model": {"statements":547,"branches":352,"nesting":4},
+  "daily_report/src/lib.rs::model": {"statements":548,"branches":352,"nesting":4},
   "daily_report/src/lib.rs::operations": {"statements":283,"branches":159,"nesting":3},
   "daily_report/src/lib.rs::personal_recovery": {"statements":41,"branches":22,"nesting":2},
   "daily_report/src/lib.rs::processing_cache": {"statements":443,"branches":275,"nesting":4},

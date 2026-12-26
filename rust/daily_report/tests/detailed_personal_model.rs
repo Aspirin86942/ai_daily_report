@@ -1107,6 +1107,26 @@ fn eight_detailed_items_over_the_legacy_body_and_wire_limits_survive_one_call_an
 }
 
 #[test]
+fn response_schema_defaults_only_when_absent() {
+    let config = llm();
+    let full = selection(vec![row("金额.xlsx", 1, "核对单价")]);
+    let plan = prepare_detailed_scan(&config, &context(), &full).unwrap();
+    let valid = json!({"items":[item(&full.materials[0], "单价复核")]});
+    for tag in [None, Some(json!(5)), Some(json!(6)), Some(Value::Null)] {
+        let mut response = valid.clone();
+        if let Some(value) = &tag {
+            response["schema_version"] = value.clone();
+        }
+        let (result, _) = execute(&config, &plan, response);
+        if tag.is_none() || tag == Some(json!(5)) {
+            assert_eq!(json!(result.unwrap().items), valid["items"]);
+        } else {
+            assert_eq!(result.unwrap_err().code, "MODEL_RESPONSE_INVALID");
+        }
+    }
+}
+
+#[test]
 fn omitted_real_ids_and_invented_ids_cannot_support_a_detailed_item() {
     let mut llm = llm();
     let small = row("a.xlsx", 1, "目标日期待定");

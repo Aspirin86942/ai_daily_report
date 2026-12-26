@@ -1,7 +1,7 @@
 //! The public plan methods validate the frozen personal contract independently of execution.
 use super::{
     bounded,
-    step::{invalid_response as invalid, FrozenStep, PersonalOutput},
+    step::{invalid_response as invalid, FrozenStep, PersonalOutput, RESPONSE_SCHEMA_VERSION},
 };
 use crate::reports::personal::{
     body_chars, source_map, validate_item_sources, ItemKind, PersonalItem, Selection,
@@ -190,7 +190,9 @@ fn response_items(
     // The frozen personal request fixes the response format. Some providers omit
     // its version tag; explicit versions and all content still validate below.
     if let Some(object) = value.as_object_mut() {
-        object.entry("schema_version").or_insert(json!(5));
+        object
+            .entry("schema_version")
+            .or_insert(json!(RESPONSE_SCHEMA_VERSION));
     }
     if compacting {
         let items = value
@@ -213,7 +215,7 @@ fn response_items(
     }
     let response: Response = serde_json::from_value(value).map_err(|_| invalid())?;
     let items = response.items;
-    if response.schema_version != 5 || (legacy && items.is_empty()) {
+    if response.schema_version != RESPONSE_SCHEMA_VERSION || (legacy && items.is_empty()) {
         return Err(invalid());
     }
     Ok(items)

@@ -510,6 +510,12 @@ fn has_phase_set(sql: &str, sorted: &[&str]) -> bool {
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
     assert_owners(
+        "personal summary prompt version",
+        "daily_report/src/model/",
+        &["personal/step.rs"],
+        |tokens| tokens.strings.contains("summary_prompt_version"),
+    );
+    assert_owners(
         "CLI and scheduled error fields",
         report,
         &["lib.rs"],

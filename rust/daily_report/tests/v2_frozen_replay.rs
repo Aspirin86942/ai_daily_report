@@ -57,6 +57,16 @@ fn v6_input_with_v7_plan_preserves_request_body_and_attachment_bytes() {
     assert_eq!((input.version, plan.version), (6, 7));
     assert_eq!(plan.target["summary_prompt_version"], 8);
     plan.validate(&config.llm).unwrap();
+    assert_eq!(plan.output_capacity_bytes, 1_000_000);
+    for (prompt, capacity) in [(9, 1_000_000), (8, 10_000_000), (8, 999_999)] {
+        let mut changed = plan.clone();
+        changed.target["summary_prompt_version"] = json!(prompt);
+        changed.output_capacity_bytes = capacity;
+        assert_eq!(
+            changed.validate_identity(&config.llm).unwrap_err().code,
+            "MODEL_PLAN_INVALID"
+        );
+    }
     assert_eq!(
         digest(&plan.bytes().unwrap()),
         "00999321a0c363665881c2777a1082aeacba0d16bfd7a3857d6fefbef3b17990"
