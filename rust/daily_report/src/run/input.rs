@@ -1,6 +1,9 @@
 use crate::{
     infra::fs::reject_redirects,
-    reports::data::{CoverageGap, ReportSource},
+    reports::{
+        data::{CoverageGap, ReportSource},
+        personal::omission,
+    },
     scan::{
         reason,
         sources::{ScannedFile, SourceProfile},
@@ -55,32 +58,38 @@ pub(super) fn file_gaps<'a>(
         gaps.push(file_gap(file, code, stage, message));
     };
     let fallback = if file.parse_status == ParseStatus::Success {
-        ("no_usable_text", "未取得可用的文字。")
+        (omission::NO_USABLE_TEXT, "未取得可用的文字。")
     } else {
-        ("read_failed", "无法读取或确认稳定的文件版本，未采纳。")
+        (
+            omission::READ_FAILED,
+            "无法读取或确认稳定的文件版本，未采纳。",
+        )
     };
-    let ocr_budget = ("ocr_budget", "图片内容的识别额度不足，未采纳。");
+    let ocr_budget = (omission::OCR_BUDGET, "图片内容的识别额度不足，未采纳。");
     let size_message;
     let (code, message, omission) = match file.reason {
         Some(reason::CANDIDATE_LIMIT) => (
             "SCAN_FILE_BUDGET",
             "本次扫描的候选文件额度已用完。",
-            ("budget", "文件数量达到上限，未进入解析。"),
+            (omission::BUDGET, "文件数量达到上限，未进入解析。"),
         ),
         Some(reason::PDF_PAGE_LIMIT) => (
             "PDF_CLASSIFICATION_BUDGET",
             "本次扫描的 PDF 分类页数额度已用完。",
-            ("budget", "PDF 分类页数达到上限，未采纳。"),
+            (omission::BUDGET, "PDF 分类页数达到上限，未采纳。"),
         ),
         Some(reason::PDF_EXTRACTION_LIMIT) => (
             "PDF_EXTRACTION_BUDGET",
             "本次扫描的 PDF 正文提取额度已用完。",
-            ("budget", "PDF 正文提取数量达到上限，未采纳。"),
+            (omission::BUDGET, "PDF 正文提取数量达到上限，未采纳。"),
         ),
         Some(reason::OFFICE_CONTENT_MISSING) => (
             "OFFICE_CONTENT_MISSING",
             "Office 文件仅含包元数据，缺少可提取的文档正文。",
-            ("office_content_missing", "缺少可提取的 Office 正文。"),
+            (
+                omission::OFFICE_CONTENT_MISSING,
+                "缺少可提取的 Office 正文。",
+            ),
         ),
         Some(reason::FILE_SIZE_POLICY) => {
             let limit = file
@@ -94,7 +103,10 @@ pub(super) fn file_gaps<'a>(
             (
                 "FILE_SIZE_LIMIT",
                 size_message.as_str(),
-                ("file_size_policy", "超过单文件大小限制，未读取正文。"),
+                (
+                    omission::FILE_SIZE_POLICY,
+                    "超过单文件大小限制，未读取正文。",
+                ),
             )
         }
         Some(reason::OCR_FILE_LIMIT) => (

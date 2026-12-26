@@ -1,6 +1,7 @@
 //! Outstanding personal reports stay visible until their current publication is usable.
 use crate::{
     processing_cache::RETENTION_DAYS,
+    reports::personal::omission,
     store::queries::{
         parse_personal_calls_used, parse_utc, personal_failure_summaries,
         visit_personal_recovery_candidates,
@@ -120,7 +121,7 @@ pub fn reasons(report: &Value) -> Vec<String> {
         selection: Some(RecoverySelection {
             observed_files: selection["observed_files"].as_u64(),
             omissions: Some(RecoveryOmissions {
-                read_failed: selection["omissions"]["read_failed"].as_u64(),
+                read_failed: selection["omissions"][omission::READ_FAILED].as_u64(),
             }),
         }),
         user_notes: report["user_notes"].as_str().map(str::to_owned),

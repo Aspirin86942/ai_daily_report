@@ -6,7 +6,7 @@ use crate::{
     infra::json::digest,
     reports::{
         data::{EvidenceRef, ReportSource},
-        personal::{Material, Selection, MAX_FILE_CHARS},
+        personal::{omission, Material, Selection, MAX_FILE_CHARS},
     },
     scan::sources::{range_spans, ranges_for, AllocatedExcerpt, ExcerptBlock},
     types::ReportRequest,
@@ -311,7 +311,7 @@ fn select_files(
             .as_ref()
             .is_some_and(|policy| policy.permits(&absolute))
         {
-            omit("out_of_scope", "使用权限范围外，未采纳。");
+            omit(omission::OUT_OF_SCOPE, "使用权限范围外，未采纳。");
             continue;
         }
         if !source.usable() {
@@ -322,7 +322,7 @@ fn select_files(
         if file_chars + chars > MAX_FILE_CHARS {
             // Keep the complete scanner excerpt; never cut a sentence or table row here.
             omit(
-                "budget",
+                omission::BUDGET,
                 &format!("超过本次 {MAX_FILE_CHARS} 字文件材料预算，未采纳。"),
             );
             continue;

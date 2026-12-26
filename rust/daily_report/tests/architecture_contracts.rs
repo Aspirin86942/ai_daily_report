@@ -454,19 +454,26 @@ fn production_sources() -> &'static BTreeMap<String, ProductionFile> {
     })
 }
 
+fn production_owners(
+    scope: &str,
+    matches: impl Fn(&source::ProductionTokens) -> bool,
+) -> Vec<&'static str> {
+    production_sources()
+        .iter()
+        .filter_map(|(path, file)| {
+            let relative = path.strip_prefix(scope)?;
+            matches(&file.tokens).then_some(relative)
+        })
+        .collect()
+}
+
 fn assert_owners(
     label: &str,
     scope: &str,
     allowed: &[&str],
     matches: impl Fn(&source::ProductionTokens) -> bool,
 ) {
-    let owners: Vec<_> = production_sources()
-        .iter()
-        .filter_map(|(path, file)| {
-            let relative = path.strip_prefix(scope)?;
-            matches(&file.tokens).then_some(relative)
-        })
-        .collect();
+    let owners = production_owners(scope, matches);
     assert!(!owners.is_empty(), "missing production owner for {label}");
     for owner in owners {
         assert!(
@@ -509,9 +516,23 @@ fn single_source_of_truth_invariants() {
             tokens.strings.contains(label)
         });
     }
-    // 选择摘要有两个同名的持久值，只对扫描侧检查其生产位置。
+    // 扫描原因和省略分类恰有两个同名值，各自保留自己的持久化契约。
     for label in ["file_size_policy", "office_content_missing"] {
-        assert_owners(label, "daily_report/src/scan/", &["mod.rs"], |tokens| {
+        assert_eq!(
+            production_owners(report, |tokens| tokens.strings.contains(label)),
+            ["reports/personal/types.rs", "scan/mod.rs"],
+            "independent scanner and selection contracts for {label}"
+        );
+    }
+    for label in [
+        "budget",
+        "read_failed",
+        "ocr_budget",
+        "comparison_unavailable",
+        "no_usable_text",
+        "out_of_scope",
+    ] {
+        assert_owners(label, report, &["reports/personal/types.rs"], |tokens| {
             tokens.strings.contains(label)
         });
     }

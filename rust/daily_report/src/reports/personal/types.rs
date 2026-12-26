@@ -70,6 +70,18 @@ pub struct SelectionSummary {
     pub omitted_paths: Vec<String>,
 }
 
+/// 省略原因属于选择摘要。沿用历史标签，未知分类仍可保存在字符串计数表中。
+pub(crate) mod omission {
+    pub const BUDGET: &str = "budget";
+    pub const READ_FAILED: &str = "read_failed";
+    pub const OFFICE_CONTENT_MISSING: &str = "office_content_missing";
+    pub const OCR_BUDGET: &str = "ocr_budget";
+    pub const FILE_SIZE_POLICY: &str = "file_size_policy";
+    pub const COMPARISON_UNAVAILABLE: &str = "comparison_unavailable";
+    pub const NO_USABLE_TEXT: &str = "no_usable_text";
+    pub const OUT_OF_SCOPE: &str = "out_of_scope";
+}
+
 impl SelectionSummary {
     pub fn omit(&mut self, reason: &str, path: &str) {
         *self.omissions.entry(reason.into()).or_default() += 1;
@@ -77,16 +89,28 @@ impl SelectionSummary {
             self.omitted_paths.push(path.into());
         }
     }
+    /// 请求规划可能从已冻结的摘要继续累加，保留历史上限并在溢出前拒绝改写。
+    pub(crate) fn omit_request_block(&mut self, path: &str) -> Result<(), ReportError> {
+        if self.omissions.get(omission::BUDGET) == Some(&u64::MAX) {
+            return Err(ReportError::new(
+                "PERSONAL_REPORT_INVALID",
+                "预算省略材料计数超出范围",
+            ));
+        }
+        self.omit(omission::BUDGET, path);
+        Ok(())
+    }
+
     pub fn partial(&self) -> bool {
         self.incomplete_inventory
             || [
-                "budget",
-                "read_failed",
-                "office_content_missing",
-                "ocr_budget",
-                "file_size_policy",
-                "comparison_unavailable",
-                "no_usable_text",
+                omission::BUDGET,
+                omission::READ_FAILED,
+                omission::OFFICE_CONTENT_MISSING,
+                omission::OCR_BUDGET,
+                omission::FILE_SIZE_POLICY,
+                omission::COMPARISON_UNAVAILABLE,
+                omission::NO_USABLE_TEXT,
             ]
             .iter()
             .any(|key| self.omissions.get(*key).is_some_and(|n| *n > 0))

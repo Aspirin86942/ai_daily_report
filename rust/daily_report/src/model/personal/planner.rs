@@ -57,13 +57,7 @@ pub(crate) fn prepare_scan(
             materials.push(material);
             summary.selected_chars += material.source.excerpt_chars;
         } else {
-            if summary.omissions.get("budget") == Some(&u64::MAX) {
-                return Err(ReportError::new(
-                    "PERSONAL_REPORT_INVALID",
-                    "预算省略材料计数超出范围",
-                ));
-            }
-            summary.omit("budget", path.unwrap_or("user_input"));
+            summary.omit_request_block(path.unwrap_or("user_input"))?;
         }
     }
     step.target["selection"] = json!({"materials":materials, "summary":summary, "gaps":full.gaps});

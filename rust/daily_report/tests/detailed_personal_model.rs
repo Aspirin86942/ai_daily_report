@@ -1011,6 +1011,43 @@ fn empty_local_inventory_retains_its_frozen_audit_but_sends_no_sources() {
 }
 
 #[test]
+fn omission_counts_and_path_samples_do_not_conflate_permissions_and_coverage() {
+    for reason in [
+        "budget",
+        "read_failed",
+        "office_content_missing",
+        "ocr_budget",
+        "file_size_policy",
+        "comparison_unavailable",
+        "no_usable_text",
+    ] {
+        let mut summary = SelectionSummary::default();
+        summary.omissions.insert(reason.into(), 0);
+        assert!(!summary.partial(), "{reason}");
+        summary.omit(reason, "甲.xlsx");
+        assert!(summary.partial(), "{reason}");
+    }
+    let mut summary = SelectionSummary::default();
+    summary.omit("out_of_scope", "甲.xlsx");
+    summary.omit("historical_label", "甲.xlsx");
+    for i in 0..12 {
+        summary.omit("out_of_scope", &format!("{i}.xlsx"));
+    }
+    assert!(!summary.partial());
+    assert_eq!(summary.omissions["out_of_scope"], 13);
+    assert_eq!(summary.omissions["historical_label"], 1);
+    assert_eq!(summary.omitted_paths.len(), 10);
+    assert_eq!(summary.omitted_paths[0], "甲.xlsx");
+    assert_eq!(summary.omitted_paths[9], "8.xlsx");
+    let saved = serde_json::to_vec(&summary).unwrap();
+    let mut summary: SelectionSummary = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(serde_json::to_vec(&summary).unwrap(), saved);
+    assert!(!summary.partial());
+    summary.incomplete_inventory = true;
+    assert!(summary.partial());
+}
+
+#[test]
 fn budget_omission_count_reaches_the_limit_without_wrapping_the_audit() {
     let mut llm = llm();
     let first = row("a.xlsx", 1, "合计");
