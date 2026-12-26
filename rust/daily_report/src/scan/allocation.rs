@@ -1,8 +1,10 @@
 //! Stable first-excerpt opportunities, followed by bounded depth rounds.
 mod ranges;
+#[cfg(test)]
+mod tests;
 mod types;
 use daily_parsers::contract::{
-    ContentUnitKind, ParsedContentAudit, SourceRangeUnit, MAX_CONTENT_UNITS,
+    ContentUnitKind, ParsedContentAudit, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
 };
 use ranges::full_unit_starts;
 pub(super) use ranges::range_gaps;
@@ -15,18 +17,31 @@ pub(crate) use types::{ranges_for, AllocatedExcerpt, ExcerptBlock};
 pub const EXCERPT_POLICY_VERSION: &str = "fair_semantic_v12";
 const FIRST_TARGET: usize = 256;
 
-fn priority(piece: &Piece) -> u8 {
+// 声明顺序决定限额下的选择顺序，只在本次分配中使用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Total,
+    Attention,
+    Anchor,
+    Quantitative,
+    Qualifier,
+    Detail,
+    #[default]
+    Prose,
+}
+
+fn priority(piece: &Piece) -> Rank {
     if piece.kind == ContentUnitKind::Total {
-        return 0;
+        return Rank::Total;
     }
     if daily_parsers::text::is_attention_fact(piece.text) {
-        return 1;
+        return Rank::Attention;
     }
     // Complete table rows carry the relationship between fields and values.
     // Their priority must not depend on prose keywords in a particular file.
     let numeric = piece.text.chars().any(|c| c.is_ascii_digit());
     if piece.kind == ContentUnitKind::TableRow && numeric {
-        return 3;
+        return Rank::Quantitative;
     }
     const QUALIFIERS: &[&str] = &[
         "不得",
@@ -95,22 +110,22 @@ fn priority(piece: &Piece) -> u8 {
         "passed",
     ];
     if numeric && MARKERS.iter().any(|marker| piece.text.contains(marker)) {
-        return 3;
+        return Rank::Quantitative;
     }
     if QUALIFIERS.iter().any(|word| piece.text.contains(word)) {
-        return 4;
+        return Rank::Qualifier;
     }
     if piece.kind == ContentUnitKind::TableRow || numeric {
-        5
+        Rank::Detail
     } else {
-        6
+        Rank::Prose
     }
 }
 
 struct Block<'a> {
     context: Vec<&'a Piece<'a>>,
     facts: Vec<&'a Piece<'a>>,
-    rank: u8,
+    rank: Rank,
 }
 
 impl Block<'_> {
@@ -121,6 +136,103 @@ impl Block<'_> {
             &self.context
         };
         self.facts.iter().map(|piece| piece.chars).min().unwrap() + charged(context)
+    }
+}
+
+/// 只保留下一条事实仍能继承的内容。表头与单位都可连续多行，
+/// 两组标记分别表示本轮已经遇到新表头或单位，不能由最后一行推断。
+#[derive(Default)]
+struct BlockContext<'a> {
+    pieces: Vec<&'a Piece<'a>>,
+    window: Option<usize>,
+    section_rank: Rank,
+    pending_headers: bool,
+    pending_units: bool,
+    changed: bool,
+}
+
+impl<'a> BlockContext<'a> {
+    fn select_window(&mut self, piece: &Piece, windows: &[SourceRange]) {
+        let Some(source) = piece.ranges.first() else {
+            return;
+        };
+        let window = windows.iter().position(|range| {
+            range.unit == SourceRangeUnit::Byte
+                && matches!(range.label.as_deref(), Some("head" | "middle" | "tail"))
+                && range.start <= source.start
+                && source.end <= range.end
+        });
+        if self.window != window {
+            // 占位符也可能是新采样区间的起点，不能等到出现下一条事实才清空。
+            self.pieces.clear();
+            *self = Self {
+                pieces: std::mem::take(&mut self.pieces),
+                window,
+                changed: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn remember(&mut self, piece: &'a Piece<'a>, ordinary: bool) {
+        match piece.kind {
+            ContentUnitKind::Placeholder => return,
+            ContentUnitKind::Heading => {
+                let level = |p: &Piece| {
+                    p.text
+                        .bytes()
+                        .take_while(|&b| b == b'#')
+                        .count()
+                        .clamp(1, 6)
+                };
+                let depth = level(piece);
+                self.pieces.retain(|p| {
+                    ordinary
+                        && p.kind == ContentUnitKind::Heading
+                        && !preview_heading(p)
+                        && level(p) < depth
+                });
+                self.pending_headers = false;
+                self.pending_units = false;
+                // 沿用祖先标题中的限制条件，避免把有条件的结论当作普通正文。
+                self.section_rank = if priority(piece) == Rank::Qualifier
+                    || self.pieces.iter().any(|p| priority(p) == Rank::Qualifier)
+                {
+                    Rank::Qualifier
+                } else {
+                    Rank::Prose
+                };
+            }
+            ContentUnitKind::TableHeader if !self.pending_headers => {
+                self.pieces.retain(|p| {
+                    p.kind == ContentUnitKind::Heading
+                        || (p.kind == ContentUnitKind::Unit && self.pending_units)
+                });
+                self.pending_headers = true;
+            }
+            ContentUnitKind::Unit if !self.pending_units => {
+                self.pieces.retain(|p| p.kind != ContentUnitKind::Unit);
+                self.pending_units = true;
+            }
+            _ => {}
+        }
+        self.pieces.push(piece);
+        self.changed = true;
+    }
+
+    fn begin_fact(&mut self, kind: ContentUnitKind, ordinary: bool) -> bool {
+        if !matches!(kind, ContentUnitKind::TableRow | ContentUnitKind::Total) {
+            let before = self.pieces.len();
+            self.pieces.retain(|p| p.kind == ContentUnitKind::Heading);
+            self.changed |= self.pieces.len() != before;
+        }
+        self.pending_headers = false;
+        self.pending_units = false;
+        // 普通文本表格自带单位和列名，前后都要断开以允许单独引用。
+        let plain_table = ordinary && kind == ContentUnitKind::TableRow;
+        let split = self.changed || plain_table;
+        self.changed = plain_table;
+        split
     }
 }
 
@@ -148,89 +260,24 @@ fn bundles<'a>(
         .and_then(|a| a.read_ranges.as_deref())
         .unwrap_or_default();
     let sampled = ordinary && windows.iter().any(|r| r.label.as_deref() == Some("tail"));
-    let mut previous_window = None;
     let mut blocks: Vec<Block> = Vec::new();
-    let mut context: Vec<&Piece> = Vec::new();
+    let mut context = BlockContext::default();
     let mut size = 0;
-    let mut new_context = true;
-    let mut section_rank = 6;
-    let mut new_headers = false;
-    let mut new_units = false;
     for (i, piece) in pieces.iter().enumerate() {
         if sampled {
-            if let Some(range) = piece.ranges.first() {
-                let window = windows.iter().position(|r| {
-                    r.unit == SourceRangeUnit::Byte
-                        && matches!(r.label.as_deref(), Some("head" | "middle" | "tail"))
-                        && r.start <= range.start
-                        && range.end <= r.end
-                });
-                if window != previous_window {
-                    context.clear();
-                    section_rank = 6;
-                    new_context = true;
-                    new_units = false;
-                    new_headers = false;
-                    previous_window = window;
-                }
-            }
+            context.select_window(piece, windows);
         }
         if !piece.kind.is_usable() {
-            if piece.kind == ContentUnitKind::Placeholder {
-                continue;
-            }
-            if piece.kind == ContentUnitKind::Heading {
-                let level = |p: &Piece| {
-                    p.text
-                        .bytes()
-                        .take_while(|&b| b == b'#')
-                        .count()
-                        .clamp(1, 6)
-                };
-                context.retain(|p| {
-                    ordinary
-                        && p.kind == ContentUnitKind::Heading
-                        && !preview_heading(p)
-                        && level(p) < level(piece)
-                });
-                new_headers = false;
-                new_units = false;
-                // A qualification in a section heading applies to its facts.
-                section_rank = if priority(piece) == 4 || context.iter().any(|p| priority(p) == 4) {
-                    4
-                } else {
-                    6
-                };
-            } else if !new_headers && piece.kind == ContentUnitKind::TableHeader {
-                context.retain(|p| {
-                    p.kind == ContentUnitKind::Heading
-                        || (p.kind == ContentUnitKind::Unit && new_units)
-                });
-                new_headers = true;
-            } else if !new_units && piece.kind == ContentUnitKind::Unit {
-                context.retain(|p| p.kind != ContentUnitKind::Unit);
-                new_units = true;
-            }
-            context.push(piece);
-            new_context = true;
+            context.remember(piece, ordinary);
             continue;
         }
-        let table = matches!(
-            piece.kind,
-            ContentUnitKind::TableRow | ContentUnitKind::Total
-        );
-        if !table && context.iter().any(|p| p.kind != ContentUnitKind::Heading) {
-            context.retain(|p| p.kind == ContentUnitKind::Heading);
-            new_context = true;
-        }
-        new_headers = false;
-        new_units = false;
-        let mut rank = priority(piece).min(section_rank);
+        let split = context.begin_fact(piece.kind, ordinary);
+        let mut rank = priority(piece).min(context.section_rank);
         if constrained
             && (Some(i) == last_fact
                 || ordinary && (Some(i) == first_fact || Some(i) == middle_section))
         {
-            rank = rank.min(2);
+            rank = rank.min(Rank::Anchor);
         }
         let cost = piece.chars + 1;
         let target = if blocks.len() < 2 {
@@ -238,42 +285,38 @@ fn bundles<'a>(
         } else {
             ROUND_TARGET
         };
-        // Text-parser table groups already include their own exact unit and columns.
-        // Keep each independently citable when a following page changes the scale.
-        let plain_table = ordinary && piece.kind == ContentUnitKind::TableRow;
-        if new_context
-            || plain_table
-            || size + cost > target
-            || blocks.last().is_none_or(|block| block.rank != rank)
-        {
-            size = charged(&context);
+        if split || size + cost > target || blocks.last().is_none_or(|block| block.rank != rank) {
+            size = charged(&context.pieces);
             blocks.push(Block {
-                context: context.clone(),
+                context: context.pieces.clone(),
                 facts: vec![],
                 rank,
             });
         }
-        new_context = plain_table;
         size += cost;
         blocks.last_mut().unwrap().facts.push(piece);
     }
     if !constrained {
         return blocks.into();
     }
+    prioritize(blocks, item.extension)
+}
+
+fn prioritize<'a>(mut blocks: Vec<Block<'a>>, extension: &str) -> VecDeque<Block<'a>> {
     blocks.sort_by_key(|block| block.rank);
-    let depth = blocks.split_off(blocks.partition_point(|b| b.rank <= 4));
+    let depth = blocks.split_off(blocks.partition_point(|b| b.rank <= Rank::Qualifier));
     let mut qualifiers: VecDeque<_> = blocks
-        .split_off(blocks.partition_point(|b| b.rank < 4))
+        .split_off(blocks.partition_point(|b| b.rank < Rank::Qualifier))
         .into();
     let mut quantitative: VecDeque<_> = blocks
-        .split_off(blocks.partition_point(|b| b.rank < 3))
+        .split_off(blocks.partition_point(|b| b.rank < Rank::Quantitative))
         .into();
     while !quantitative.is_empty() || !qualifiers.is_empty() {
         blocks.extend(quantitative.pop_front());
         blocks.extend(qualifiers.pop_front());
     }
     blocks.extend(depth);
-    if matches!(item.extension, ".xls" | ".xlsx") {
+    if matches!(extension, ".xls" | ".xlsx") {
         // 解析后还要按全日字符数分配。先让各表最优的完整记录各有一次机会，
         // 表头、单位和原始出处仍随记录一起计入预算。
         let mut seen = BTreeSet::new();
