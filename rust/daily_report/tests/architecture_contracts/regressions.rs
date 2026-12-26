@@ -115,9 +115,9 @@ fn only_for_tests() { if true { return; } }
     ]);
     let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(graph.complexity.len(), 3);
-    assert_eq!(graph.complexity[ROOT], Metrics::default());
+    assert_eq!(graph.complexity[ROOT].metrics, Metrics::default());
     assert_eq!(
-        graph.complexity["scan"],
+        graph.complexity["scan"].metrics,
         Metrics {
             statements: 6,
             branches: 5,
@@ -125,13 +125,45 @@ fn only_for_tests() { if true { return; } }
         }
     );
     assert_eq!(
-        graph.complexity["model"],
+        graph.complexity["model"].metrics,
         Metrics {
             statements: 1,
             branches: 3,
             nesting: 1
         }
     );
+}
+
+#[test]
+fn deepest_locations_keep_ties_across_files_and_skip_test_only_and_shallower_code() {
+    let root = fixture(&[
+        ("lib.rs", "mod scan;\n"),
+        (
+            "scan.rs",
+            "mod worker;\nfn outer() { if data() { loop { break; } } }\n",
+        ),
+        (
+            "scan/worker.rs",
+            r#"fn worker() {
+    if ready() {}
+    let _ = vec![
+        if ready() {
+            if first() { 1 } else { 2 }
+        } else { 0 }
+    ];
+    #[cfg(test)]
+    if a() { if b() { if c() {} } }
+}"#,
+        ),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    let scan = &graph.complexity["scan"];
+    assert_eq!(scan.metrics.nesting, 2);
+    assert_eq!(
+        scan.deepest,
+        [("scan.rs".to_owned(), 2), ("scan/worker.rs".to_owned(), 5)].into()
+    );
+    assert!(graph.complexity[ROOT].deepest.is_empty());
 }
 
 #[test]
@@ -238,7 +270,7 @@ impl Local {
     assert!(!graph.non_test_files.contains_key("only_test_file.rs"));
     assert!(!graph.complexity.contains_key("only_test_file"));
     assert_eq!(
-        graph.complexity["infra"],
+        graph.complexity["infra"].metrics,
         Metrics {
             statements: 3,
             branches: 1,
@@ -574,8 +606,8 @@ mod lower {
     )]);
     let graph = build_crate_graph(&root.path().join("lib.rs"), false);
     assert_eq!(dependencies(&graph, "lower"), ["format_args", "json_data"]);
-    assert_eq!(graph.complexity["lower"].branches, 2);
-    assert_eq!(graph.complexity["lower"].nesting, 1);
+    assert_eq!(graph.complexity["lower"].metrics.branches, 2);
+    assert_eq!(graph.complexity["lower"].metrics.nesting, 1);
     assert!(!graph.non_test_files["lib.rs"].contains("crate::upper::test_only"));
     assert!(Tarjan::find_cycles(&graph.edges).is_empty());
 }

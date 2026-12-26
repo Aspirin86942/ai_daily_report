@@ -1012,17 +1012,33 @@ fn workspace_module_complexity() {
         "Production source: {total} lines across {} files",
         files.len()
     );
+    let baseline: BTreeMap<String, complexity::Metrics> =
+        serde_json::from_str(include_str!("architecture_contracts/complexity.json"))
+            .expect("invalid module complexity baseline");
     let mut actual = BTreeMap::new();
+    let mut locations = Vec::new();
     for (target, graph) in workspace_graphs() {
-        for (owner, metrics) in &graph.complexity {
+        let src = target.rsplit_once('/').unwrap().0;
+        for (owner, measurement) in &graph.complexity {
+            let metrics = measurement.metrics;
             let key = format!("{target}::{owner}");
-            println!("\"{key}\": {}", serde_json::to_string(metrics).unwrap());
-            actual.insert(key, *metrics);
+            println!("\"{key}\": {}", serde_json::to_string(&metrics).unwrap());
+            locations.push((key.clone(), src, measurement));
+            actual.insert(key, metrics);
         }
     }
-    let baseline = serde_json::from_str(include_str!("architecture_contracts/complexity.json"))
-        .expect("invalid module complexity baseline");
     let changes = complexity::violations(&baseline, &actual);
+    for (key, src, measurement) in locations {
+        if !changes.is_empty() && baseline.get(&key) == Some(&measurement.metrics) {
+            continue;
+        }
+        for (file, line) in &measurement.deepest {
+            println!(
+                "nesting {} | {key} | {src}/{file}:{line}",
+                measurement.metrics.nesting
+            );
+        }
+    }
     assert!(
         changes.is_empty(),
         "Review module changes against architecture_contracts/complexity.json:\n{}",

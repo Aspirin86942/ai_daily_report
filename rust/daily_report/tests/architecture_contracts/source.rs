@@ -29,7 +29,7 @@ pub(super) struct CrateGraph {
     pub(super) binary_entry: bool,
     pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
-    pub(super) complexity: BTreeMap<String, complexity::Metrics>,
+    pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -191,6 +191,7 @@ impl SourceScan<'_> {
         complexity::measure(
             &mut visitor.scan.graph.complexity,
             top_level(&visitor.scope.owner),
+            &rel,
             &syntax.items,
             &visitor.test_spans,
         );

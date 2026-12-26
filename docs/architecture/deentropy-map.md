@@ -141,6 +141,14 @@ flowchart LR
 cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts -- --show-output
 ```
 
+查看当前嵌套最深的位置，可以单独运行下面的命令。每条 `nesting` 记录依次给出深度、所属模块和相对于 `rust/` 的文件与行号。指标通过时输出所有并列位置。基线不匹配时只补充变化模块的位置，行号不写入基线。位置用于定位，不能替代业务复杂性和错误路径的复审。
+
+```powershell
+$measurements = cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts workspace_module_complexity -- --exact --show-output
+$measurements | Select-String '^nesting '
+if ($LASTEXITCODE -ne 0) { $measurements; throw 'Module complexity changed' }
+```
+
 完整依赖图可导出为每行一条 JSON 记录。每条记录对应一个 Cargo 产品目标。`module_dependencies` 列出当前编译目标中各节点的直接依赖，包括没有出边的节点。`workspace_imports_by_top_level` 按调用方顶层模块列出对工作区库目标的显式引用。边值是相对于该编译入口目录的源文件和行号。下面的 PowerShell 命令可在任一工作树重新生成当前图。
 
 ```powershell

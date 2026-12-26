@@ -1,6 +1,9 @@
 use super::{macro_args, ROOT};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use syn::{
     spanned::Spanned,
     visit::{self, Visit},
@@ -17,9 +20,17 @@ pub(super) struct Metrics {
 
 type Modules = BTreeMap<String, Metrics>;
 
+// 行号只用于定位。移动函数或补注释不改变模块基线。
+#[derive(Default)]
+pub(super) struct Measurement {
+    pub(super) metrics: Metrics,
+    pub(super) deepest: BTreeSet<(String, usize)>,
+}
+
 pub(super) fn measure(
-    modules: &mut Modules,
+    modules: &mut BTreeMap<String, Measurement>,
     owner: &str,
+    file: &str,
     items: &[Item],
     excluded: &[Range<usize>],
 ) {
@@ -32,13 +43,22 @@ pub(super) fn measure(
             if let Item::Mod(module) = item {
                 if let Some((_, contents)) = &module.content {
                     let name = module.ident.to_string();
-                    measure(modules, name.trim_start_matches("r#"), contents, excluded);
+                    measure(
+                        modules,
+                        name.trim_start_matches("r#"),
+                        file,
+                        contents,
+                        excluded,
+                    );
                     continue;
                 }
             }
         }
+        let measurement = modules.get_mut(owner).unwrap();
         Counter {
-            metrics: modules.get_mut(owner).unwrap(),
+            file,
+            metrics: &mut measurement.metrics,
+            deepest: &mut measurement.deepest,
             excluded,
             depth: 0,
         }
@@ -57,6 +77,8 @@ fn disabled(node: &impl Spanned, excluded: &[Range<usize>]) -> bool {
 }
 
 struct Counter<'a> {
+    file: &'a str,
+    deepest: &'a mut BTreeSet<(String, usize)>,
     metrics: &'a mut Metrics,
     excluded: &'a [Range<usize>],
     depth: usize,
@@ -109,7 +131,14 @@ impl<'ast> Visit<'ast> for Counter<'_> {
             }
             _ => {}
         }
-        self.metrics.nesting = self.metrics.nesting.max(self.depth);
+        if self.depth > outer && self.depth >= self.metrics.nesting {
+            if self.depth > self.metrics.nesting {
+                self.metrics.nesting = self.depth;
+                self.deepest.clear();
+            }
+            self.deepest
+                .insert((self.file.into(), expr.span().start().line));
+        }
         visit::visit_expr(self, expr);
         self.depth = outer;
     }
