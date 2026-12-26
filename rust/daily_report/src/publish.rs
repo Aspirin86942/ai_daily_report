@@ -282,19 +282,7 @@ impl<'a> Publisher<'a> {
         run: &RunRecord,
         expected: &str,
     ) -> Result<(PathBuf, Option<String>), ReportError> {
-        let period_label = if matches!(run.run_kind.as_str(), "weekly" | "monthly") {
-            let raw = run
-                .report_json
-                .as_deref()
-                .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "周月报正文缺失"))?;
-            let report = read_frozen_report_json(raw)?;
-            Some(crate::reports::period::validate_identity(
-                &run.run_kind,
-                &report,
-            )?)
-        } else {
-            None
-        };
+        let period_label = run.stored_period()?.map(|period| period.label);
         let target = match &period_label {
             Some(label) => self.legacy_path(&run.run_kind, label),
             None => self.output_path(&run.target_date)?,

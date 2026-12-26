@@ -91,6 +91,103 @@ fn staged_period_recovery_commits_original_rows_and_restores_saved_bytes() {
 }
 
 #[test]
+fn staged_period_rejects_bad_content_before_writing_files_or_confirming_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 11, 1, 3, 0, 0).unwrap();
+    let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+    let publisher = Publisher::new(&dir.path().join("reports"), &store).unwrap();
+    let id = new_run_id();
+    let context =
+        RunContext::new(id.clone(), now, "2026-10-31".parse().unwrap(), "old".into()).unwrap();
+    store.create(&context, "weekly", &id, None, now).unwrap();
+    let raw = include_str!("fixtures/weekly-v1.json");
+    let markdown = include_str!("fixtures/weekly-v1.md");
+    let target = publisher
+        .period_path("weekly", &serde_json::from_str(raw).unwrap())
+        .unwrap();
+    let expected = digest(markdown.as_bytes());
+    let conn = store.connection().unwrap();
+    conn.execute(
+        "UPDATE report_runs SET phase='db_committed', quality='complete', markdown=?,
+         output_path=?, expected_sha256=? WHERE run_id=?",
+        params![markdown, target.to_str().unwrap(), expected, id],
+    )
+    .unwrap();
+    let wrong_dates = raw.replace("2026-10-11", "2026-10-12");
+    let assert_pending = || {
+        assert!(!target.exists());
+        assert_eq!(store.get(&id).unwrap().phase, RunPhase::DbCommitted);
+        assert!(store
+            .current_period("weekly", "2026-W41")
+            .unwrap()
+            .is_none());
+        // 缺少正式版本指针时，仍需独立确认没有孤立的周报记录。
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM weekly_reports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    };
+    for (json, code) in [
+        (None, "REPORT_NOT_STAGED"),
+        (Some("{"), "JSON_INVALID"),
+        (Some("{}"), "MODEL_RESPONSE_INVALID"),
+        (Some(wrong_dates.as_str()), "MODEL_RESPONSE_INVALID"),
+        (
+            Some(include_str!("fixtures/monthly-v1.json")),
+            "MODEL_RESPONSE_INVALID",
+        ),
+    ] {
+        conn.execute(
+            "UPDATE report_runs SET report_json=? WHERE run_id=?",
+            params![json, id],
+        )
+        .unwrap();
+        let file = publisher.publish(&id, now).unwrap_err();
+        let database = store.mark_published(&id, &expected, now).unwrap_err();
+        assert_eq!(file.code, code);
+        assert_eq!(file.as_json(), database.as_json());
+        if json.is_none() {
+            assert_eq!(file.message, "周月报正文缺失");
+        }
+        assert_pending();
+    }
+
+    // 发布时和事务内各自核对前一正式版本，不能把另一次运行的结果据为己有。
+    conn.execute(
+        "UPDATE report_runs SET report_json=?,previous_run_id='other' WHERE run_id=?",
+        params![raw, id],
+    )
+    .unwrap();
+    assert_eq!(
+        publisher.publish(&id, now).unwrap_err().code,
+        "PUBLICATION_VERSION_CHANGED"
+    );
+    assert_eq!(
+        store.mark_published(&id, &expected, now).unwrap_err().code,
+        "PUBLICATION_VERSION_CHANGED"
+    );
+    assert_pending();
+
+    // 保留等价但非规范的空白和转义，防止回写时丢失原始字节。
+    let saved = format!(" \n{}\r\n", raw.replace('材', r"\u6750"));
+    conn.execute(
+        "UPDATE report_runs SET report_json=?,previous_run_id=NULL WHERE run_id=?",
+        params![saved, id],
+    )
+    .unwrap();
+    assert_eq!(publisher.publish(&id, now).unwrap(), target);
+    let row: String = conn
+        .query_row(
+            "SELECT raw_json FROM weekly_reports WHERE week_label='2026-W41'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, saved);
+    assert_eq!(fs::read(target).unwrap(), markdown.as_bytes());
+}
+
+#[test]
 fn health_checks_the_current_publication_and_the_v4_schema() {
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path().join("config");

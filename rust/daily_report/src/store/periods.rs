@@ -2,7 +2,7 @@ use super::core::{metadata, timestamp, RunRecord, Store, CURRENT_PERIOD_PREFIX, 
 use super::queries::{daily_pointer, read_run};
 use crate::{infra::json::read_frozen_report_json, reports::period, types::RunPhase, ReportError};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
 fn table(kind: &str) -> Result<(&'static str, &'static str), ReportError> {
@@ -58,49 +58,85 @@ impl Store {
     }
 }
 
-fn period_report(run: &RunRecord) -> Result<Value, ReportError> {
-    read_frozen_report_json(
-        run.report_json
-            .as_deref()
-            .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "周月报正文缺失"))?,
-    )
+pub(crate) struct StoredPeriod<'a> {
+    pub label: String,
+    run: &'a RunRecord,
+    raw: &'a str,
+    report: Value,
 }
 
-pub(super) fn mark_published(
-    tx: &Connection,
-    run: &RunRecord,
-    now: DateTime<Utc>,
-) -> Result<(), ReportError> {
-    let report = period_report(run)?;
-    let id = &run.run_id;
-    let label = period::validate_identity(&run.run_kind, &report)?;
-    if current(tx, &run.run_kind, &label)?.map(|r| r.run_id) != run.previous_run_id {
-        return Err(ReportError::new(
-            "PUBLICATION_VERSION_CHANGED",
-            "正式周月报版本已经改变",
-        ));
+impl RunRecord {
+    // 写文件前和事务内各自解码当时的运行记录，不能沿用另一次读取的校验结果。
+    pub(crate) fn stored_period(&self) -> Result<Option<StoredPeriod<'_>>, ReportError> {
+        if !matches!(self.run_kind.as_str(), "weekly" | "monthly") {
+            return Ok(None);
+        }
+        let raw = self
+            .report_json
+            .as_deref()
+            .ok_or_else(|| ReportError::new("REPORT_NOT_STAGED", "周月报正文缺失"))?;
+        let report = read_frozen_report_json(raw)?;
+        let label = period::validate_identity(&self.run_kind, &report)?;
+        Ok(Some(StoredPeriod {
+            label,
+            run: self,
+            raw,
+            report,
+        }))
     }
-    let (table, column) = table(&run.run_kind)?;
-    let fields: Vec<_> = period::fields(&run.run_kind)?
-        .iter()
-        .map(|&(name, _)| name)
-        .collect();
-    let mut columns = fields.join(",");
-    columns.push_str(",raw_json,updated_at");
-    let marks = vec!["?"; fields.len() + 2].join(",");
-    let updates = columns
-        .split(',')
-        .filter(|name| *name != column)
-        .map(|name| format!("{name}=excluded.{name}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut values: Vec<String> = fields
-        .iter()
-        .map(|name| report[*name].as_str().unwrap().to_owned())
-        .collect();
-    values.push(run.report_json.as_ref().unwrap().clone());
-    values.push(timestamp(now));
-    tx.execute(&format!("INSERT INTO {table}({columns}) VALUES ({marks}) ON CONFLICT({column}) DO UPDATE SET {updates}"),rusqlite::params_from_iter(values))?;
-    tx.execute("INSERT INTO report_metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key(&run.run_kind,&label),id])?;
-    Ok(())
+}
+
+impl StoredPeriod<'_> {
+    pub(super) fn mark_published(
+        self,
+        tx: &Transaction<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), ReportError> {
+        let Self {
+            label,
+            run,
+            raw,
+            report,
+        } = self;
+        let id = &run.run_id;
+        if current(tx, &run.run_kind, &label)?.map(|r| r.run_id) != run.previous_run_id {
+            return Err(ReportError::new(
+                "PUBLICATION_VERSION_CHANGED",
+                "正式周月报版本已经改变",
+            ));
+        }
+        let (table, column) = table(&run.run_kind)?;
+        let fields: Vec<_> = period::fields(&run.run_kind)?
+            .iter()
+            .map(|&(name, _)| name)
+            .collect();
+        let mut columns = fields.join(",");
+        columns.push_str(",raw_json,updated_at");
+        let marks = vec!["?"; fields.len() + 2].join(",");
+        let updates = columns
+            .split(',')
+            .filter(|name| *name != column)
+            .map(|name| format!("{name}=excluded.{name}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // 直接绑定已验证的字段和原 JSON，避免重新编码或复制整份历史正文。
+        let updated_at = timestamp(now);
+        let values = fields
+            .iter()
+            .map(|name| report[*name].as_str().expect("validated period text"))
+            .chain([raw, updated_at.as_str()]);
+        tx.execute(
+            &format!(
+                "INSERT INTO {table}({columns}) VALUES ({marks})
+                 ON CONFLICT({column}) DO UPDATE SET {updates}"
+            ),
+            rusqlite::params_from_iter(values),
+        )?;
+        tx.execute(
+            "INSERT INTO report_metadata(key,value) VALUES (?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key(&run.run_kind, &label), id],
+        )?;
+        Ok(())
+    }
 }

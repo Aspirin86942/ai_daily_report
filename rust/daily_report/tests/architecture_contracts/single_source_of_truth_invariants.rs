@@ -289,6 +289,12 @@ fn retry_codes_and_error_fields() {
 
 #[test]
 fn run_phases_and_call_metadata() {
+    assert_owners(
+        "stored period body",
+        REPORT,
+        &["store/periods.rs"],
+        |tokens| tokens.strings.contains("周月报正文缺失"),
+    );
     for phases in [
         &["'generating'", "'prepared'"][..],
         &["'db_committed'", "'generating'", "'prepared'"][..],

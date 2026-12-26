@@ -207,8 +207,8 @@ impl Store {
                 "正文发布校验未通过",
             ));
         }
-        if matches!(run.run_kind.as_str(), "weekly" | "monthly") {
-            super::periods::mark_published(&tx, &run, now)?;
+        if let Some(period) = run.stored_period()? {
+            period.mark_published(&tx, now)?;
         } else {
             mark_daily_published(&tx, &run, now, observed.and(checked))?;
         }
