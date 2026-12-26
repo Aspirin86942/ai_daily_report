@@ -20,6 +20,16 @@ fn dependencies<'a>(graph: &'a CrateGraph, module: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn direct_methods_exclude_free_calls_fields_and_range_endpoints() {
+    let tokens = super::source::ProductionTokens::parse(
+        r#"fn f() { let _ = 0..limit(); invoke!(tx.r#commit()); read(tx.status); }"#,
+    );
+    assert_eq!(tokens.direct_methods, ["commit".to_owned()].into());
+    let associated = super::source::ProductionTokens::parse("r#Transaction::r#commit(tx)");
+    assert!(associated.uses_member("Transaction::commit", &["rusqlite"]));
+}
+
+#[test]
 fn snapshot_columns_ignore_method_names_and_range_endpoints() {
     let root = fixture(&[(
         "lib.rs",
@@ -781,6 +791,8 @@ fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
                 let _ = matches!(c.report.profile, Profile::Personal);
                 use rusqlite::Connection as Db;
                 let _ = Db::open("test");
+                use rusqlite::Transaction as Tx;
+                let _ = Tx::commit(tx);
                 use ::chrono::FixedOffset as Offset;
                 let _ = Offset::east_opt(0);
             }
@@ -824,6 +836,7 @@ fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
     }
     let grouped = facts_for("grouped.rs");
     assert!(grouped.uses_member("Connection::open", &["rusqlite"]));
+    assert!(grouped.uses_member("Transaction::commit", &["rusqlite"]));
     assert!(grouped.uses_member("FixedOffset::east_opt", &["chrono"]));
     let allowed = facts_for("allowed.rs");
     assert!(!allowed.uses_member("ReportProfile::Personal", &["crate::config"]));

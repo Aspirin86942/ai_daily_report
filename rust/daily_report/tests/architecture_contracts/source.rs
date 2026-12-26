@@ -363,6 +363,7 @@ pub(super) struct ProductionTokens {
     pub(super) label_sets: Vec<BTreeSet<String>>,
     pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
+    pub(super) direct_methods: BTreeSet<String>,
     pub(super) field_accesses: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
 }
@@ -412,10 +413,24 @@ impl ProductionTokens {
                     self.collect(group.stream(), is_list);
                 }
                 TokenTree::Ident(name) => match &tokens[index + 1..] {
+                    // 识别 .method(...)，包括宏参数，排除 ..function() 的范围上界。
+                    [TokenTree::Group(args), ..]
+                        if args.delimiter() == proc_macro2::Delimiter::Parenthesis
+                            && matches!(&tokens[..index], [before @ .., TokenTree::Punct(dot)]
+                                if dot.as_char() == '.' && !matches!(before.last(),
+                                    Some(TokenTree::Punct(p)) if p.as_char() == '.')) =>
+                    {
+                        self.direct_methods
+                            .insert(unraw(&name.to_string()).to_owned());
+                    }
                     [TokenTree::Punct(a), TokenTree::Punct(b), TokenTree::Ident(method), ..]
                         if a.as_char() == ':' && b.as_char() == ':' =>
                     {
-                        self.associated_paths.insert(format!("{name}::{method}"));
+                        self.associated_paths.insert(format!(
+                            "{}::{}",
+                            unraw(&name.to_string()),
+                            unraw(&method.to_string())
+                        ));
                     }
                     [TokenTree::Punct(bang), TokenTree::Group(args), ..]
                         if bang.as_char() == '!'

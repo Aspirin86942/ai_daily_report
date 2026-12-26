@@ -1,7 +1,7 @@
 use super::calls::INTERRUPT_RESERVED_CALLS;
 use super::core::{
-    changed_one, finish_optional_write, metadata, query, timestamp, RunRecord, Store,
-    FIRST_TARGET_DATE_KEY, PERSONAL_RUN_MARKER,
+    changed_one, finish_optional_write, metadata, query, timestamp, write_transaction, RunRecord,
+    Store, FIRST_TARGET_DATE_KEY, PERSONAL_RUN_MARKER,
 };
 use super::queries::{
     daily_pointer, parse_utc, personal_run_key, personal_run_predicate, read_run,
@@ -145,36 +145,53 @@ impl Store {
         now: DateTime<Utc>,
         encoded: Option<(&PersonalReport, &str)>,
     ) -> Result<(), ReportError> {
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = read_run(&tx, id)?;
-        if run.run_kind != "report"
-            || !matches!(run.phase, RunPhase::Prepared | RunPhase::Generating)
-            || !matches!(run.status, super::core::RunStatus::Running)
-        {
-            return Err(ReportError::new("RUN_PHASE_INVALID", "报告尚未准备好提交"));
-        }
-        validate_report(
-            &run.context_json,
-            staged.report,
-            staged.markdown,
-            encoded.map(|(report, _)| report),
-        )?;
-        let stored = match encoded {
-            Some((_, text)) => std::borrow::Cow::Borrowed(text),
-            None => std::borrow::Cow::Owned(frozen_report_json(staged.report)?),
-        };
-        let previous: Option<(String, String)> = tx.query_row("SELECT r.run_id,r.expected_sha256 FROM daily_reports d JOIN report_runs r ON r.run_id=d.current_run_id WHERE d.date=?", [&run.target_date], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-        tx.execute("UPDATE report_runs SET phase='db_committed',quality=?,report_json=?,markdown=?,expected_sha256=?,previous_sha256=?,previous_run_id=?,output_path=?,publication_fingerprint=?,updated_at=? WHERE run_id=?",
-            params![staged.report["quality"].as_str(),stored,staged.markdown,digest(staged.markdown.as_bytes()),previous.as_ref().map(|value| &value.1),previous.as_ref().map(|value| &value.0),staged.output_path,staged.publication_fingerprint,timestamp(now),id])?;
-        tx.execute("DELETE FROM report_run_sources WHERE run_id=?", [id])?;
-        insert_sources(
-            &tx,
-            id,
-            staged.report["sources"].as_array().unwrap().iter().map(Ok),
-        )?;
-        tx.commit()?;
-        Ok(())
+        write_transaction(&mut self.connection()?, |tx| {
+            let run = read_run(tx, id)?;
+            if run.run_kind != "report"
+                || !matches!(run.phase, RunPhase::Prepared | RunPhase::Generating)
+                || !matches!(run.status, super::core::RunStatus::Running)
+            {
+                return Err(ReportError::new("RUN_PHASE_INVALID", "报告尚未准备好提交"));
+            }
+            validate_report(
+                &run.context_json,
+                staged.report,
+                staged.markdown,
+                encoded.map(|(report, _)| report),
+            )?;
+            let stored = match encoded {
+                Some((_, text)) => std::borrow::Cow::Borrowed(text),
+                None => std::borrow::Cow::Owned(frozen_report_json(staged.report)?),
+            };
+            let previous: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT r.run_id,r.expected_sha256 FROM daily_reports d JOIN report_runs r ON r.run_id=d.current_run_id WHERE d.date=?",
+                    [&run.target_date],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            tx.execute(
+                "UPDATE report_runs SET phase='db_committed',quality=?,report_json=?,markdown=?,expected_sha256=?,previous_sha256=?,previous_run_id=?,output_path=?,publication_fingerprint=?,updated_at=? WHERE run_id=?",
+                params![
+                    staged.report["quality"].as_str(),
+                    stored,
+                    staged.markdown,
+                    digest(staged.markdown.as_bytes()),
+                    previous.as_ref().map(|value| &value.1),
+                    previous.as_ref().map(|value| &value.0),
+                    staged.output_path,
+                    staged.publication_fingerprint,
+                    timestamp(now),
+                    id,
+                ],
+            )?;
+            tx.execute("DELETE FROM report_run_sources WHERE run_id=?", [id])?;
+            insert_sources(
+                tx,
+                id,
+                staged.report["sources"].as_array().unwrap().iter().map(Ok),
+            )
+        })
     }
 
     pub fn mark_published(
@@ -194,27 +211,29 @@ impl Store {
         observed: Option<&RunRecord>,
         checked: Option<&PersonalReport>,
     ) -> Result<(), ReportError> {
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = read_run(&tx, id)?;
-        run.check_publication_conflict()?;
-        if run.phase != RunPhase::DbCommitted
-            || run.expected_sha256.as_deref() != Some(verified_sha256)
-            || observed.is_some_and(|prior| prior != &run)
-        {
-            return Err(ReportError::new(
-                "PUBLICATION_NOT_VERIFIED",
-                "正文发布校验未通过",
-            ));
-        }
-        if let Some(period) = run.stored_period()? {
-            period.mark_published(&tx, now)?;
-        } else {
-            mark_daily_published(&tx, &run, now, observed.and(checked))?;
-        }
-        tx.execute("UPDATE report_runs SET phase='published',status='succeeded',error_code=NULL,updated_at=?,finished_at=? WHERE run_id=?", params![timestamp(now),timestamp(now),id])?;
-        tx.commit()?;
-        Ok(())
+        write_transaction(&mut self.connection()?, |tx| {
+            let run = read_run(tx, id)?;
+            run.check_publication_conflict()?;
+            if run.phase != RunPhase::DbCommitted
+                || run.expected_sha256.as_deref() != Some(verified_sha256)
+                || observed.is_some_and(|prior| prior != &run)
+            {
+                return Err(ReportError::new(
+                    "PUBLICATION_NOT_VERIFIED",
+                    "正文发布校验未通过",
+                ));
+            }
+            if let Some(period) = run.stored_period()? {
+                period.mark_published(tx, now)?;
+            } else {
+                mark_daily_published(tx, &run, now, observed.and(checked))?;
+            }
+            tx.execute(
+                "UPDATE report_runs SET phase='published',status='succeeded',error_code=NULL,updated_at=?,finished_at=? WHERE run_id=?",
+                params![timestamp(now), timestamp(now), id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn finish_preview(
@@ -224,20 +243,29 @@ impl Store {
         markdown: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = read_run(&tx, id)?;
-        if run.run_kind != "preview" {
-            return Err(ReportError::new(
-                "RUN_PHASE_INVALID",
-                "当前运行不是报告预览",
-            ));
-        }
-        validate_report(&run.context_json, report, markdown, None)?;
-        let count = tx.execute("UPDATE report_runs SET phase='preview',status='succeeded',quality=?,report_json=?,markdown=?,expected_sha256=?,updated_at=?,finished_at=? WHERE run_id=? AND status='running'", params![report["quality"].as_str(),frozen_report_json(report)?,markdown,digest(markdown.as_bytes()),timestamp(now),timestamp(now),id])?;
-        changed_one(count, "RUN_PHASE_INVALID")?;
-        tx.commit()?;
-        Ok(())
+        write_transaction(&mut self.connection()?, |tx| {
+            let run = read_run(tx, id)?;
+            if run.run_kind != "preview" {
+                return Err(ReportError::new(
+                    "RUN_PHASE_INVALID",
+                    "当前运行不是报告预览",
+                ));
+            }
+            validate_report(&run.context_json, report, markdown, None)?;
+            let count = tx.execute(
+                "UPDATE report_runs SET phase='preview',status='succeeded',quality=?,report_json=?,markdown=?,expected_sha256=?,updated_at=?,finished_at=? WHERE run_id=? AND status='running'",
+                params![
+                    report["quality"].as_str(),
+                    frozen_report_json(report)?,
+                    markdown,
+                    digest(markdown.as_bytes()),
+                    timestamp(now),
+                    timestamp(now),
+                    id,
+                ],
+            )?;
+            changed_one(count, "RUN_PHASE_INVALID")
+        })
     }
 
     pub fn finish_scan_preview(
@@ -256,23 +284,21 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
         // 自检结果与可跨部署复用的凭据必须同时提交，失败时一起回滚。
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        changed_one(
-            tx.execute(
-                &format!(
-                    "UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',
+        write_transaction(&mut self.connection()?, |tx| {
+            changed_one(
+                tx.execute(
+                    &format!(
+                        "UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',
                     report_json=?1,updated_at=?2,finished_at=?2
                  WHERE run_id=?3 AND run_kind='model_check'
                     AND {MODEL_INPUT_PHASES} AND status='running'"
-                ),
-                params![result.to_string(), timestamp(now), id],
-            )?,
-            "RUN_PHASE_INVALID",
-        )?;
-        retain_model_check(&tx, id, true)?;
-        tx.commit()?;
-        Ok(())
+                    ),
+                    params![result.to_string(), timestamp(now), id],
+                )?,
+                "RUN_PHASE_INVALID",
+            )?;
+            retain_model_check(tx, id, true)
+        })
     }
 
     pub fn activate(&self, first: NaiveDate) -> Result<(), ReportError> {
@@ -500,23 +526,37 @@ impl Store {
             return Err(ReportError::new("RUN_KIND_INVALID", "不支持的运行类型"));
         }
         let mut conn = self.connection()?;
-        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = if personal_phase == Some("scanning") {
-            Utc::now()
-        } else {
-            now
-        };
-        transaction.execute("INSERT INTO report_runs(run_id,scope_id,target_date,timezone,run_kind,context_json,config_fingerprint,generation_id,regeneration_reason,created_at,updated_at,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![context.run_id,context.scope_id,context.target_date.to_string(),context.timezone,kind,
-                String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),context.config_fingerprint,generation_id,reason,timestamp(now),
-                timestamp(updated),personal_phase.unwrap_or("created")])?;
-        if personal_phase.is_some() {
-            transaction.execute(
-                "INSERT INTO report_metadata(key,value) VALUES(?,?)",
-                params![personal_run_key(&context.run_id), PERSONAL_RUN_MARKER],
+        write_transaction(&mut conn, |tx| {
+            let updated = if personal_phase == Some("scanning") {
+                Utc::now()
+            } else {
+                now
+            };
+            tx.execute(
+                "INSERT INTO report_runs(run_id,scope_id,target_date,timezone,run_kind,context_json,config_fingerprint,generation_id,regeneration_reason,created_at,updated_at,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    context.run_id,
+                    context.scope_id,
+                    context.target_date.to_string(),
+                    context.timezone,
+                    kind,
+                    String::from_utf8(canonical_json(&serde_json::to_value(context)?)?).unwrap(),
+                    context.config_fingerprint,
+                    generation_id,
+                    reason,
+                    timestamp(now),
+                    timestamp(updated),
+                    personal_phase.unwrap_or("created"),
+                ],
             )?;
-        }
-        transaction.commit()?;
+            if personal_phase.is_some() {
+                tx.execute(
+                    "INSERT INTO report_metadata(key,value) VALUES(?,?)",
+                    params![personal_run_key(&context.run_id), PERSONAL_RUN_MARKER],
+                )?;
+            }
+            Ok(())
+        })?;
         Ok(conn)
     }
     pub fn set_scanning(&self, id: &str, now: DateTime<Utc>) -> Result<(), ReportError> {
@@ -544,13 +584,20 @@ impl Store {
         sources: impl Iterator<Item = serde_json::Result<T>>,
         now: DateTime<Utc>,
     ) -> Result<(), ReportError> {
-        let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE report_runs SET phase='prepared',snapshot_path=?,snapshot_sha256=?,input_fingerprint=?,updated_at=? WHERE run_id=? AND phase IN ('created','scanning') AND status='running'", params![snapshot.path,snapshot.sha256,fingerprint,timestamp(now),id])?;
-        changed_one(changed, "RUN_INPUT_ALREADY_FROZEN")?;
-        insert_sources(&tx, id, sources)?;
-        tx.commit()?;
-        Ok(())
+        write_transaction(&mut self.connection()?, |tx| {
+            let changed = tx.execute(
+                "UPDATE report_runs SET phase='prepared',snapshot_path=?,snapshot_sha256=?,input_fingerprint=?,updated_at=? WHERE run_id=? AND phase IN ('created','scanning') AND status='running'",
+                params![
+                    snapshot.path,
+                    snapshot.sha256,
+                    fingerprint,
+                    timestamp(now),
+                    id,
+                ],
+            )?;
+            changed_one(changed, "RUN_INPUT_ALREADY_FROZEN")?;
+            insert_sources(tx, id, sources)
+        })
     }
 
     pub(crate) fn freeze_personal_plan(
@@ -576,20 +623,21 @@ impl Store {
 
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<RunRecord, ReportError> {
         let mut conn = self.connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            &format!("UPDATE report_runs SET status='running',
+        write_transaction(&mut conn, |tx| {
+            let changed = tx.execute(
+                &format!("UPDATE report_runs SET status='running',
                 error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE NULL END,
                 finished_at=NULL,updated_at=?
              WHERE run_id=? AND {RESUMABLE_PHASES} AND {RESUMABLE_STATUS}"),
-            params![timestamp(now), id],
-        )?;
-        changed_one(changed, "RUN_NOT_RECOVERABLE")?;
-        tx.execute(
-            &format!("{INTERRUPT_RESERVED_CALLS} AND r.run_id=?"),
-            params![timestamp(now), id],
-        )?;
-        tx.commit()?;
+                params![timestamp(now), id],
+            )?;
+            changed_one(changed, "RUN_NOT_RECOVERABLE")?;
+            tx.execute(
+                &format!("{INTERRUPT_RESERVED_CALLS} AND r.run_id=?"),
+                params![timestamp(now), id],
+            )?;
+            Ok(())
+        })?;
         self.get(id)
     }
 

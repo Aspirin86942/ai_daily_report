@@ -301,6 +301,15 @@ fn retry_codes_and_error_fields() {
 #[test]
 fn run_phases_and_call_metadata() {
     assert_owners(
+        "report store transaction commit",
+        "daily_report/src/store/",
+        &["core.rs"],
+        |tokens| {
+            tokens.direct_methods.contains("commit")
+                || tokens.uses_member("Transaction::commit", &["rusqlite"])
+        },
+    );
+    assert_owners(
         "metadata value upsert",
         REPORT,
         &["store/core.rs"],

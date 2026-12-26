@@ -154,6 +154,64 @@ fn personal_access_then_disk_peak_then_transport_preparation_on_frozen_retries()
 }
 
 #[test]
+fn deferred_commit_failure_cannot_publish_a_call_id_or_spend_an_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+    let id = new_run_id();
+    let context = RunContext::new(id.clone(), now, now.date_naive(), "b".repeat(64)).unwrap();
+    let request = SnapshotRef {
+        path: "input.json".into(),
+        sha256: "a".repeat(64),
+    };
+    store
+        .create_personal(&context, "report", &id, None, now)
+        .unwrap();
+    store
+        .prepare(&id, &request, &request.sha256, &[], now)
+        .unwrap();
+    let before = store.get(&id).unwrap();
+    // 最后一条 UPDATE 和触发器均能执行成功，直到 COMMIT 才发现外键缺失。
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE commit_guard(id INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER check_reservation AFTER UPDATE OF phase ON report_runs
+         WHEN NEW.phase='generating' BEGIN INSERT INTO commit_guard VALUES(1); END;",
+    ).unwrap();
+    let reserve = || {
+        store.reserve_call(CallReservation {
+            run_id: &id,
+            fingerprint: &request.sha256,
+            logical_step: "personal_summary",
+            request: &request,
+            job_id: None,
+            audit: &json!({}),
+            max_attempts: 1,
+            now,
+        })
+    };
+    let count = || {
+        store
+            .personal_calls(&context.scope_id, &context.target_date.to_string())
+            .unwrap()
+    };
+    assert_eq!(reserve().unwrap_err().code, "REPORT_DATABASE_FAILED");
+    assert_eq!(store.get(&id).unwrap(), before);
+    assert_eq!(count(), 0);
+    assert!(store.calls(&id).unwrap().is_empty());
+
+    conn.execute("INSERT INTO commit_parent VALUES(1)", [])
+        .unwrap();
+    let call_id = reserve().unwrap();
+    let calls = store.calls(&id).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], call_id);
+    assert_eq!(calls[0]["attempt"], 1);
+    assert_eq!(count(), 1);
+}
+
+#[test]
 fn concurrent_calls_and_unknown_results_remain_counted_without_blocking_after_compaction() {
     let dir = tempfile::tempdir().unwrap();
     let now = Utc::now();

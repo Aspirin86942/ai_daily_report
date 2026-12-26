@@ -347,6 +347,17 @@ impl Store {
     }
 }
 
+// 调用方可以保留连接做提交后回读，事务内只借用写权限。提交失败时不得交出调用 ID。
+pub(super) fn write_transaction<T>(
+    conn: &mut Connection,
+    write: impl FnOnce(&Transaction<'_>) -> Result<T, ReportError>,
+) -> Result<T, ReportError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = write(&tx)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 pub(super) fn finish_optional_write(tx: Transaction<'_>, changed: bool) -> Result<(), ReportError> {
     if changed {
         tx.commit()?;
