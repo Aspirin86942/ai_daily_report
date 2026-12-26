@@ -20,6 +20,45 @@ fn dependencies<'a>(graph: &'a CrateGraph, module: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn a_grouped_public_reexport_keeps_the_template_engine_owner() {
+    let root = fixture(&[(
+        "lib.rs",
+        "mod reports {
+            mod template { pub fn environment() {} }
+            pub use template::{environment};
+        }
+        mod model { mod fit {
+            use crate::reports::{environment as env};
+            fn check() { env(); }
+        } }",
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert!(graph.submodule_edges["model::fit"].contains_key("reports::template"));
+}
+
+#[test]
+fn external_roots_include_grouped_and_renamed_imports_but_ignore_local_modules_and_tests() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+        use ::r#first::{Value, Template};
+        use second as render;
+        extern crate third as renderer;
+        mod local { pub struct Field; }
+        fn f() { let _ = fourth::Item; let _ = local::Field; }
+        #[cfg(test)] use fifth::Value;
+    "#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert_eq!(
+        graph.external_roots["lib.rs"],
+        ["first", "second", "third", "fourth"]
+            .map(String::from)
+            .into()
+    );
+}
+
+#[test]
 fn direct_methods_exclude_free_calls_fields_and_range_endpoints() {
     let tokens = super::source::ProductionTokens::parse(
         r#"fn f() { let _ = 0..limit(); invoke!(tx.r#commit()); read(tx.status); }"#,

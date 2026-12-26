@@ -1,10 +1,7 @@
 use crate::{
-    reports::{
-        environment,
-        personal::{
-            bounded_body, compile_template, EvidenceAttachment, ItemKind, PersonalItem, Selection,
-            MAX_BODY_CHARS, MAX_SUMMARY_CHARS_EXTENDED,
-        },
+    reports::personal::{
+        body_measure, EvidenceAttachment, ItemKind, PersonalItem, Selection, MAX_BODY_CHARS,
+        MAX_SUMMARY_CHARS_EXTENDED,
     },
     ReportError,
 };
@@ -54,22 +51,8 @@ impl PublicationRules {
                 .all(|material| self.labels.contains_key(&material.source.source_id))
     }
 
-    fn measure_with<'a>(
-        &'a self,
-        template: minijinja::Template<'a, 'a>,
-    ) -> impl Fn(&[PersonalItem]) -> Result<usize, ReportError> + 'a {
-        // 同一稿件每次试排使用相同的完整引用表，避免为每个事项重新构造所有标签。
-        let labels =
-            minijinja::Value::from_pairs(self.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        move |items| {
-            bounded_body(&template, items, &labels, &self.evidence_link, false)
-                .map(|body| body.chars().count())
-        }
-    }
-
     pub(super) fn body_chars(&self, items: &[PersonalItem]) -> Result<usize, ReportError> {
-        let env = environment();
-        let measure = self.measure_with(compile_template(&env, &self.template)?);
+        let measure = body_measure(&self.template, &self.labels, &self.evidence_link)?;
         measure(items)
     }
 
@@ -78,8 +61,7 @@ impl PublicationRules {
         items: &mut Vec<PersonalItem>,
         priority: impl Fn(&PersonalItem) -> u8,
     ) -> Result<bool, ReportError> {
-        let env = environment();
-        let measure = self.measure_with(compile_template(&env, &self.template)?);
+        let measure = body_measure(&self.template, &self.labels, &self.evidence_link)?;
         let mut order: Vec<_> = items
             .iter()
             .enumerate()
@@ -154,6 +136,58 @@ fn assertions(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use crate::reports::personal::{StatementKind, SCAN_TEMPLATE_V7};
+
+    #[test]
+    fn frozen_body_measurements_keep_templates_links_and_errors_local_to_each_run() {
+        // 每个并发稿件的模板前缀、引用标签和附件地址都不同，按最终 Unicode 字符数验算。
+        std::thread::scope(|scope| {
+            for i in 1..=8 {
+                scope.spawn(move || {
+                    let prefix = "段".repeat(i);
+                    let link = format!("{}-{i}.md", "evidence".repeat(i));
+                    let label = format!("S{}", "1".repeat(i));
+                    let mut rules = PublicationRules {
+                        prompts: PersonalPrompts {
+                            summary: "s".into(),
+                            compaction: "c".into(),
+                            body_max_chars: None,
+                        },
+                        template: prefix.clone()
+                            + "{{ items[0].title|report_inline }}\r\n"
+                            + "{{ items[0].text|report_lines }} "
+                            + "[{{ labels.x }}]({{ evidence_link }}#{{ labels.x|lower }})",
+                        evidence_link: link.clone(),
+                        labels: BTreeMap::from([("x".into(), label.clone())]),
+                        max_chars: 1500,
+                    };
+                    let items = vec![PersonalItem {
+                        title: "标题🦀".into(),
+                        text: "值 < 8\n复核".into(),
+                        kind: ItemKind::Progress,
+                        statement_kind: StatementKind::Observed,
+                        source_ids: vec!["x".into()],
+                    }];
+                    let expected = format!(
+                        "{prefix}标题🦀\n值 &lt; 8  \n复核 [{label}]({link}#{})\n",
+                        label.to_ascii_lowercase()
+                    );
+                    for _ in 0..3 {
+                        assert_eq!(rules.body_chars(&items).unwrap(), expected.chars().count());
+                    }
+                    for (template, message) in [
+                        ("{{", "个人日报模板无效"),
+                        ("{{ 0|unknown_filter }}", "个人日报排版失败"),
+                        ("{{ items[0].title }}", "正文模板缺少完整事项或依据引用"),
+                    ] {
+                        rules.template = template.to_string();
+                        let error = rules.body_chars(&items).unwrap_err();
+                        assert_eq!(error.code, "PERSONAL_REPORT_INVALID");
+                        assert_eq!(error.message, message);
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn many_labels_keep_the_same_body_limit_citations_and_next_step() {

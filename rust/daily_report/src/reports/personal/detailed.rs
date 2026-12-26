@@ -29,8 +29,7 @@ impl PersonalReport {
             return Err(invalid("详细日报需要格式 v6"));
         }
         self.validate_content()?;
-        let env = template::environment();
-        let template = compile_template(&env, template)?;
+        let template = compile_template(template)?;
         let labels = material_labels(&self.sources);
         let mut attachment = self.render_detailed_attachment(&template, &labels)?;
         let reduction = self.reduce_supplements_to_budget(&template, &labels, &mut attachment)?;
@@ -180,8 +179,7 @@ impl PersonalReport {
     }
 
     pub(super) fn detailed_body(&self, template: &str, link: &str) -> Result<String, ReportError> {
-        let env = template::environment();
-        let template = compile_template(&env, template)?;
+        let template = compile_template(template)?;
         self.detailed_frame(
             &template,
             &material_labels(&self.sources),

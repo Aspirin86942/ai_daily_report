@@ -405,6 +405,17 @@ fn daily_report_and_parsers_layer_boundaries() {
             "daily_report::publish -> processing_cache ({location})"
         ));
     }
+    // reports::environment 仍可公开使用。模型选材只应取试排结果，不能通过重导出获取引擎。
+    for (module, targets) in &daily_report.submodule_edges {
+        if module != "model" && !module.starts_with("model::") {
+            continue;
+        }
+        if let Some(location) = targets.get("reports::template") {
+            violations.push(format!(
+                "daily_report::{module} -> reports::template ({location})"
+            ));
+        }
+    }
     if let Some(location) = daily_parsers.edges["settings"].get("contract") {
         violations.push(format!("daily_parsers::settings -> contract ({location})"));
     }
@@ -452,6 +463,9 @@ fn production_sources() -> &'static BTreeMap<String, ProductionFile> {
                     .extend(graph.field_accesses[rel].iter().cloned());
                 if let Some(paths) = graph.aliased_paths.get(rel) {
                     file.tokens.associated_paths.extend(paths.iter().cloned());
+                }
+                if let Some(names) = graph.external_roots.get(rel) {
+                    file.tokens.external_roots.extend(names.iter().cloned());
                 }
             }
         }

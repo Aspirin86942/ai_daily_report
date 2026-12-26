@@ -1,6 +1,6 @@
 use crate::reports::{
     data::{CoverageGap, EvidenceRef, ReportSource},
-    template::normalize_newlines,
+    template::{environment, normalize_newlines},
 };
 use crate::{
     infra::json::{digest, valid_hash},
@@ -684,11 +684,10 @@ pub(super) fn group_index<K: Eq + Hash>() -> impl FnMut(K) -> usize {
     }
 }
 
-pub(crate) fn compile_template<'env, 'source>(
-    env: &'env Environment<'source>,
-    template: &'source str,
-) -> Result<Template<'env, 'source>, ReportError> {
-    env.template_from_str(template)
+pub(super) fn compile_template(template: &str) -> Result<Template<'_, '_>, ReportError> {
+    // 共用只读过滤器与历史方法。每次按本次冻结的字符串编译，不注册或缓存用户模板。
+    static ENV: std::sync::LazyLock<Environment<'static>> = std::sync::LazyLock::new(environment);
+    ENV.template_from_str(template)
         .map_err(|_| invalid("个人日报模板无效"))
 }
 

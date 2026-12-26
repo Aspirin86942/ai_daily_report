@@ -6,8 +6,22 @@ use super::types::{
 use crate::{reports::template, ReportError};
 use minijinja::{context, Template, Value};
 use serde_json::json;
+use std::collections::BTreeMap;
 
-pub(crate) fn bounded_body(
+/// 同一稿件反复试排时复用模板和完整引用表，选材方只需要最终正文的 Unicode 字符数。
+pub(crate) fn body_measure<'a>(
+    template: &'a str,
+    labels: &BTreeMap<String, String>,
+    link: &'a str,
+) -> Result<impl Fn(&[PersonalItem]) -> Result<usize, ReportError> + 'a, ReportError> {
+    let template = compile_template(template)?;
+    let labels = Value::from_pairs(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    Ok(move |items: &[PersonalItem]| {
+        bounded_body(&template, items, &labels, link, false).map(|body| body.chars().count())
+    })
+}
+
+fn bounded_body(
     template: &Template<'_, '_>,
     items: &[PersonalItem],
     labels: &Value,
@@ -73,8 +87,7 @@ impl PersonalReport {
         template: &str,
         exact_columns: bool,
     ) -> Result<EvidenceAttachment, ReportError> {
-        let env = template::environment();
-        let render = compile_template(&env, template)?;
+        let render = compile_template(template)?;
         let mut markdown = fragment(
             &render,
             template::template_value(&json!({
@@ -140,8 +153,7 @@ impl PersonalReport {
         } else {
             attachment.link(&self.date)
         };
-        let env = template::environment();
-        let render = compile_template(&env, template)?;
+        let render = compile_template(template)?;
         let (header, entry) =
             self.bounded_wrappers(&render, if preview { "#personal-evidence" } else { &link })?;
         let body = bounded_body(
@@ -540,10 +552,9 @@ mod tests {
             statement_kind: StatementKind::Observed,
             source_ids: report.sources.iter().map(|s| s.source_id.clone()).collect(),
         };
-        let env = crate::reports::environment();
         let render = |text: &str| {
             super::bounded_body(
-                &compile_template(&env, text).unwrap(),
+                &compile_template(text).unwrap(),
                 &[item.clone(), item.clone()],
                 &labels,
                 "e",

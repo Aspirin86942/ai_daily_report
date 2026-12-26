@@ -66,6 +66,13 @@ fn snapshot_references_and_kinds() {
 }
 
 #[test]
+fn template_engine_stays_in_reports() {
+    assert_owners("MiniJinja", REPORT, &["reports/*"], |tokens| {
+        tokens.external_roots.contains("minijinja")
+    });
+}
+
+#[test]
 fn attachment_labels_and_links() {
     // 扫描构造材料元数据，读取集中在来源类型。单独的请求 context 或运行 context 不是材料字段。
     assert_owners(

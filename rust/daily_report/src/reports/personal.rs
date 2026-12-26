@@ -3,7 +3,7 @@ mod bounded;
 mod detailed;
 pub(crate) mod material;
 mod views;
-pub(crate) use bounded::bounded_body;
+pub(crate) use bounded::body_measure;
 
 mod types;
 pub use types::*;

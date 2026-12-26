@@ -33,6 +33,7 @@ pub(super) struct CrateGraph {
     pub(super) inline_test_parents: BTreeSet<PathBuf>,
     pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
+    pub(super) external_roots: BTreeMap<String, BTreeSet<String>>,
     pub(super) field_accesses: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -114,6 +115,15 @@ pub(super) fn build_crate_graph(root_file: &Path, binary_entry: bool) -> CrateGr
         let external = path.first().is_some_and(|name| name == "::");
         let path = if external { &path[1..] } else { &path[..] };
         if targets.is_empty() && !bare_name {
+            // 汇总未解析为项目内部模块的显式路径首段，覆盖分组导入和改名导入。
+            if let Some(name) = path.first() {
+                let (file, _) = location.rsplit_once(':').unwrap();
+                scan.graph
+                    .external_roots
+                    .entry(file.into())
+                    .or_default()
+                    .insert(name.clone());
+            }
             if let Some((name, rest)) = path.split_first().filter(|(name, _)| workspace_crate(name))
             {
                 let target = rest
@@ -363,6 +373,7 @@ pub(super) struct ProductionTokens {
     pub(super) label_sets: Vec<BTreeSet<String>>,
     pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
+    pub(super) external_roots: BTreeSet<String>,
     pub(super) direct_methods: BTreeSet<String>,
     pub(super) field_accesses: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
