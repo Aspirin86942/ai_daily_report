@@ -7,7 +7,6 @@ pub(crate) use parse::office_route;
 pub mod pdf;
 mod scheduler;
 mod snapshot;
-use snapshot::{snapshot_key, snapshot_manifest};
 mod source_guard;
 pub mod sources;
 #[cfg(test)]
@@ -250,37 +249,13 @@ impl Scanner {
             } else {
                 None
             };
-        let snapshot_key = (warnings.is_empty() && Instant::now() < dispatch_deadline)
-            .then(|| snapshot_key(&discovery_request, profile, &files, pdf_identity.as_deref()))
-            .transpose()?;
-        let snapshot_started = Instant::now();
-        let snapshot_source = if let Some(key) = snapshot_key
-            .as_deref()
-            .filter(|_| Instant::now() < dispatch_deadline)
-        {
-            scheduler.restore_snapshot(&mut files, &mut cache, key, pdf_identity.as_deref())?
-        } else {
-            None
-        };
-        let mut snapshot_ms = parse::elapsed_ms(snapshot_started);
-        let mut snapshot = None;
-        let mut parse_ms = 0;
-        if snapshot_source.is_none() {
-            let parse_started = Instant::now();
-            scheduler.scan(&mut files, &mut cache, pdf_identity.as_deref())?;
-            parse_ms = parse::elapsed_ms(parse_started);
-            if let Some(key) = snapshot_key.filter(|_| {
-                Instant::now() < dispatch_deadline
-                    && files
-                        .iter()
-                        .flat_map(Candidate::results)
-                        .any(|result| !result.reused && result.query.is_some())
-            }) {
-                let manifest_started = Instant::now();
-                snapshot = snapshot_manifest(&files, &scheduler, key)?;
-                snapshot_ms += parse::elapsed_ms(manifest_started);
-            }
-        }
+        // 发现不完整时仍可验证单文件缓存，但不能把局部清单当作完整快照。
+        let execution = scheduler.scan_or_replay(
+            &mut files,
+            &mut cache,
+            pdf_identity.as_deref(),
+            warnings.is_empty().then_some(&discovery_request),
+        )?;
         let scan = evidence::Scan {
             files: &files,
             observed_at,
@@ -288,16 +263,16 @@ impl Scanner {
             warnings,
             scheduler: &scheduler,
             discovery_failed,
-            snapshot_hit: snapshot_source.is_some(),
+            snapshot_hit: execution.snapshot_hit,
             discovery_ms,
-            parse_ms,
-            snapshot_ms,
+            parse_ms: execution.parse_ms,
+            snapshot_ms: execution.snapshot_ms,
         };
         let mut result = match benchmark {
             Some(files) => evidence::assemble::<true>(scan, files),
             None => evidence::assemble::<false>(scan, &mut Vec::new()),
         };
-        let (batch, rounds) = scheduler.finish(files, snapshot);
+        let (batch, rounds) = scheduler.finish(files, execution.snapshot);
         result.stats.refill_rounds = rounds;
         let commit_started = Instant::now();
         if let Err(error) = cache.commit(batch) {

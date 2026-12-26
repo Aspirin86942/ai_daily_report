@@ -1,4 +1,5 @@
 use super::cache::{CacheBatch, CachedNegative};
+use super::snapshot::snapshot_key;
 use super::*;
 use crate::scan::sources::ScannedFile;
 use daily_parsers::{
@@ -1220,6 +1221,52 @@ fn incomplete_snapshot_keeps_only_verified_rows_and_rechecks_replaced_files() {
     assert_eq!(scheduler.lookup_count, 2);
 }
 
+#[cfg(any(windows, unix))]
+#[test]
+fn discovery_gaps_disable_snapshot_reads_and_writes_but_keep_verified_file_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scanner = fixture(tmp.path(), json!({"max_workers": 1}), None);
+    let input = tmp.path().join("input");
+    fs::write(input.join("first.md"), "old text").unwrap();
+    assert_eq!(run(&scanner).stats.parse_attempt_count, 1);
+    assert!(run(&scanner).stats.snapshot_hit);
+    let db = rusqlite::Connection::open(scanner.cache_dir.join(cache::CACHE_FILENAME)).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM scan_snapshots", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let link = input.join("redirect");
+    crate::test_redirect::link_directory(&outside, &link);
+    let partial = run(&scanner);
+    assert!(partial
+        .warnings
+        .iter()
+        .any(|warning| warning.error_code == ErrorCode::DiscoveryEntryUnreadable));
+    assert!(!partial.stats.snapshot_hit);
+    assert_eq!(partial.stats.parse_cache_all_hit, Some(true));
+    assert_eq!(partial.stats.parse_attempt_count, 0);
+    fs::write(input.join("second.md"), "new text").unwrap();
+    let changed = run(&scanner);
+    assert!(!changed.stats.snapshot_hit);
+    assert_eq!(changed.stats.parse_attempt_count, 1);
+    assert_eq!(count(), 1);
+
+    fs::rename(link, tmp.path().join("no-longer-scanned")).unwrap();
+    let all_hits = run(&scanner);
+    assert!(all_hits.warnings.is_empty());
+    assert!(!all_hits.stats.snapshot_hit);
+    assert_eq!(all_hits.stats.parse_cache_all_hit, Some(true));
+    assert_eq!(count(), 1);
+    fs::write(input.join("third.md"), "one more").unwrap();
+    assert_eq!(run(&scanner).stats.parse_attempt_count, 1);
+    assert_eq!(count(), 2);
+    assert!(run(&scanner).stats.snapshot_hit);
+}
+
 #[test]
 fn verified_snapshot_bypasses_scheduler_until_a_reference_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1304,6 +1351,7 @@ fn verified_snapshot_bypasses_scheduler_until_a_reference_is_corrupt() {
     let warm = run(&scanner);
     assert_eq!(scans(), before + 1);
     assert!(warm.stats.snapshot_hit);
+    assert_eq!(warm.stats.parse_ms, 0);
     assert_eq!(warm.stats.parse_attempt_count, 0);
     assert_eq!(warm.stats.parse_cache_lookup_count, 2);
     assert_eq!(warm.stats.parse_cache_all_hit, Some(true));

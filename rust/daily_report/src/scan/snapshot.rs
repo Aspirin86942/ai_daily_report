@@ -1,7 +1,7 @@
 use super::{
     cache::{CacheKey, CacheReference, CacheSnapshot, ScanCache},
     config,
-    parse::{Candidate, Outcome},
+    parse::{elapsed_ms, Candidate, Outcome},
     scheduler::{Scheduler, REFILL_ROUNDS},
 };
 use crate::{infra::json::digest, ReportError};
@@ -106,7 +106,7 @@ fn references(files: &[Candidate]) -> impl Iterator<Item = (&CacheKey, bool)> {
         })
 }
 
-pub(super) fn snapshot_manifest(
+fn snapshot_manifest(
     files: &[Candidate],
     scheduler: &Scheduler<'_>,
     key: String,
@@ -146,10 +146,65 @@ pub(super) fn snapshot_manifest(
     }))
 }
 
+pub(super) struct ScanExecution {
+    pub snapshot_hit: bool,
+    pub snapshot_ms: u64,
+    pub parse_ms: u64,
+    pub snapshot: Option<CacheSnapshot>,
+}
+
 impl Scheduler<'_> {
+    pub fn scan_or_replay(
+        &mut self,
+        files: &mut [Candidate],
+        cache: &mut ScanCache,
+        pdf_identity: Option<&str>,
+        snapshot_request: Option<&DiscoveryRequest>,
+    ) -> Result<ScanExecution, ReportError> {
+        // 生成键和读库都可能耗时。分别检查派发截止点，快照计时不含生成键。
+        let key = snapshot_request
+            .filter(|_| Instant::now() < self.deadline)
+            .map(|request| snapshot_key(request, self.profile, files, pdf_identity))
+            .transpose()?;
+        let started = Instant::now();
+        let snapshot_hit =
+            if let Some(key) = key.as_deref().filter(|_| Instant::now() < self.deadline) {
+                self.restore_snapshot(files, cache, key, pdf_identity)?
+                    .is_some()
+            } else {
+                false
+            };
+        let mut execution = ScanExecution {
+            snapshot_hit,
+            snapshot_ms: elapsed_ms(started),
+            parse_ms: 0,
+            snapshot: None,
+        };
+        if snapshot_hit {
+            return Ok(execution);
+        }
+
+        let started = Instant::now();
+        self.scan(files, cache, pdf_identity)?;
+        execution.parse_ms = elapsed_ms(started);
+        // 命中只刷新访问日。只有存在新查询时才尝试冻结本轮计划，清单另行校验失败与省略项。
+        if let Some(key) = key.filter(|_| {
+            Instant::now() < self.deadline
+                && files
+                    .iter()
+                    .flat_map(Candidate::results)
+                    .any(|result| !result.reused && result.query.is_some())
+        }) {
+            let started = Instant::now();
+            execution.snapshot = snapshot_manifest(files, self, key)?;
+            execution.snapshot_ms += elapsed_ms(started);
+        }
+        Ok(execution)
+    }
+
     // Verify the saved admissions with the same reservation and refund rules.
     // No worker lanes, ready queues, pool threads or new parser requests are needed.
-    pub fn restore_snapshot(
+    pub(super) fn restore_snapshot(
         &mut self,
         files: &mut [Candidate],
         cache: &mut ScanCache,
