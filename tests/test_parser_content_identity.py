@@ -221,28 +221,27 @@ sha2.workspace = true
                 path.write_bytes(original)
         self.assertEqual(self.engine(parser), baseline)
 
-    def test_only_parser_excludes_the_six_reviewed_standalone_test_files(self):
-        expected_files = (
-            "daily_report/src/scan/tests.rs",
-            "daily_report/src/scan/cache/tests.rs",
-            "daily_parsers/src/discovery/tests.rs",
-            "daily_parsers/src/text/tests.rs",
-            "daily_parsers/src/office/spreadsheet/summary/tests.rs",
-            "daily_parsers/src/office/xlsx/xml/tests.rs",
-        )
-        manifest = json.loads((RUST / "parser-inputs.json").read_bytes())
-        self.assertCountEqual(manifest["excluded_files"], expected_files)
+    def test_only_parser_excludes_reviewed_standalone_test_files(self) -> None:
+        # Rust 架构测试从实际模块声明核对排除清单，这里逐项检查构建脚本的行为。
+        manifest = json.loads((RUST / "parser-inputs.json").read_text(encoding="utf-8"))
+        excluded = manifest["excluded_files"]
+        self.assertTrue(excluded)
+        root = self.rust.resolve(strict=True)
 
         parser = self.identity()
         engine = self.engine(parser)
-        for name in expected_files:
+        for name in excluded:
             with self.subTest(name=name):
-                path = self.rust / name
+                path = (root / name).resolve(strict=True)
+                self.assertTrue(path.is_relative_to(root))
+                self.assertEqual(path.name, "tests.rs")
                 saved = path.read_bytes()
-                path.write_bytes(saved + b"// test-only change\n")
-                self.assertEqual(self.identity(), parser)
-                self.assertEqual(self.engine(parser) != engine, name.startswith("daily_report/"))
-                path.write_bytes(saved)
+                try:
+                    path.write_bytes(saved + b"// test-only change\n")
+                    self.assertEqual(self.identity(), parser)
+                    self.assertEqual(self.engine(parser) != engine, name.startswith("daily_report/"))
+                finally:
+                    path.write_bytes(saved)
         inline = self.rust / "daily_report/src/scan/config.rs"
         source = inline.read_bytes()
         self.assertIn(b"mod tests {", source)
@@ -331,8 +330,8 @@ sha2.workspace = true
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("expected ordinary file or directory: " + str(fifo), result.stderr)
 
-    def test_cargo_incremental_input_changes(self):
-        def identities():
+    def test_cargo_incremental_input_changes(self) -> None:
+        def identities() -> tuple[str, str]:
             executable = next(
                 event["executable"] for event in self.cargo_artifacts()
                 if event["target"]["name"] == "ai-daily-report" and event["executable"]
@@ -369,6 +368,7 @@ sha2.workspace = true
             ("daily_report/src/run/input.rs", True, True),
             ("build_identity.rs", True, True),
             ("daily_report/src/scan/config.rs", True, True),
+            ("daily_report/src/scan/allocation/tests.rs", True, False),
             ("daily_report/src/scan/tests.rs", True, False),
             ("daily_parsers/src/text/tests.rs", False, False),
         ):

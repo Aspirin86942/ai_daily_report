@@ -789,6 +789,42 @@ fn architecture_checks_cover_cargo_production_targets() {
 }
 
 #[test]
+fn parser_identity_exclusions_match_standalone_tests_and_skip_no_product_source() {
+    let rust = repo_root().join("rust").canonicalize().unwrap();
+    let inputs: serde_json::Value =
+        serde_json::from_slice(&fs::read(rust.join("parser-inputs.json")).unwrap()).unwrap();
+    let sources = inputs["sources"].as_array().unwrap();
+    let mut expected = BTreeSet::new();
+    for path in workspace_graphs()
+        .values()
+        .flat_map(|graph| &graph.standalone_tests)
+    {
+        let file = path.canonicalize().unwrap();
+        let name = file
+            .strip_prefix(&rust)
+            .expect("test module outside Rust workspace");
+        if sources
+            .iter()
+            .any(|source| name.starts_with(source.as_str().unwrap()))
+        {
+            let relative = name.to_str().unwrap().replace('\\', "/");
+            assert!(
+                !production_sources().contains_key(&relative),
+                "production module in parser exclusions: {relative}"
+            );
+            expected.insert(relative);
+        }
+    }
+    let mut actual: Vec<String> = serde_json::from_value(inputs["excluded_files"].clone()).unwrap();
+    actual.sort();
+    assert_eq!(
+        actual,
+        expected.into_iter().collect::<Vec<_>>(),
+        "review parser-inputs.json exclusions"
+    );
+}
+
+#[test]
 fn build_inputs_matches_cargo_manifests() {
     let rust = repo_root().join("rust");
     let inputs: serde_json::Value =

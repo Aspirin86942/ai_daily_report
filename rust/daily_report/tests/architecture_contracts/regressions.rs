@@ -20,6 +20,40 @@ fn dependencies<'a>(graph: &'a CrateGraph, module: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn standalone_tests_require_a_test_only_module_with_its_own_source() {
+    let root = fixture(&[
+        (
+            "lib.rs",
+            "mod live; mod external; mod switched; mod disabled; mod inline; mod product;",
+        ),
+        ("live.rs", "#[cfg(test)] mod tests;"),
+        ("live/tests.rs", "fn helper() {}"),
+        (
+            "external.rs",
+            "#[cfg(test)] #[path = \"../support.rs\"] mod tests;",
+        ),
+        ("external/tests.rs", "fn unused() {}"),
+        (
+            "switched.rs",
+            "#[cfg(test)] #[cfg_attr(test, path = \"support.rs\")] mod tests;",
+        ),
+        ("switched/tests.rs", "fn unused() {}"),
+        ("disabled.rs", "#[cfg(any())] mod tests;"),
+        ("disabled/tests.rs", "fn unused() {}"),
+        ("inline.rs", "#[cfg(test)] mod tests {}"),
+        ("inline/tests.rs", "fn unused() {}"),
+        ("product.rs", "mod tests;"),
+        ("product/tests.rs", "pub fn active() {}"),
+    ]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert_eq!(
+        graph.standalone_tests,
+        [root.path().join("live/tests.rs")].into()
+    );
+    assert!(graph.non_test_files.contains_key("product/tests.rs"));
+}
+
+#[test]
 fn dependencies_include_grouped_imports_root_aliases_and_relative_paths() {
     let root = fixture(&[
         (

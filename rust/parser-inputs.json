@@ -28,6 +28,7 @@
     "daily_parsers/src/office/spreadsheet/summary/tests.rs",
     "daily_parsers/src/office/xlsx/xml/tests.rs",
     "daily_parsers/src/text/tests.rs",
+    "daily_report/src/scan/allocation/tests.rs",
     "daily_report/src/scan/cache/tests.rs",
     "daily_report/src/scan/tests.rs"
   ]

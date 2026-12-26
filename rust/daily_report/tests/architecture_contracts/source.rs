@@ -29,6 +29,7 @@ pub(super) struct CrateGraph {
     pub(super) binary_entry: bool,
     pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
+    pub(super) standalone_tests: BTreeSet<PathBuf>,
     pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
 }
@@ -253,6 +254,24 @@ fn excludes_production(meta: &Meta) -> bool {
 
 fn test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| excludes_production(&attr.meta))
+}
+
+// 身份排除只接受标准的 #[cfg(test)] mod tests; 。路径覆盖或其他条件
+// 会改变实际加载的文件，不能把同目录遗留的 tests.rs 当作该模块。
+fn standalone_test_module(module: &ItemMod) -> bool {
+    if module.ident != "tests" || module.content.is_some() {
+        return false;
+    }
+    let mut routing = module.attrs.iter().filter(|attr| {
+        let path = attr.path();
+        path.is_ident("cfg") || path.is_ident("cfg_attr") || path.is_ident("path")
+    });
+    routing.next().is_some_and(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test")
+    }) && routing.next().is_none()
 }
 
 fn without_test_items(source: &str, ranges: &mut [Range<usize>]) -> String {
@@ -595,6 +614,12 @@ impl SourceVisitor<'_, '_> {
         }
         if test_only(&module.attrs) {
             self.test_spans.push(module.span().byte_range());
+            if standalone_test_module(module) {
+                let path = self.scope.dir.join("tests.rs");
+                if path.is_file() {
+                    self.scan.graph.standalone_tests.insert(path);
+                }
+            }
             return;
         }
         let ident = module.ident.to_string();
