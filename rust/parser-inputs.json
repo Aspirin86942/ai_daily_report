@@ -24,12 +24,32 @@
     "daily_report/src/config.defaults.json"
   ],
   "excluded_files": [
+    "daily_parsers/src/contract/content_audit/tests.rs",
+    "daily_parsers/src/discovery/access/tests.rs",
     "daily_parsers/src/discovery/tests.rs",
+    "daily_parsers/src/office/charts/tests.rs",
+    "daily_parsers/src/office/legacy/tests.rs",
+    "daily_parsers/src/office/parts/tests.rs",
+    "daily_parsers/src/office/spreadsheet/model/tests.rs",
+    "daily_parsers/src/office/spreadsheet/render/tests.rs",
     "daily_parsers/src/office/spreadsheet/summary/tests.rs",
     "daily_parsers/src/office/xlsx/xml/tests.rs",
+    "daily_parsers/src/pdf_wire/tests.rs",
+    "daily_parsers/src/settings/pdf_audit/tests.rs",
     "daily_parsers/src/text/tests.rs",
+    "daily_report/src/config/schema/tests.rs",
+    "daily_report/src/infra/fs/tests.rs",
+    "daily_report/src/infra/json/tests.rs",
+    "daily_report/src/infra/locking/tests.rs",
+    "daily_report/src/infra/sqlite/tests.rs",
     "daily_report/src/scan/allocation/tests.rs",
     "daily_report/src/scan/cache/tests.rs",
-    "daily_report/src/scan/tests.rs"
+    "daily_report/src/scan/config/tests.rs",
+    "daily_report/src/scan/pdf/tests.rs",
+    "daily_report/src/scan/scheduler/tests.rs",
+    "daily_report/src/scan/tests.rs",
+    "pdf_worker/src/excerpt/tests.rs",
+    "pdf_worker/src/ocr/inference/tests.rs",
+    "pdf_worker/src/source/tests.rs"
   ]
 }

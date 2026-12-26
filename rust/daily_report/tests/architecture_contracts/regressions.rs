@@ -24,7 +24,7 @@ fn standalone_tests_require_a_test_only_module_with_its_own_source() {
     let root = fixture(&[
         (
             "lib.rs",
-            "mod live; mod external; mod switched; mod disabled; mod inline; mod product;",
+            "mod live; mod external; mod switched; mod disabled; mod inline; mod windows; mod product;",
         ),
         ("live.rs", "#[cfg(test)] mod tests;"),
         ("live/tests.rs", "fn helper() {}"),
@@ -42,6 +42,7 @@ fn standalone_tests_require_a_test_only_module_with_its_own_source() {
         ("disabled/tests.rs", "fn unused() {}"),
         ("inline.rs", "#[cfg(test)] mod tests {}"),
         ("inline/tests.rs", "fn unused() {}"),
+        ("windows.rs", "#[cfg(all(test, windows))] mod tests {}"),
         ("product.rs", "mod tests;"),
         ("product/tests.rs", "pub fn active() {}"),
     ]);
@@ -49,6 +50,14 @@ fn standalone_tests_require_a_test_only_module_with_its_own_source() {
     assert_eq!(
         graph.standalone_tests,
         [root.path().join("live/tests.rs")].into()
+    );
+    assert_eq!(
+        graph.inline_test_parents,
+        [
+            root.path().join("inline.rs"),
+            root.path().join("windows.rs")
+        ]
+        .into()
     );
     assert!(graph.non_test_files.contains_key("product/tests.rs"));
 }

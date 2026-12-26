@@ -826,6 +826,29 @@ fn parser_identity_exclusions_match_standalone_tests_and_skip_no_product_source(
     let inputs: serde_json::Value =
         serde_json::from_slice(&fs::read(rust.join("parser-inputs.json")).unwrap()).unwrap();
     let sources = inputs["sources"].as_array().unwrap();
+    let is_input = |name: &Path| {
+        sources
+            .iter()
+            .any(|source| name.starts_with(source.as_str().unwrap()))
+    };
+    // 构建按原始文件字节计算身份。内联用例即使只改注释，也会使解析缓存失效。
+    let inline: Vec<_> = workspace_graphs()
+        .values()
+        .flat_map(|graph| &graph.inline_test_parents)
+        .map(|path| {
+            path.canonicalize()
+                .unwrap()
+                .strip_prefix(&rust)
+                .unwrap()
+                .to_owned()
+        })
+        .filter(|name| is_input(name))
+        .collect();
+    assert!(
+        inline.is_empty(),
+        "move inline parser tests to tests.rs: {inline:#?}"
+    );
+
     let mut expected = BTreeSet::new();
     for path in workspace_graphs()
         .values()
@@ -835,10 +858,7 @@ fn parser_identity_exclusions_match_standalone_tests_and_skip_no_product_source(
         let name = file
             .strip_prefix(&rust)
             .expect("test module outside Rust workspace");
-        if sources
-            .iter()
-            .any(|source| name.starts_with(source.as_str().unwrap()))
-        {
+        if is_input(name) {
             let relative = name.to_str().unwrap().replace('\\', "/");
             assert!(
                 !production_sources().contains_key(&relative),

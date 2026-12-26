@@ -243,11 +243,14 @@ sha2.workspace = true
                 finally:
                     path.write_bytes(saved)
         inline = self.rust / "daily_report/src/scan/config.rs"
-        source = inline.read_bytes()
-        self.assertIn(b"mod tests {", source)
-        inline.write_bytes(source.replace(b"mod tests {", b"mod tests { /* retained */", 1))
-        self.assertNotEqual(self.identity(), parser)
-        self.assertNotEqual(self.engine(parser), engine)
+        # 私有副本模拟回退到内联声明。混合源码始终按整份文件计算身份。
+        source = b"fn production() {}\n#[cfg(test)]\nmod tests {}\n"
+        inline.write_bytes(source)
+        mixed = self.identity()
+        mixed_engine = self.engine(mixed)
+        inline.write_bytes(source.replace(b"mod tests {}", b"mod tests { /* retained */ }", 1))
+        self.assertNotEqual(self.identity(), mixed)
+        self.assertNotEqual(self.engine(mixed), mixed_engine)
 
     def test_hash_uses_relative_names_sorted_children_and_raw_length_frames(self):
         parser = "1" * 64
@@ -369,8 +372,10 @@ sha2.workspace = true
             ("build_identity.rs", True, True),
             ("daily_report/src/scan/config.rs", True, True),
             ("daily_report/src/scan/allocation/tests.rs", True, False),
+            ("daily_report/src/scan/config/tests.rs", True, False),
             ("daily_report/src/scan/tests.rs", True, False),
             ("daily_parsers/src/text/tests.rs", False, False),
+            ("pdf_worker/src/excerpt/tests.rs", False, False),
         ):
             with self.subTest(name=name):
                 path = self.cargo_root / name

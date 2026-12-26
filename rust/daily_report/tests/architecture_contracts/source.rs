@@ -30,6 +30,7 @@ pub(super) struct CrateGraph {
     pub(super) workspace_edges: Edges,
     pub(super) non_test_files: BTreeMap<String, String>,
     pub(super) standalone_tests: BTreeSet<PathBuf>,
+    pub(super) inline_test_parents: BTreeSet<PathBuf>,
     pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
 }
@@ -614,7 +615,12 @@ impl SourceVisitor<'_, '_> {
         }
         if test_only(&module.attrs) {
             self.test_spans.push(module.span().byte_range());
-            if standalone_test_module(module) {
+            if module.content.is_some() {
+                self.scan
+                    .graph
+                    .inline_test_parents
+                    .insert(self.scan.src.join(self.rel));
+            } else if standalone_test_module(module) {
                 let path = self.scope.dir.join("tests.rs");
                 if path.is_file() {
                     self.scan.graph.standalone_tests.insert(path);
