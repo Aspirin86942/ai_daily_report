@@ -220,11 +220,12 @@ fn check_pending(connection: &Connection, target: &Target) -> Result<(), ReportE
     .map_err(|_| database_error())?;
     for row in rows {
         let id = row.run_id;
-        if let (Some(path), Some(sha256)) = (row.snapshot_path, row.snapshot_sha256) {
-            let reference = SnapshotRef { path, sha256 };
-            if v2_only(&target.snapshots, &id, &reference) {
-                continue;
-            }
+        if row
+            .snapshot
+            .as_ref()
+            .is_some_and(|reference| v2_only(&target.snapshots, &id, reference))
+        {
+            continue;
         }
         let message = if valid_run_id(&id) {
             format!("未发布运行 {id} 有结果未知的模型调用")
@@ -462,6 +463,32 @@ mod tests {
         blocked(&fixture, &active);
         call(&connection, &active, "pending", "succeeded");
         assert!(fixture.check().is_ok());
+    }
+
+    #[test]
+    fn an_incomplete_snapshot_never_proves_a_pending_run_is_v2_only() {
+        let fixture = Fixture::new();
+        let conn = fixture.initialize();
+        let id = run(&conn, 1, "2026-11-20");
+        call(&conn, &id, "pending", "unknown");
+        for (path, hash) in [(None, None), (None, Some("hash")), (Some("file"), None)] {
+            conn.execute(
+                "UPDATE report_runs SET snapshot_path=?,snapshot_sha256=? WHERE run_id=?",
+                params![path, hash, id],
+            )
+            .unwrap();
+            blocked(&fixture, &id);
+        }
+        // A missing first column must not mask a decoding error in the second one.
+        conn.execute(
+            "UPDATE report_runs SET snapshot_path=NULL,snapshot_sha256=x'ff' WHERE run_id=?",
+            [&id],
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.check().err().unwrap().code,
+            "ROLLBACK_DB_READ_FAILED"
+        );
     }
 
     #[test]

@@ -20,6 +20,30 @@ fn dependencies<'a>(graph: &'a CrateGraph, module: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn snapshot_columns_ignore_method_names_and_range_endpoints() {
+    let root = fixture(&[(
+        "lib.rs",
+        r#"
+        fn f(row: Row) {
+            let _ = row.snapshot_path();
+            let _ = 0..range_end;
+            let _ = row.nested.actual_path;
+        }
+        #[cfg(test)]
+        fn test_only(row: Row) { let _ = row.snapshot_path; }
+        mod production { fn check(row: Row) { let _ = params![row.r#snapshot_sha256]; } }
+    "#,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    assert_eq!(
+        graph.field_accesses["lib.rs"],
+        ["actual_path", "nested", "snapshot_sha256"]
+            .map(String::from)
+            .into()
+    );
+}
+
+#[test]
 fn standalone_tests_require_a_test_only_module_with_its_own_source() {
     let root = fixture(&[
         (

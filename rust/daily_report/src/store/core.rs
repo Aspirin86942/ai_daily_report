@@ -8,6 +8,7 @@ pub(crate) const FIRST_TARGET_DATE_KEY: &str = "first_target_date";
 
 use crate::{
     infra::{fs::reject_redirects, locking::ReportLock},
+    snapshots::SnapshotRef,
     types::{RunPhase, DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE},
     ReportError,
 };
@@ -113,6 +114,27 @@ pub struct RunRecord {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+}
+
+impl RunRecord {
+    pub(crate) fn snapshot_reference(&self) -> Option<SnapshotRef> {
+        snapshot_from_columns(
+            self.snapshot_path.as_deref(),
+            self.snapshot_sha256.as_deref(),
+        )
+    }
+}
+
+// Both columns must be present. SnapshotStore remains responsible for path and hash validation.
+pub(super) fn snapshot_from_columns<T: Into<String>>(
+    path: Option<T>,
+    sha256: Option<T>,
+) -> Option<SnapshotRef> {
+    let (path, sha256) = path.zip(sha256)?;
+    Some(SnapshotRef {
+        path: path.into(),
+        sha256: sha256.into(),
+    })
 }
 
 pub(crate) fn query(

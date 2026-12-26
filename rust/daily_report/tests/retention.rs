@@ -205,6 +205,30 @@ fn unreadable_snapshot_protects_its_generation_without_freezing_unrelated_runs()
 }
 
 #[test]
+fn absent_snapshot_columns_and_unreadable_complete_references_remain_distinct() {
+    let (_dir, app) = fixture();
+    let (id, path) = preview(&app, 60, None, json!({"old":true}));
+    let conn = app.store.connection().unwrap();
+    for (name, hash, protected) in [
+        (None, None, false),
+        (Some("missing"), None, false),
+        (None, Some("unknown"), false),
+        (Some(""), Some(""), true),
+        (Some("missing"), Some("unknown"), true),
+    ] {
+        conn.execute(
+            "UPDATE report_runs SET snapshot_path=?,snapshot_sha256=? WHERE run_id=?",
+            rusqlite::params![name, hash, id],
+        )
+        .unwrap();
+        let result = retention::cleanup(&app, now(), false).unwrap();
+        assert_eq!(result.preserved_runs, usize::from(protected));
+        assert_eq!(result.planned_files, usize::from(!protected));
+        assert!(path.exists());
+    }
+}
+
+#[test]
 fn expired_preview_retention_distinguishes_running_resumable_and_superseded() {
     let (_dir, app) = fixture();
     let conn = app.store.connection().unwrap();

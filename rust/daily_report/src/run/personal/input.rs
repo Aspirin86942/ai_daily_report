@@ -445,10 +445,7 @@ impl FrozenPersonalInput {
     ) -> Result<Self, ReportError> {
         let run = app.store.get(id)?;
         let expired = || ReportError::new("PERSONAL_INPUT_EXPIRED", "个人日报临时输入已过期");
-        let reference = SnapshotRef {
-            path: run.snapshot_path.clone().ok_or_else(expired)?,
-            sha256: run.snapshot_sha256.clone().ok_or_else(expired)?,
-        };
+        let reference = run.snapshot_reference().ok_or_else(expired)?;
         let saved = match just_saved {
             Some(saved) if saved.reference == reference => saved,
             _ => {

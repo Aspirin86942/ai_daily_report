@@ -438,6 +438,12 @@ impl ModelTransport for ResponseVersionModel {
 #[test]
 fn new_run_reads_the_database_snapshot_when_its_reference_changes() {
     for (update, expected) in [
+        ("snapshot_path = NULL", "PERSONAL_INPUT_EXPIRED"),
+        ("snapshot_sha256 = NULL", "PERSONAL_INPUT_EXPIRED"),
+        (
+            "snapshot_path = NULL, snapshot_sha256 = NULL",
+            "PERSONAL_INPUT_EXPIRED",
+        ),
         (
             "snapshot_path = NEW.run_id || '/missing-' || NEW.snapshot_sha256 || '.json'",
             "PERSONAL_INPUT_EXPIRED",

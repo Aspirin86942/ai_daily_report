@@ -445,6 +445,9 @@ fn production_sources() -> &'static BTreeMap<String, ProductionFile> {
                     lines: production.lines().count(),
                     tokens: source::ProductionTokens::parse(production),
                 });
+                file.tokens
+                    .field_accesses
+                    .extend(graph.field_accesses[rel].iter().cloned());
                 if let Some(paths) = graph.aliased_paths.get(rel) {
                     file.tokens.associated_paths.extend(paths.iter().cloned());
                 }
@@ -501,6 +504,11 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    // SQL 字符串、测试固件和仅使用单列的过期检查不构成快照引用。
+    assert_owners("run snapshot column pair", report, &["store/*"], |tokens| {
+        tokens.field_accesses.contains("snapshot_path")
+            && tokens.field_accesses.contains("snapshot_sha256")
+    });
     // 历史模板保留原样。Rust 发布及检索必须共用解析标题、链接和截断说明的词表。
     for label in [
         "本次读取",

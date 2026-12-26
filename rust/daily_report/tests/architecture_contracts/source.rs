@@ -33,6 +33,7 @@ pub(super) struct CrateGraph {
     pub(super) inline_test_parents: BTreeSet<PathBuf>,
     pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
+    pub(super) field_accesses: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Reference {
@@ -186,6 +187,7 @@ impl SourceScan<'_> {
             span: Span::call_site(),
             disabled: false,
             test_spans: Vec::new(),
+            field_accesses: BTreeSet::new(),
             clap_attributes: Vec::new(),
         };
         visitor.visit_module_items(&syntax.items);
@@ -197,6 +199,12 @@ impl SourceScan<'_> {
             &syntax.items,
             &visitor.test_spans,
         );
+        let fields = visitor.field_accesses;
+        self.graph
+            .field_accesses
+            .entry(rel.clone())
+            .or_default()
+            .extend(fields);
         self.graph.non_test_files.entry(rel).or_insert(production);
         true
     }
@@ -355,6 +363,7 @@ pub(super) struct ProductionTokens {
     pub(super) label_sets: Vec<BTreeSet<String>>,
     pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
+    pub(super) field_accesses: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
 }
 
@@ -516,6 +525,7 @@ struct SourceVisitor<'a, 'src> {
     span: Span,
     disabled: bool,
     test_spans: Vec<Range<usize>>,
+    field_accesses: BTreeSet<String>,
     clap_attributes: Vec<MetaList>,
 }
 
@@ -921,6 +931,17 @@ impl<'ast> Visit<'ast> for SourceVisitor<'_, '_> {
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
         self.visit_import(item);
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        if self.disabled {
+            return;
+        }
+        if let syn::Member::Named(name) = &node.member {
+            self.field_accesses
+                .insert(unraw(&name.to_string()).to_owned());
+        }
+        visit::visit_expr_field(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {

@@ -6,7 +6,7 @@ use crate::{
         locking::ReportLock,
     },
     processing_cache::ProcessingSession,
-    snapshots::{SnapshotRef, SnapshotStore},
+    snapshots::SnapshotStore,
     store::{
         queries::{
             all_metadata, clear_run_snapshot_and_calls, current_referenced_run_ids,
@@ -74,12 +74,8 @@ fn protect_snapshot_links(
     run: &RunRecord,
     protected: &mut BTreeSet<String>,
 ) {
-    let (Some(path), Some(sha256)) = (&run.snapshot_path, &run.snapshot_sha256) else {
+    let Some(reference) = run.snapshot_reference() else {
         return;
-    };
-    let reference = SnapshotRef {
-        path: path.clone(),
-        sha256: sha256.clone(),
     };
     let Ok(input) = snapshots.read(&reference) else {
         // Without a readable input the owner and its generation must be kept.

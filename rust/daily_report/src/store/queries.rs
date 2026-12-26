@@ -1,9 +1,10 @@
 use super::core::{
-    finish_optional_write, query, query_without_text, ReportTable, RunRecord, Store,
-    CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX, PERSONAL_COMPACTED_PREFIX, PERSONAL_RUN_MARKER,
-    PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS, SEARCH_REVISION_TRIGGERS,
+    finish_optional_write, query, query_without_text, snapshot_from_columns, ReportTable,
+    RunRecord, Store, CURRENT_PERIOD_PREFIX, PERSONAL_CALLS_PREFIX, PERSONAL_COMPACTED_PREFIX,
+    PERSONAL_RUN_MARKER, PERSONAL_RUN_PREFIX, PERSONAL_SUMMARY_PREFIX, SEARCH_REVISION_KEYS,
+    SEARCH_REVISION_TRIGGERS,
 };
-use crate::{infra::json::valid_run_id, ReportError};
+use crate::{infra::json::valid_run_id, snapshots::SnapshotRef, ReportError};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{
     params, Connection, OptionalExtension, Statement, Transaction, TransactionBehavior,
@@ -64,8 +65,7 @@ pub(crate) struct PersonalRecoveryCandidateRow<'row> {
 
 pub(crate) struct UnresolvedPersonalRunRow {
     pub run_id: String,
-    pub snapshot_path: Option<String>,
-    pub snapshot_sha256: Option<String>,
+    pub snapshot: Option<SnapshotRef>,
 }
 
 pub(crate) fn personal_run_key(run_id: &str) -> String {
@@ -703,8 +703,7 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
     let rows = stmt.query_map([scope_id], |row| {
         Ok(UnresolvedPersonalRunRow {
             run_id: row.get(0)?,
-            snapshot_path: row.get(1)?,
-            snapshot_sha256: row.get(2)?,
+            snapshot: snapshot_from_columns::<String>(row.get(1)?, row.get(2)?),
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>()
