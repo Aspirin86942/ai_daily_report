@@ -592,6 +592,43 @@ fn architecture_checks_cover_cargo_production_targets() {
     );
 }
 
+// 编译期嵌入不会产生 mod 边。解析输入必须能静态定位资源，且资源也参与身份计算。
+fn check_embedded_inputs(
+    rust: &Path,
+    origin: &str,
+    tokens: &source::ProductionTokens,
+    is_input: &impl Fn(&Path) -> bool,
+    expected: &BTreeSet<String>,
+) {
+    let parser = is_input(Path::new(origin));
+    assert!(
+        !parser || !tokens.includes_rust,
+        "use a module for parser source instead of include!: {origin}"
+    );
+    for include in &tokens.included_files {
+        let Some(include) = include else {
+            assert!(!parser, "parser include requires a literal path: {origin}");
+            continue;
+        };
+        let target = rust.join(origin).parent().unwrap().join(include);
+        let resolved = target
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("include in {origin}: {}: {error}", target.display()));
+        let relative = resolved.strip_prefix(rust).ok();
+        assert!(
+            !parser || relative.is_some_and(is_input),
+            "embedded parser input missing from parser-inputs.json: {origin} -> {include}"
+        );
+        if let Some(name) = relative {
+            let relative = name.to_str().unwrap().replace('\\', "/");
+            assert!(
+                !expected.contains(&relative),
+                "production include in parser exclusions: {origin} -> {relative}"
+            );
+        }
+    }
+}
+
 #[test]
 fn parser_identity_exclusions_match_standalone_tests_and_skip_no_product_source() {
     let rust = repo_root().join("rust").canonicalize().unwrap();
@@ -638,6 +675,9 @@ fn parser_identity_exclusions_match_standalone_tests_and_skip_no_product_source(
             );
             expected.insert(relative);
         }
+    }
+    for (origin, file) in production_sources() {
+        check_embedded_inputs(&rust, origin, &file.tokens, &is_input, &expected);
     }
     let mut actual: Vec<String> = serde_json::from_value(inputs["excluded_files"].clone()).unwrap();
     actual.sort();

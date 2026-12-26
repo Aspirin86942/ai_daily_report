@@ -276,6 +276,26 @@ fn test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| excludes_production(&attr.meta))
 }
 
+fn attribute_named(meta: &Meta, name: &str) -> bool {
+    meta.path()
+        .get_ident()
+        .is_some_and(|id| unraw(&id.to_string()) == name)
+}
+
+// 图同时覆盖不同平台和特性。单个模块不能只沿默认路径遍历而漏掉条件覆盖。
+fn conditional_module_path(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else { return false };
+    if !attribute_named(meta, "cfg_attr") {
+        return false;
+    }
+    let args = list
+        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .expect("parse cfg_attr on module");
+    let mut args = args.iter();
+    args.next().and_then(cfg_without_test) != Some(false)
+        && args.any(|attr| attribute_named(attr, "path") || conditional_module_path(attr))
+}
+
 // 身份排除只接受标准的 #[cfg(test)] mod tests; 。路径覆盖或其他条件
 // 会改变实际加载的文件，不能把同目录遗留的 tests.rs 当作该模块。
 fn standalone_test_module(module: &ItemMod) -> bool {
@@ -283,8 +303,9 @@ fn standalone_test_module(module: &ItemMod) -> bool {
         return false;
     }
     let mut routing = module.attrs.iter().filter(|attr| {
-        let path = attr.path();
-        path.is_ident("cfg") || path.is_ident("cfg_attr") || path.is_ident("path")
+        ["cfg", "cfg_attr", "path"]
+            .iter()
+            .any(|name| attribute_named(&attr.meta, name))
     });
     routing.next().is_some_and(|attr| {
         attr.path().is_ident("cfg")
@@ -378,6 +399,8 @@ pub(super) struct ProductionTokens {
     pub(super) direct_methods: BTreeSet<String>,
     pub(super) field_accesses: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
+    pub(super) included_files: Vec<Option<String>>,
+    pub(super) includes_rust: bool,
 }
 
 impl ProductionTokens {
@@ -445,9 +468,22 @@ impl ProductionTokens {
                         ));
                     }
                     [TokenTree::Punct(bang), TokenTree::Group(args), ..]
-                        if bang.as_char() == '!'
-                            && (name == "include_str" || name == "active_template") =>
+                        if bang.as_char() == '!' =>
                     {
+                        let name = name.to_string();
+                        let name = unraw(&name);
+                        if matches!(name, "include" | "include_str" | "include_bytes") {
+                            self.includes_rust |= name == "include";
+                            let literal = Punctuated::<syn::LitStr, Token![,]>::parse_terminated
+                                .parse2(args.stream())
+                                .ok()
+                                .filter(|values| values.len() == 1)
+                                .map(|values| values[0].value());
+                            self.included_files.push(literal);
+                        }
+                        if !matches!(name, "include_str" | "active_template") {
+                            continue;
+                        }
                         if let Ok(expr) = syn::parse2::<Expr>(args.stream()) {
                             let suffix = literal_suffix(&expr);
                             if let Some(filename) =
@@ -667,8 +703,13 @@ impl SourceVisitor<'_, '_> {
         }
         let ident = module.ident.to_string();
         let name = ident.strip_prefix("r#").unwrap_or(&ident);
+        assert!(
+            !module.attrs.iter().any(|attr| conditional_module_path(&attr.meta)),
+            "conditional module path for {name} in {}: use separate cfg-gated modules with explicit paths",
+            self.rel
+        );
         let override_path = module.attrs.iter().find_map(|attr| match &attr.meta {
-            Meta::NameValue(path) if path.path.is_ident("path") => match &path.value {
+            Meta::NameValue(path) if attribute_named(&attr.meta, "path") => match &path.value {
                 syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(path),
                     ..

@@ -175,6 +175,40 @@ fn standalone_tests_require_a_test_only_module_with_its_own_source() {
 }
 
 #[test]
+fn parser_identity_rejects_conditional_product_paths_even_with_default_files() {
+    for attr in [
+        r#"#[cfg_attr(windows, path="foo/tests.rs")]"#,
+        r#"#[cfg_attr(unix, allow(dead_code), cfg_attr(not(test), path="foo/tests.rs"))]"#,
+    ] {
+        let source = format!("#[cfg(test)] mod tests; {attr} mod live;");
+        let root = fixture(&[
+            ("lib.rs", "mod foo;"),
+            ("foo.rs", &source),
+            ("foo/live.rs", "pub fn active() {}"),
+            ("foo/tests.rs", "pub fn active() {}"),
+        ]);
+        let result =
+            std::panic::catch_unwind(|| build_crate_graph(&root.path().join("lib.rs"), false));
+        let Err(error) = result else {
+            panic!("accepted {attr}")
+        };
+        assert!(error
+            .downcast_ref::<String>()
+            .is_some_and(|msg| msg.contains("conditional module path")));
+    }
+    let root = fixture(&[
+        (
+            "lib.rs",
+            r#"#[cfg_attr(test, path="alternative.rs")] #[cfg_attr(windows, allow(dead_code))] mod live;"#,
+        ),
+        ("live.rs", "pub fn active() {}"),
+    ]);
+    assert!(build_crate_graph(&root.path().join("lib.rs"), false)
+        .non_test_files
+        .contains_key("live.rs"));
+}
+
+#[test]
 fn dependencies_include_grouped_imports_root_aliases_and_relative_paths() {
     let root = fixture(&[
         (
@@ -1078,6 +1112,58 @@ fn object_keys_do_not_mix_readers_or_nested_values() {
             .filter(|keys| keys.contains("error_code") && keys.contains("retryable"))
             .count(),
         1
+    );
+}
+
+#[test]
+#[should_panic(
+    expected = "production include in parser exclusions: src/lib.rs -> src/pdf/tests.rs"
+)]
+fn parser_identity_rejects_resources_backed_by_excluded_test_modules() {
+    let root = fixture(&[
+        (
+            "src/lib.rs",
+            r#"const _: &[u8] = include_bytes!("pdf/../pdf/tests.rs");"#,
+        ),
+        ("src/pdf/tests.rs", "fn helper() {}"),
+    ]);
+    let graph = build_crate_graph(&root.path().join("src/lib.rs"), false);
+    let tokens = super::source::ProductionTokens::parse(&graph.non_test_files["lib.rs"]);
+    super::check_embedded_inputs(
+        &root.path().canonicalize().unwrap(),
+        "src/lib.rs",
+        &tokens,
+        &|path| path.starts_with("src"),
+        &["src/pdf/tests.rs".to_owned()].into(),
+    );
+}
+
+#[test]
+fn parser_identity_finds_direct_and_nested_includes_only_in_production() {
+    let root = fixture(&[(
+        "lib.rs",
+        r##"
+        #[cfg(test)] const IGNORED: &str = include_str!("ignored.rs");
+        const BYTES: &[u8] = std::include_bytes!(r#"foo/tests.rs"#,);
+        fn example() {
+            sink!(include_str!("foo/../foo/tests.rs"));
+            let _ = "include!(\"ignored.rs\")";
+            let _ = include_str!(concat!("foo/", "tests.rs"));
+        }
+        include!("foo/tests.rs");
+    "##,
+    )]);
+    let graph = build_crate_graph(&root.path().join("lib.rs"), false);
+    let tokens = super::source::ProductionTokens::parse(&graph.non_test_files["lib.rs"]);
+    assert!(tokens.includes_rust);
+    assert_eq!(
+        tokens.included_files,
+        [
+            Some("foo/tests.rs".into()),
+            Some("foo/../foo/tests.rs".into()),
+            None,
+            Some("foo/tests.rs".into()),
+        ]
     );
 }
 
