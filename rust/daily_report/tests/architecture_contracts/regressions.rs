@@ -37,6 +37,45 @@ fn a_grouped_public_reexport_keeps_the_template_engine_owner() {
 }
 
 #[test]
+fn package_ownership_uses_the_product_manifest_and_original_cargo_name() {
+    let root = fixture(&[
+        (
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "architecture-probe"
+            version = "0.1.0"
+            edition = "2021"
+            [workspace]
+            [dependencies]
+            display = { package = "minijinja", version = "3" }
+            quick-xml = "0.40"
+            [dev-dependencies]
+            extra = "1"
+            [build-dependencies]
+            builder = "1"
+        "#,
+        ),
+        (
+            "src/lib.rs",
+            r#"
+            use display::{Template as View};
+            use quick_xml as xml;
+            use extra::Helper;
+            use builder::Build;
+            fn render(t: View) { let _ = xml::Writer::new(t); }
+        "#,
+        ),
+    ]);
+    let graphs = super::product_graphs(&super::read_cargo_metadata(root.path()));
+    let graph = &graphs["src/lib.rs"];
+    assert_eq!(
+        graph.direct_dependencies["lib.rs"],
+        ["minijinja", "quick-xml"].map(String::from).into()
+    );
+}
+
+#[test]
 fn external_roots_include_grouped_and_renamed_imports_but_ignore_local_modules_and_tests() {
     let root = fixture(&[(
         "lib.rs",

@@ -34,6 +34,7 @@ pub(super) struct CrateGraph {
     pub(super) complexity: BTreeMap<String, complexity::Measurement>,
     pub(super) aliased_paths: BTreeMap<String, BTreeSet<String>>,
     pub(super) external_roots: BTreeMap<String, BTreeSet<String>>,
+    pub(super) direct_dependencies: BTreeMap<String, BTreeSet<String>>,
     pub(super) field_accesses: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -373,7 +374,7 @@ pub(super) struct ProductionTokens {
     pub(super) label_sets: Vec<BTreeSet<String>>,
     pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
-    pub(super) external_roots: BTreeSet<String>,
+    pub(super) direct_dependencies: BTreeSet<String>,
     pub(super) direct_methods: BTreeSet<String>,
     pub(super) field_accesses: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,

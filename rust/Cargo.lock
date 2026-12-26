@@ -27,6 +27,7 @@ dependencies = [
  "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
+ "url",
  "walkdir",
  "windows-sys 0.61.2",
  "zip 8.6.0",

@@ -274,7 +274,7 @@ impl AppConfig {
 }
 
 pub(crate) fn valid_endpoint_url(endpoint: &str) -> bool {
-    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+    url::Url::parse(endpoint).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some()
             && url.username().is_empty()

@@ -67,9 +67,34 @@ fn snapshot_references_and_kinds() {
 
 #[test]
 fn template_engine_stays_in_reports() {
-    assert_owners("MiniJinja", REPORT, &["reports/*"], |tokens| {
-        tokens.external_roots.contains("minijinja")
+    assert_owners("MiniJinja", "", &["daily_report/src/reports/*"], |tokens| {
+        tokens.direct_dependencies.contains("minijinja")
     });
+}
+
+#[test]
+fn external_services_and_file_formats() {
+    const OFFICE: &[&str] = &["daily_parsers/src/office/*"];
+    for (package, allowed) in [
+        ("reqwest", &["daily_report/src/model/transport.rs"][..]),
+        ("url", &["daily_report/src/config/*"][..]),
+        ("serde-saphyr", &["daily_report/src/config/*"][..]),
+        (
+            "rayon",
+            &["daily_report/src/scan/*", "daily_parsers/src/discovery/*"][..],
+        ),
+        ("calamine", OFFICE),
+        ("office_oxide", OFFICE),
+        ("quick-xml", OFFICE),
+        ("zip", OFFICE),
+        ("encoding_rs", &["daily_parsers/src/text/*"][..]),
+        ("pdfium-render", &["pdf_worker/src/*"][..]),
+        ("rusto-core", &["pdf_worker/src/ocr/*"][..]),
+    ] {
+        assert_owners(package, "", allowed, |tokens| {
+            tokens.direct_dependencies.contains(package)
+        });
+    }
 }
 
 #[test]

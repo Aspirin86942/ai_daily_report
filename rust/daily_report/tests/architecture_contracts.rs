@@ -39,9 +39,27 @@ fn product_graphs(metadata: &serde_json::Value) -> BTreeMap<String, CrateGraph> 
     let rust_dir = Path::new(metadata["workspace_root"].as_str().unwrap());
     cargo_product_targets(metadata)
         .into_iter()
-        .map(|(root, binary)| {
-            let graph = build_crate_graph(&rust_dir.join(&root), binary);
-            (root, graph)
+        .map(|target| {
+            let mut graph = build_crate_graph(&rust_dir.join(&target.root), target.binary);
+            // 只匹配当前产品所属包的普通依赖。保留按平台和特性启用的分支。
+            for dep in target
+                .dependencies
+                .iter()
+                .filter(|dep| dep["kind"].is_null())
+            {
+                let package = dep["name"].as_str().unwrap();
+                let alias = dep["rename"].as_str().unwrap_or(package).replace('-', "_");
+                for (file, names) in &graph.external_roots {
+                    if names.contains(&alias) {
+                        graph
+                            .direct_dependencies
+                            .entry(file.clone())
+                            .or_default()
+                            .insert(package.into());
+                    }
+                }
+            }
+            (target.root, graph)
         })
         .collect()
 }
@@ -464,13 +482,21 @@ fn production_sources() -> &'static BTreeMap<String, ProductionFile> {
                 if let Some(paths) = graph.aliased_paths.get(rel) {
                     file.tokens.associated_paths.extend(paths.iter().cloned());
                 }
-                if let Some(names) = graph.external_roots.get(rel) {
-                    file.tokens.external_roots.extend(names.iter().cloned());
+                if let Some(names) = graph.direct_dependencies.get(rel) {
+                    file.tokens
+                        .direct_dependencies
+                        .extend(names.iter().cloned());
                 }
             }
         }
         files
     })
+}
+
+#[test]
+fn configuration_and_http_transport_share_the_same_url_type() {
+    // 防止两个版本的 URL 解析器分别决定配置准入和实际请求地址。
+    let _: fn(url::Url) -> reqwest::Url = std::convert::identity;
 }
 
 #[test]
@@ -514,7 +540,13 @@ fn read_cargo_metadata(workspace: &Path) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn cargo_product_targets(metadata: &serde_json::Value) -> Vec<(String, bool)> {
+struct ProductTarget<'a> {
+    root: String,
+    binary: bool,
+    dependencies: &'a [serde_json::Value],
+}
+
+fn cargo_product_targets(metadata: &serde_json::Value) -> Vec<ProductTarget<'_>> {
     let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
     let mut compiled = Vec::new();
     for package in metadata["packages"].as_array().unwrap() {
@@ -535,7 +567,11 @@ fn cargo_product_targets(metadata: &serde_json::Value) -> Vec<(String, bool)> {
                 .to_str()
                 .unwrap()
                 .replace('\\', "/");
-            compiled.push((relative, kinds.iter().any(|kind| kind == "bin")));
+            compiled.push(ProductTarget {
+                root: relative,
+                binary: kinds.iter().any(|kind| kind == "bin"),
+                dependencies: package["dependencies"].as_array().unwrap(),
+            });
         }
     }
     compiled
@@ -545,7 +581,7 @@ fn cargo_product_targets(metadata: &serde_json::Value) -> Vec<(String, bool)> {
 fn architecture_checks_cover_cargo_production_targets() {
     let mut compiled: Vec<_> = cargo_product_targets(cargo_metadata())
         .into_iter()
-        .map(|(root, _)| root)
+        .map(|target| target.root)
         .collect();
     compiled.sort();
     let mut checked = APPROVED_ROOTS;
