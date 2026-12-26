@@ -1000,6 +1000,71 @@ fn pptx_uses_point_indices_and_only_the_slide_internal_chart_relationship() {
 }
 
 #[test]
+fn docx_caption_fields_stay_with_their_paragraph_and_preserve_source_ranges() {
+    use daily_parsers::contract::SourceRangeUnit::{Paragraph, TableRow};
+    let dir = tempdir().unwrap();
+    for (name, field, expected) in [
+        ("simple", r#"<w:fldSimple w:instr="SEQ Table"/>"#, true),
+        (
+            "split",
+            "<w:r><w:instrText>SEQ </w:instrText></w:r><w:r><w:instrText>表格</w:instrText></w:r>",
+            true,
+        ),
+        (
+            "deleted",
+            "<w:del><w:r><w:instrText>SEQ Table</w:instrText></w:r></w:del>",
+            false,
+        ),
+        ("figure", r#"<w:fldSimple w:instr="SEQ Figure"/>"#, false),
+        // 旧版只对文字和 instrText 应用删除标记过滤。改变简单域的历史行为需单独确认。
+        (
+            "deleted_simple",
+            r#"<w:del><w:fldSimple w:instr="SEQ Table"/></w:del>"#,
+            true,
+        ),
+    ] {
+        let file = dir.path().join(format!("{name}.docx"));
+        edit_member(
+            &rich_fixture("scopes.docx"),
+            &file,
+            "word/document.xml",
+            |xml| {
+                xml.replace(r#"<w:pPr><w:pStyle w:val="Caption"/></w:pPr>"#, "")
+                    .replacen("<w:body><w:p>", &format!("<w:body><w:p>{field}"), 1)
+            },
+        );
+        let parsed = parse(&rich_request(&file, ParserBackend::RustOfficeOxideV2)).unwrap();
+        parsed.validate().unwrap();
+        for (label, attached) in [("Table 1", expected), ("Table 2", false)] {
+            let (text, ranges) = units(&parsed)
+                .find(|(text, ranges)| {
+                    text.contains("本期")
+                        && ranges
+                            .iter()
+                            .any(|r| r.unit == TableRow && r.label.as_deref() == Some(label))
+                })
+                .unwrap_or_else(|| panic!("{name}: missing {label}"));
+            assert_eq!(
+                text.contains("表1 预算（万元）"),
+                attached,
+                "{name} {label}"
+            );
+            assert!(!text.contains("表2 实付（元）"), "{name} {label}");
+            let paragraphs: Vec<_> = ranges
+                .iter()
+                .filter(|r| r.unit == Paragraph)
+                .map(|r| (r.start, r.end))
+                .collect();
+            assert_eq!(
+                paragraphs,
+                if attached { vec![(1, 2)] } else { vec![] },
+                "{name} {label}"
+            );
+        }
+    }
+}
+
+#[test]
 fn intrinsically_captioned_docx_rows_do_not_inherit_a_nearby_paragraph() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("native.docx");

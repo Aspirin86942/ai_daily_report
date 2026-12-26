@@ -8,6 +8,7 @@ use std::time::Instant;
 
 const MAX_CAPTION_DEPTH: usize = 128;
 
+#[derive(Clone)]
 pub(super) struct Caption {
     pub text: String,
     pub paragraph: Option<u64>,
@@ -16,6 +17,54 @@ pub(super) struct Caption {
 enum Block {
     Paragraph(Option<Caption>),
     Table(Option<String>),
+}
+
+// 正在读取的段落只跟踪 SEQ 标志，表格只接受自身的 tblCaption。
+enum OpenBlock {
+    Paragraph { marked: bool },
+    Table { native: Option<String> },
+}
+
+#[derive(Default)]
+struct ParagraphText {
+    visible: String,
+    field: String,
+}
+
+impl ParagraphText {
+    fn push(&mut self, stack: &[Vec<u8>], event: Event<'_>) -> Option<()> {
+        let out = match stack.last()?.as_slice() {
+            b"t" => &mut self.visible,
+            b"instrText" => &mut self.field,
+            _ => return Some(()),
+        };
+        if out.len() < MAX_RANGE_LABEL_CHARS * char::MAX.len_utf8()
+            && !stack
+                .iter()
+                .any(|s| matches!(s.as_slice(), b"del" | b"drawing" | b"txbxContent"))
+        {
+            out.extend(
+                unescape_text(event)
+                    .ok()?
+                    .chars()
+                    .take(MAX_RANGE_LABEL_CHARS + 1),
+            );
+        }
+        Some(())
+    }
+
+    fn caption(&self, styled: bool, marked: bool, number: u64) -> Option<Caption> {
+        let text = self.visible.trim();
+        if text.is_empty() || text.chars().count() > MAX_RANGE_LABEL_CHARS {
+            return None;
+        }
+        let styled =
+            styled && !text.starts_with('图') && !text.to_ascii_lowercase().starts_with("figure");
+        (styled || marked || table_field(&self.field)).then(|| Caption {
+            text: text.to_owned(),
+            paragraph: Some(number),
+        })
+    }
 }
 
 fn caption_style(doc: &DocxDocument, index: usize) -> bool {
@@ -88,15 +137,11 @@ pub(super) fn read<R: Read + Seek>(
     let xml = parts.complete(main, 8 * 1024 * 1024)?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     reader.config_mut().trim_text(false);
-    let mut stack = Vec::new();
+    let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut blocks = Vec::new();
     let mut paragraph_number = 0;
-    let mut text = String::new();
-    let mut field = String::new();
-    let mut marked = false;
-    let mut native = None;
-    let mut block_depth = None;
-    let mut paragraph = false;
+    let mut text = ParagraphText::default();
+    let mut open = None;
     loop {
         if Instant::now() >= parts.budget.deadline {
             return None;
@@ -112,84 +157,67 @@ pub(super) fn read<R: Read + Seek>(
                 if stack.len() >= MAX_CAPTION_DEPTH {
                     return None;
                 }
-                if !empty
-                    && block_depth.is_none()
-                    && stack.iter().any(|v: &Vec<u8>| v == b"body")
-                    && matches!(tag, b"p" | b"tbl")
-                {
-                    block_depth = Some(stack.len());
-                    paragraph = tag == b"p";
-                    native = None;
-                    marked = false;
-                    text.clear();
-                    field.clear();
-                } else if let Some(depth) = block_depth {
-                    if !paragraph
-                        && tag == b"tblCaption"
-                        && stack.len() == depth + 2
-                        && stack.last().is_some_and(|s| s == b"tblPr")
+                match &mut open {
+                    None if !empty
+                        && matches!(tag, b"p" | b"tbl")
+                        && stack.iter().any(|v| v == b"body") =>
                     {
-                        native = attr_value(&e, b"val").ok()?.filter(|s| {
+                        let block = if tag == b"p" {
+                            // 复用字符串容量，但字段、可见文字和标志都不能跨段落。
+                            text.visible.clear();
+                            text.field.clear();
+                            OpenBlock::Paragraph { marked: false }
+                        } else {
+                            OpenBlock::Table { native: None }
+                        };
+                        open = Some((stack.len(), block));
+                    }
+                    Some((depth, OpenBlock::Table { native }))
+                        if tag == b"tblCaption"
+                            && stack.len() == *depth + 2
+                            && stack.last().is_some_and(|s| s == b"tblPr") =>
+                    {
+                        *native = attr_value(&e, b"val").ok()?.filter(|s| {
                             !s.trim().is_empty() && s.chars().count() <= MAX_RANGE_LABEL_CHARS
                         });
-                    } else if paragraph && tag == b"fldSimple" {
-                        marked |= attr_value(&e, b"instr")
+                    }
+                    Some((_, OpenBlock::Paragraph { marked })) if tag == b"fldSimple" => {
+                        *marked |= attr_value(&e, b"instr")
                             .ok()?
                             .is_some_and(|s| table_field(&s));
                     }
+                    _ => {}
                 }
                 if !empty {
                     stack.push(tag.to_vec());
                 }
             }
             ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
-                if paragraph && block_depth.is_some() =>
+                if matches!(open, Some((_, OpenBlock::Paragraph { .. }))) =>
             {
-                let tag = stack.last()?.as_slice();
-                if matches!(tag, b"t" | b"instrText")
-                    && !stack
-                        .iter()
-                        .any(|s| matches!(s.as_slice(), b"del" | b"drawing" | b"txbxContent"))
-                {
-                    let out = if tag == b"t" { &mut text } else { &mut field };
-                    if out.len() < MAX_RANGE_LABEL_CHARS * char::MAX.len_utf8() {
-                        out.extend(
-                            unescape_text(ev)
-                                .ok()?
-                                .chars()
-                                .take(MAX_RANGE_LABEL_CHARS + 1),
-                        );
-                    }
-                }
+                text.push(&stack, ev)?;
             }
             Event::End(_) => {
                 stack.pop()?;
-                if block_depth == Some(stack.len()) {
-                    let expected = doc.body.elements.get(blocks.len())?;
-                    if paragraph != matches!(expected, BlockElement::Paragraph(_)) {
-                        return None;
-                    }
-                    if paragraph {
+                let Some((_, block)) = open.take_if(|(depth, _)| *depth == stack.len()) else {
+                    continue;
+                };
+                let expected = doc.body.elements.get(blocks.len())?;
+                let block = match (block, expected) {
+                    (OpenBlock::Paragraph { marked }, BlockElement::Paragraph(_)) => {
                         paragraph_number += 1;
-                        let text = text.trim();
-                        let visible =
-                            !text.is_empty() && text.chars().count() <= MAX_RANGE_LABEL_CHARS;
-                        let styled = caption_style(doc, blocks.len())
-                            && !text.starts_with('图')
-                            && !text.to_ascii_lowercase().starts_with("figure");
-                        let caption =
-                            (visible && (styled || marked || table_field(&field))).then(|| {
-                                Caption {
-                                    text: text.to_owned(),
-                                    paragraph: Some(paragraph_number),
-                                }
-                            });
-                        blocks.push(Block::Paragraph(caption));
-                    } else {
-                        blocks.push(Block::Table(native.take()));
+                        Block::Paragraph(text.caption(
+                            caption_style(doc, blocks.len()),
+                            marked,
+                            paragraph_number,
+                        ))
                     }
-                    block_depth = None;
-                }
+                    (OpenBlock::Paragraph { .. }, _) | (_, BlockElement::Paragraph(_)) => {
+                        return None
+                    }
+                    (OpenBlock::Table { native }, _) => Block::Table(native),
+                };
+                blocks.push(block);
             }
             Event::Eof => break,
             _ => {}
@@ -198,6 +226,11 @@ pub(super) fn read<R: Read + Seek>(
     if blocks.len() != doc.body.elements.len() {
         return None;
     }
+    Some(link_captions(&blocks))
+}
+
+// 对齐完整块序列后再关联。表格自带标题优先，相邻段落有歧义时保留独立来源。
+fn link_captions(blocks: &[Block]) -> (BTreeMap<usize, Caption>, bool) {
     let mut captions = BTreeMap::new();
     let mut number = 0;
     for (index, block) in blocks.iter().enumerate() {
@@ -231,16 +264,8 @@ pub(super) fn read<R: Read + Seek>(
                         .is_some_and(|b| matches!(b, Block::Table(_)));
                 (!shared || global_table_number(&caption.text) == Some(number)).then_some(caption)
             });
-        if let Some(caption) = candidates.next() {
-            if candidates.next().is_none() {
-                captions.insert(
-                    number,
-                    Caption {
-                        text: caption.text.clone(),
-                        paragraph: caption.paragraph,
-                    },
-                );
-            }
+        if let (Some(caption), None) = (candidates.next(), candidates.next()) {
+            captions.insert(number, caption.clone());
         }
     }
     let linked: BTreeSet<_> = captions.values().filter_map(|c| c.paragraph).collect();
@@ -249,5 +274,5 @@ pub(super) fn read<R: Read + Seek>(
         [Block::Table(_), Block::Paragraph(Some(c)), Block::Table(_)]
             if c.paragraph.is_some_and(|n| !linked.contains(&n)))
     });
-    Some((captions, ambiguous))
+    (captions, ambiguous)
 }
