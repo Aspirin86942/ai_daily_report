@@ -8,6 +8,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const MAGPIE_BASE_URL: &str = "http://127.0.0.1:3425/v1";
+
+// 路由只在进程内使用。凭据和代理只属于普通网关，不参与序列化或调试输出。
+pub(crate) enum ModelRoute<T> {
+    Gateway {
+        api_key: T,
+        http_proxy: T,
+        https_proxy: T,
+    },
+    Magpie {
+        catalog_url: String,
+        model: T,
+        native_endpoint: &'static str,
+    },
+}
+
+impl<T: AsRef<str>> ModelRoute<T> {
+    pub(crate) fn missing_credential(&self) -> bool {
+        matches!(self, Self::Gateway { api_key, .. } if api_key.as_ref().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Paths {

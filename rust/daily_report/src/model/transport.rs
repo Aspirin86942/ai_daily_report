@@ -1,13 +1,18 @@
 use crate::{
-    config::{valid_endpoint_url, AppConfig},
+    config::{valid_endpoint_url, AppConfig, ModelRoute},
     types::MAX_HTTP_RESPONSE_BYTES,
     ReportError, MODEL_CONNECTION_FAILED, MODEL_CONNECT_TIMEOUT, MODEL_RESPONSE_INTERRUPTED,
     MODEL_TIMEOUT,
 };
-use reqwest::{blocking::Client, redirect::Policy, retry};
+use reqwest::{
+    blocking::{Client, Response},
+    redirect::Policy,
+    retry,
+};
 use std::{io::Read, sync::OnceLock, time::Duration};
 
-mod magpie;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug)]
 pub struct HttpResponse {
@@ -56,35 +61,16 @@ pub trait ModelTransport: Sync {
 pub struct HttpTransport {
     client: OnceLock<Client>,
     endpoint: String,
-    api_key: String,
-    http_proxy: String,
-    https_proxy: String,
-    magpie_model: Option<String>,
+    route: Result<ModelRoute<String>, ReportError>,
 }
 
 impl HttpTransport {
     pub fn new(config: &AppConfig) -> Self {
-        let local = config.llm.local_magpie;
         Self {
             client: OnceLock::new(),
             endpoint: config.endpoint(),
-            // 代理本身在回环地址上，不继承上游密钥或二次经过系统/配置代理。
-            api_key: if local {
-                String::new()
-            } else {
-                config.api_key().into()
-            },
-            http_proxy: if local {
-                String::new()
-            } else {
-                config.proxy_http.clone()
-            },
-            https_proxy: if local {
-                String::new()
-            } else {
-                config.proxy_https.clone()
-            },
-            magpie_model: local.then(|| config.llm.model_id.clone()),
+            // 只读历史与离线预览无需网络。直到 prepare 才报告无效路由。
+            route: config.model_route(),
         }
     }
 }
@@ -94,30 +80,43 @@ impl ModelTransport for HttpTransport {
         if self.client.get().is_some() {
             return Ok(());
         }
-        if self.magpie_model.is_none() && self.api_key.is_empty() {
+        let error = || ReportError::new("MODEL_TRANSPORT_INVALID", "模型地址或代理配置无效");
+        let route = self.route.as_ref().map_err(|_| error())?;
+        if route.missing_credential() {
             return Err(ReportError::new(
                 "MODEL_CREDENTIAL_MISSING",
                 "缺少模型服务凭据",
             ));
         }
-        let error = || ReportError::new("MODEL_TRANSPORT_INVALID", "模型地址或代理配置无效");
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(Policy::none())
             .retry(retry::never())
             .no_proxy();
-        if !self.http_proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::http(&self.http_proxy).map_err(|_| error())?);
-        }
-        if !self.https_proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::https(&self.https_proxy).map_err(|_| error())?);
+        if let ModelRoute::Gateway {
+            http_proxy,
+            https_proxy,
+            ..
+        } = route
+        {
+            if !http_proxy.is_empty() {
+                builder = builder.proxy(reqwest::Proxy::http(http_proxy).map_err(|_| error())?);
+            }
+            if !https_proxy.is_empty() {
+                builder = builder.proxy(reqwest::Proxy::https(https_proxy).map_err(|_| error())?);
+            }
         }
         if !valid_endpoint_url(&self.endpoint) {
             return Err(error());
         }
         let client = builder.build().map_err(|_| error())?;
-        if let Some(model) = &self.magpie_model {
-            magpie::check(&client, model)?;
+        if let ModelRoute::Magpie {
+            catalog_url,
+            model,
+            native_endpoint,
+        } = route
+        {
+            check_catalog(&client, catalog_url, model, native_endpoint)?;
         }
         let _ = self.client.set(client);
         Ok(())
@@ -128,10 +127,10 @@ impl ModelTransport for HttpTransport {
             .get()
             .ok_or(TransportFailure::Configuration)?
             .post(&self.endpoint);
-        let post = if self.magpie_model.is_some() {
-            post
-        } else {
-            post.bearer_auth(&self.api_key)
+        let post = match &self.route {
+            Ok(ModelRoute::Gateway { api_key, .. }) => post.bearer_auth(api_key),
+            Ok(ModelRoute::Magpie { .. }) => post,
+            Err(_) => return Err(TransportFailure::Configuration),
         };
         let response = post
             .header("Content-Type", "application/json")
@@ -152,14 +151,74 @@ impl ModelTransport for HttpTransport {
                 }
             })?;
         let status = response.status().as_u16();
-        let mut body = Vec::new();
-        response
-            .take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|_| TransportFailure::Interrupted)?;
-        if body.len() > MAX_HTTP_RESPONSE_BYTES {
-            return Err(TransportFailure::InvalidResponse);
-        }
+        let body = read_body(
+            response,
+            || TransportFailure::Interrupted,
+            || TransportFailure::InvalidResponse,
+        )?;
         Ok(HttpResponse { status, body })
     }
+}
+
+fn read_body<E>(
+    response: Response,
+    interrupted: impl FnOnce() -> E,
+    oversized: impl FnOnce() -> E,
+) -> Result<Vec<u8>, E> {
+    // 读取额外一字节以区分恰好达到上限与被截断，不能只依赖 Content-Length。
+    let mut body = Vec::new();
+    response
+        .take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| interrupted())?;
+    if body.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(oversized());
+    }
+    Ok(body)
+}
+
+fn check_catalog(client: &Client, url: &str, model: &str, native: &str) -> Result<(), ReportError> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        data: Vec<Model>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(default)]
+        native_endpoints: Vec<String>,
+    }
+
+    let unavailable = || {
+        ReportError::new(
+            "MAGPIE_UNAVAILABLE",
+            "本机 Magpie 不可用，请检查服务是否已启动",
+        )
+    };
+    let invalid = || ReportError::new("MAGPIE_CATALOG_INVALID", "Magpie 返回的模型列表无效或过大");
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .map_err(|_| unavailable())?;
+    if !response.status().is_success() {
+        return Err(unavailable());
+    }
+    // 仅查询可用模型，不含凭据和工作材料。不要在日志中记录服务端响应正文。
+    let bytes = read_body(response, unavailable, invalid)?;
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !catalog.data.iter().any(|entry| {
+        entry.id == model
+            && entry
+                .native_endpoints
+                .iter()
+                .any(|endpoint| endpoint == native)
+    }) {
+        return Err(ReportError::new(
+            "MAGPIE_MODEL_UNAVAILABLE",
+            "Magpie 中没有指定模型或原生接口不匹配",
+        ));
+    }
+    Ok(())
 }

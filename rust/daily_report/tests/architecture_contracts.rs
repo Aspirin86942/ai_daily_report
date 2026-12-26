@@ -491,6 +491,14 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    for marker in ["127.0.0.1:3425", "codex/", "bochu/deepseek"] {
+        assert_owners(marker, report, &["config/*"], |tokens| {
+            tokens
+                .strings
+                .iter()
+                .any(|literal| literal.contains(marker))
+        });
+    }
     assert_owners(
         "interrupted call transition",
         report,

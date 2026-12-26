@@ -2,7 +2,7 @@
 
 ## 当前产品与代码入口
 
-正式运行程序及本图的源码基准为 `ae2df722`，切换记录见[当前运行与验收状态](../current-state.md)。[性能与可靠性复核](performance-20261213.md)给出离线计时版的对照结果与正式版复验范围，[进度台账](deentropy-progress.md)列出各项决策。
+本轮从 `86acc72` 的源码和 Cargo 编译目标重新核对。实际部署需单独读回 Windows 任务及配置。[运行记录](../current-state.md)与[性能复核](performance-20261213.md)保留当时的验收范围。[进度台账](deentropy-progress.md)跟踪源码治理和待确认事项。
 
 用户通过 Windows 命令行或计划任务生成个人日报，在 Markdown 正文中查看事项、在独立附件中查看原文与范围。交互契约是 CLI 参数、退出码、JSON 与模板。本仓库的运行入口见 [main.rs](../../rust/daily_report/src/main.rs)，历史部署以[运行状态记录](../current-state.md)为准。
 
@@ -15,6 +15,8 @@ flowchart LR
     Worker --> Parsers
     Run --> Freeze["snapshots · 冻结输入与响应"]
     Run --> Model["model · 计划、外部请求、审计"]
+    Model --> Gateway["网关 · 带凭据的 Chat"]
+    Model --> Magpie["本机 Magpie · 模型目录与无凭据 Chat"]
     Run --> Reports["reports · 正文、附件、来源"]
     Run --> Publish["publish · 写入与修复"]
     Run --> Store["store · 报告数据库"]
@@ -22,8 +24,10 @@ flowchart LR
     Publish --> Store
     CLI --> Read["search / health / maintenance"]
     Read --> Store
+    Read --> SearchIndex["search · 派生全文索引"]
     CLI --> Ops["operations · 自检、任务定义与运行日志"]
     Ops --> Run
+    Ops --> Store
     Run --> Access["evidence · 来源权限"]
     Publish --> Access
     Access --> Config["config · 初始及当前配置"]
@@ -80,7 +84,7 @@ flowchart LR
 | 命令、显示与模板 | `cli.rs` 与 `main.rs` 负责参数、错误输出和退出码。`reports` 负责报告格式，`templates/` 负责版式。现役模板清单与历史模板字节独立校验 | `cli_runtime`、`templates`、`v2_frozen_replay` |
 | 日报与恢复 | `run_report` 和 `run_daily` 指向同一函数。`run/personal/input.rs` 识别冻结版本、核对入选材料。历史输入 v5、v6、v7 的配对见 [ADR-045](deentropy-adr.md) | `personal_scan`、`personal_pipeline`、`state_recovery` |
 | 外部模型与权限 | `model/plan.rs` 维护计划版本和容量。`model/runner.rs` 复用校验过的字节，`run/personal/transport.rs` 只接收匹配的材料。`evidence.rs` 复核访问权限，`store/calls.rs` 保存调用状态 | `personal_scan`、`detailed_personal_model`、`personal_model`、`maintenance` |
-| 配置与凭据 | `config/load.rs` 处理来源及覆盖顺序，`config/schema.rs` 定义类型，`config/validate.rs` 校验设置与恢复指纹。示例只表达可公开的配置。诊断输出验证凭据不会泄漏 | `config_defaults`、`cli_config`、`operations` |
+| 配置与凭据 | `config/load.rs` 处理来源及覆盖顺序，`config/schema.rs` 定义类型，`config/validate.rs` 校验设置、恢复指纹及模型路由。仅网关分支可携带密钥与代理。本机目录原生接口由配置推导，`model/transport.rs` 负责 HTTP 与响应限额 | `config_defaults`、`cli_config`、`operations`、`model::transport::tests` |
 | 文件发现与解析 | `rust/daily_parsers` 定义格式、页审计、执行通道和 PDF 帧。`rust/pdf_worker` 管理文档句柄。`scan/parse.rs` 汇总原后缀与实际 Office 格式的准入规则，执行、缓存和来源授权共用该规则 | `discovery`、`office`、`pdf_stdio`、`scan::tests`、`personal_scan` |
 | 调度、缓存与快照 | `scan/scheduler.rs` 负责当次预算。`scan/cache` 校验记录和引用，`scan/snapshot.rs` 复核顺序与预算。缓存记录可重建，已冻结的报告输入按原始字节恢复 | `scan::cache::tests`、`personal_cache` |
 | 报告库与发布 | `store` 在事务内持有运行、调用和正式版本指针。`publish.rs` 负责附件先行、正文替换、冲突保护和修复 | `publication`、`personal_retirement`、`v2_app_boundaries` |
@@ -105,6 +109,15 @@ flowchart LR
 | 历史归档与旧程序包 | 保留的版本拥有对应格式、工作进程和维护入口 | 查询与恢复按历史契约执行，临时扫描缓存的保留规则独立 |
 
 ### 如何复核当前依赖图
+
+2026-12-26 起点 `86acc72` 涵盖后续加入的云文件处理和 Magpie 目录检查。共 158 个节点、645 条目标内直接依赖、54 条跨目标显式引用，4 个入口均无环。明细以本节命令重新导出的 JSONL 为准。源码树不保存会随行号变化的图副本。
+
+| 编译入口 | 节点 | 目标内边 | 跨目标引用 |
+| --- | ---: | ---: | ---: |
+| `daily_parsers/src/lib.rs` | 41 | 118 | 0 |
+| `daily_report/src/lib.rs` | 95 | 491 | 27 |
+| `daily_report/src/main.rs` | 9 | 13 | 13 |
+| `pdf_worker/src/main.rs` | 13 | 23 | 14 |
 
 2026-12-13 按编译目标统计的结果如下。每对调用方与被引用节点只计一次，导出文件保留引用位置。跨目标引用包含同包程序引用自身库的 11 条和跨包的 43 条。
 

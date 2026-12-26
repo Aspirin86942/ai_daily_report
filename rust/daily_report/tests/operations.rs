@@ -3,7 +3,7 @@ mod worker_path;
 use ai_daily_report::{
     config::AppConfig,
     health,
-    model::transport::{HttpResponse, ModelTransport, TransportFailure},
+    model::transport::{HttpResponse, HttpTransport, ModelTransport, TransportFailure},
     operations,
     run::App,
 };
@@ -43,6 +43,88 @@ fn fixture() -> (tempfile::TempDir, AppConfig) {
     (dir, config)
 }
 struct Network(bool);
+
+#[test]
+fn invalid_magpie_route_after_loading_is_rejected_before_network_access() {
+    let (_dir, mut config) = fixture();
+    config.llm.local_magpie = true;
+    let app = App::open(config, now()).unwrap();
+    assert_eq!(
+        operations::doctor(&app, false, now()).unwrap_err().code,
+        "CONFIG_INVALID"
+    );
+    assert_eq!(
+        app.transport.prepare().unwrap_err().code,
+        "MODEL_TRANSPORT_INVALID"
+    );
+    assert!(matches!(
+        app.transport.send(b"{}", Duration::ZERO),
+        Err(TransportFailure::Configuration)
+    ));
+}
+
+#[test]
+fn gateway_authentication_precedes_proxy_setup_and_preserves_offline_diagnostics() {
+    let (dir, _) = fixture();
+    let mut config = AppConfig::load_with_env(dir.path(), None, &BTreeMap::new()).unwrap();
+    config.pdf_worker_path = worker_path::pdf_worker();
+    config.proxy_http = "http://[".into();
+    let app = App::open(config, now()).unwrap();
+    let diagnostic = operations::doctor(&app, false, now()).unwrap_err();
+    assert_eq!(diagnostic.code, "MODEL_CREDENTIAL_MISSING");
+    assert_eq!(diagnostic.message, "模型凭据尚未配置");
+    let send = app.transport.prepare().unwrap_err();
+    assert_eq!(send.code, diagnostic.code);
+    assert_eq!(send.message, "缺少模型服务凭据");
+}
+
+#[test]
+fn gateway_authorizes_only_the_post_and_bounds_response_bytes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    const MAX_HTTP_RESPONSE_BYTES: usize = 1_048_576;
+
+    let (_dir, mut config) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config.llm.base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let transport = HttpTransport::new(&config);
+    transport.prepare().unwrap();
+    let server = std::thread::spawn(move || {
+        for extra in 0..=1 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut headers = Vec::new();
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                headers.push(line);
+            }
+            assert_eq!(headers[0], "POST /v1/chat/completions HTTP/1.1");
+            assert!(headers
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Authorization: Bearer synthetic-key")));
+            let mut request = [0; 2];
+            reader.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"{}");
+            let size = MAX_HTTP_RESPONSE_BYTES + extra;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            socket.write_all(&vec![b'x'; size]).unwrap();
+        }
+    });
+    let send = || transport.send(b"{}", Duration::from_secs(10));
+    assert_eq!(send().unwrap().body.len(), MAX_HTTP_RESPONSE_BYTES);
+    assert!(matches!(send(), Err(TransportFailure::InvalidResponse)));
+    server.join().unwrap();
+}
 
 #[test]
 fn magpie_is_opt_in_local_only_and_never_inherits_provider_credentials() {

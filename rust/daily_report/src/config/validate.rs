@@ -1,4 +1,4 @@
-use super::schema::{invalid, valid_endpoint_url, AppConfig, Llm};
+use super::schema::{invalid, valid_endpoint_url, AppConfig, Llm, ModelRoute, MAGPIE_BASE_URL};
 use crate::{
     infra::json::fingerprint,
     types::{shanghai, DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE},
@@ -9,17 +9,41 @@ use daily_parsers::settings::ReportMode;
 use serde_json::{json, Value};
 
 impl Llm {
-    fn magpie_model(&self) -> bool {
-        match self.provider.as_str() {
-            "deepseek" => self.model_id.starts_with("bochu/deepseek"),
-            "openai" => self.model_id.strip_prefix("codex/").is_some_and(|id| {
-                id.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }),
-            _ => false,
+    fn api_base(&self) -> &str {
+        match self.base_url.trim() {
+            "" if self.provider == "deepseek" => "https://api.deepseek.com",
+            "" => "https://api.openai.com/v1",
+            url => url.trim_end_matches('/'),
         }
+    }
+
+    fn magpie_native_endpoint(&self) -> Result<Option<&'static str>, ReportError> {
+        let local = self.api_base() == MAGPIE_BASE_URL;
+        let codex = self.model_id.strip_prefix("codex/");
+        // 目录记录上游原生接口。两种本机模型都通过 Magpie 的 Chat 入口发送。
+        let native = match self.provider.as_str() {
+            "deepseek" if self.model_id.starts_with("bochu/deepseek") => {
+                Some("/v1/chat/completions")
+            }
+            "openai"
+                if codex.is_some_and(|id| {
+                    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                }) =>
+            {
+                Some("/v1/responses")
+            }
+            _ => None,
+        };
+        // 漏配开关或错配 Codex 名称时不能把网关凭据转给本机代理。
+        if self.local_magpie != (local && native.is_some())
+            || (local && codex.is_some() && !self.local_magpie)
+        {
+            return Err(invalid("llm.local_magpie"));
+        }
+        Ok(native.filter(|_| local))
     }
 
     pub(crate) fn verified_token_limits(&self) -> Result<(u64, u64), ReportError> {
@@ -34,6 +58,24 @@ impl Llm {
 }
 
 impl AppConfig {
+    // 离线检查借用配置，延迟建立的 HTTP 客户端独立持有启动时的路由。
+    pub(crate) fn model_route<'a, T: From<&'a str>>(
+        &'a self,
+    ) -> Result<ModelRoute<T>, ReportError> {
+        Ok(match self.llm.magpie_native_endpoint()? {
+            Some(native_endpoint) => ModelRoute::Magpie {
+                catalog_url: format!("{MAGPIE_BASE_URL}/models"),
+                model: self.llm.model_id.as_str().into(),
+                native_endpoint,
+            },
+            None => ModelRoute::Gateway {
+                api_key: self.api_key().into(),
+                http_proxy: self.proxy_http.as_str().into(),
+                https_proxy: self.proxy_https.as_str().into(),
+            },
+        })
+    }
+
     pub fn fingerprint(&self, recovery: bool) -> Result<String, ReportError> {
         fingerprint(&self.fingerprint_fields(recovery)?)
     }
@@ -101,14 +143,7 @@ impl AppConfig {
     }
 
     pub fn endpoint(&self) -> String {
-        let base = if !self.llm.base_url.trim().is_empty() {
-            self.llm.base_url.trim()
-        } else if self.llm.provider == "deepseek" {
-            "https://api.deepseek.com"
-        } else {
-            "https://api.openai.com/v1"
-        };
-        format!("{}/chat/completions", base.trim_end_matches('/'))
+        format!("{}/chat/completions", self.llm.api_base())
     }
 
     pub fn validate(&self) -> Result<(), ReportError> {
@@ -121,14 +156,7 @@ impl AppConfig {
         {
             return Err(invalid("llm.provider/model_id"));
         }
-        // 两个方向都校验，漏配开关时也不能把上游凭据发给本机代理。
-        let magpie_endpoint = self.endpoint() == "http://127.0.0.1:3425/v1/chat/completions";
-        let magpie_route = magpie_endpoint && llm.magpie_model();
-        if llm.local_magpie != magpie_route
-            || (magpie_endpoint && llm.model_id.starts_with("codex/") && !llm.local_magpie)
-        {
-            return Err(invalid("llm.local_magpie"));
-        }
+        llm.magpie_native_endpoint()?;
         if !(1..=3).contains(&llm.max_retries)
             || !(0.0..=2.0).contains(&llm.temperature)
             || llm.max_tokens == 0
