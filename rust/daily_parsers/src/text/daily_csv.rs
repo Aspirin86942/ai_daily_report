@@ -174,8 +174,8 @@ pub(super) fn audited_csv(
         builder.push(&meta, ContentUnitKind::Heading, vec![]);
     }
     let omitted = preview.write(&mut builder, &selection, include_meta);
-    let (content, audit, bounded) = builder.finish();
-    Ok((content, raw.truncated || omitted || bounded, None, audit))
+    let (content, audit, truncated) = builder.finish_with_omissions(raw.truncated || omitted);
+    Ok((content, truncated, None, audit))
 }
 
 // 记录中的字节范围只对应这份正文，选择与输出必须使用同一组记录。

@@ -183,6 +183,7 @@ pub(super) fn render_workbook(
     budget: &XlsxBudget,
     format: &str,
     directory: &str,
+    mut limited: bool,
 ) -> OfficeContent {
     let mut builder = AuditTextBuilder::new(budget.max_chars as u64, format);
     let mut title = format!("# {} preview", format.to_ascii_uppercase());
@@ -196,13 +197,11 @@ pub(super) fn render_workbook(
         budget.deadline - (wall_remaining / 4).min(std::time::Duration::from_millis(200));
     let prepare_until =
         select_until - (wall_remaining / 8).min(std::time::Duration::from_millis(100));
-    let mut limited = false;
     let prepared = prepare_sheets(sheets, &mut builder, prepare_until, &mut limited);
     let remaining = budget.max_chars.saturating_sub(title.chars().count());
     let choices = select_rows(&prepared, remaining, select_until, &mut limited);
     write_selected(&mut builder, choices, budget.deadline, &mut limited);
-    let (content, audit, truncated) = builder.finish();
-    (content, audit, truncated || limited)
+    builder.finish_with_omissions(limited)
 }
 
 type PreparedSheet = (String, Vec<XlsxRow>, Vec<(usize, String)>);

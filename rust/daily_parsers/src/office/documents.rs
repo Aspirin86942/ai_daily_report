@@ -84,7 +84,7 @@ fn parse_docx<R: Read + Seek>(
                     ContentUnitKind::Paragraph
                 };
                 for part in text.split("\n\n") {
-                    bounded |= !builder.push(part, kind, vec![range.clone()]);
+                    builder.push(part, kind, vec![range.clone()]);
                 }
             }
             BlockElement::Table(table) => {
@@ -157,13 +157,12 @@ fn parse_docx<R: Read + Seek>(
                     } else {
                         line
                     };
-                    bounded |= !builder.push(&line, kind, ranges);
+                    builder.push(&line, kind, ranges);
                 }
             }
         }
     }
-    let (content, audit, truncated) = builder.finish();
-    Ok((content, audit, bounded || truncated))
+    Ok(builder.finish_with_omissions(bounded))
 }
 
 fn parse_pptx<R: Read + Seek>(
@@ -220,7 +219,7 @@ fn parse_pptx<R: Read + Seek>(
             } else {
                 ContentUnitKind::Slide
             };
-            bounded |= !builder.push(part, kind, vec![range.clone()]);
+            builder.push(part, kind, vec![range.clone()]);
         }
         if charts::may_have_chart(&pptx.slides[index].shapes) {
             // A skipped broken slide in office_oxide must never shift chart attribution.
@@ -237,8 +236,7 @@ fn parse_pptx<R: Read + Seek>(
             bounded |= addition.unwrap_or(true);
         }
     }
-    let (content, audit, truncated) = builder.finish();
-    Ok((content, audit, bounded || truncated))
+    Ok(builder.finish_with_omissions(bounded))
 }
 
 pub(super) fn parse_legacy(
@@ -267,8 +265,11 @@ pub(super) fn parse_legacy(
                     Some("extracted_main_text".into()),
                 );
                 builder.read(range.clone());
-                bounded |= index >= limits.docx_max_paragraphs as usize
-                    || !builder.push(part, ContentUnitKind::Paragraph, vec![range]);
+                if index >= limits.docx_max_paragraphs as usize {
+                    bounded = true;
+                } else {
+                    builder.push(part, ContentUnitKind::Paragraph, vec![range]);
+                }
             }
             offset = end;
         }
@@ -285,12 +286,10 @@ pub(super) fn parse_legacy(
             }
             for run in &slide.text_runs {
                 if include_notes || run.text_type != office_oxide::ppt::TextType::Notes {
-                    bounded |=
-                        !builder.push(&run.text, ContentUnitKind::Slide, vec![range.clone()]);
+                    builder.push(&run.text, ContentUnitKind::Slide, vec![range.clone()]);
                 }
             }
         }
     }
-    let (content, audit, truncated) = builder.finish();
-    Ok((content, audit, bounded || truncated))
+    Ok(builder.finish_with_omissions(bounded))
 }

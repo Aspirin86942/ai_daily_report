@@ -372,6 +372,17 @@ fn explicit_file_size_page_selection_and_character_limits_are_enforced() {
         [(3, 4)]
     );
 
+    // 所选页可完整输出，其他页仍属未收录的正文。
+    let mut subset = valid.clone();
+    subset.parse.parser_limits = ParserLimits::Pdf {
+        max_pages: 1,
+        excerpt_max_chars: 25,
+        selected_pages: Some(vec![2]),
+    };
+    let parsed = worker.read(subset).extraction.unwrap().unwrap();
+    assert_eq!(parsed.content, "Unselected page evidence");
+    assert!(parsed.truncated);
+
     let mut invalid_page = valid.clone();
     let ParserLimits::Pdf { selected_pages, .. } = &mut invalid_page.parse.parser_limits else {
         unreachable!();

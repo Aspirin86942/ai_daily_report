@@ -1256,6 +1256,25 @@ fn write_two_sheets(file: &std::path::Path, sheets: [(&str, &str); 2]) {
 }
 
 #[test]
+fn sheet_omission_marks_the_result_even_when_every_rendered_row_fits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("small.xlsx");
+    let a = "<row><c><v>首表原文</v></c><c><v>1</v></c></row>";
+    let b = "<row><c><v>次表原文</v></c><c><v>2</v></c></row>";
+    write_two_sheets(&path, [("A", a), ("B", b)]);
+    let mut request = request_for(&path, source_version(&path), 1_000_000);
+    let all = parse(&request).unwrap();
+    all.validate().unwrap();
+    assert!(!all.truncated);
+    assert!(all.content.contains("首表原文") && all.content.contains("次表原文"));
+    request.parser_limits.excel_max_sheets = 1;
+    let first = parse(&request).unwrap();
+    first.validate().unwrap();
+    assert!(first.truncated);
+    assert!(first.content.contains("首表原文") && !first.content.contains("次表原文"));
+}
+
+#[test]
 fn workbook_signal_beats_ordinary_rows_in_either_sheet_order() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("signals.xlsx");

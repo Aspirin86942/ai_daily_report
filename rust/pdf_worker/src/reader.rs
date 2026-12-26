@@ -231,7 +231,7 @@ impl PdfReader {
             .check()
             .and(extracted)
             .map(|partial| {
-                let (content, audit, truncated) = builder.finish();
+                let (content, audit, truncated) = builder.finish_with_omissions(partial);
                 ParseResult {
                     file_path: request.parse.file_path.clone(),
                     file_type: request.parse.file_type.clone(),
@@ -239,7 +239,7 @@ impl PdfReader {
                     evidence_audit: Some(audit),
                     parser_backend: request.parse.backend,
                     worker_lane: request.parse.backend.lane(),
-                    truncated: truncated || partial,
+                    truncated,
                     duration_ms: started.elapsed().as_millis() as u64,
                     observed_source_version: request.parse.expected_source_version.clone(),
                 }

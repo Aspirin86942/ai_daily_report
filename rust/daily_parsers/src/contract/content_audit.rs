@@ -340,12 +340,18 @@ impl AuditTextBuilder {
         true
     }
 
-    pub fn finish(mut self) -> (String, ParsedContentAudit, bool) {
+    /// 仅反映写入内容与审计单元时触发的限制。
+    pub fn finish(self) -> (String, ParsedContentAudit, bool) {
+        self.finish_with_omissions(false)
+    }
+
+    /// 读取或选材已省略的部分与输出装不下的单元都会造成覆盖缺口，后续成功不能抵消。
+    pub fn finish_with_omissions(mut self, omitted: bool) -> (String, ParsedContentAudit, bool) {
         if self.audit.usable_chars == Some(0) {
             self.content.clear();
             self.audit.content_units = Some(Vec::new());
         }
-        (self.content, self.audit, self.truncated)
+        (self.content, self.audit, self.truncated || omitted)
     }
 }
 

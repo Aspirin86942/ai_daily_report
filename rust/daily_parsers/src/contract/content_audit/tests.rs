@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn final_truncation_keeps_independent_input_and_output_limits() {
+    for omitted in [false, true] {
+        for overflow in [false, true] {
+            let mut builder = AuditTextBuilder::new(1, "text");
+            assert!(builder.push("甲", ContentUnitKind::Text, vec![]));
+            if overflow {
+                assert!(!builder.push("乙", ContentUnitKind::Text, vec![]));
+            }
+            let (text, audit, truncated) = builder.finish_with_omissions(omitted);
+            assert_eq!(truncated, omitted || overflow);
+            assert_eq!(text, "甲");
+            assert_eq!(audit.usable_chars, Some(1));
+            audit.validate(&text).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_group_at_the_byte_limit_commits_all_units_or_none() {
     let mut builder = AuditTextBuilder::new(100, "xlsx");
     assert!(builder.push("123456789", ContentUnitKind::Text, vec![]));

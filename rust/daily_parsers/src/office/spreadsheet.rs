@@ -43,6 +43,5 @@ pub(super) fn render_selection(
             directory.push_str(&entry);
         }
     }
-    let (text, audit, limited) = render_workbook(sheets, budget, format, &directory);
-    (text, audit, limited || truncated)
+    render_workbook(sheets, budget, format, &directory, truncated)
 }

@@ -621,6 +621,6 @@ pub(super) fn audited_text(
             kept[i] = builder.push_exact(p.text, c.kind, p.ranges().collect());
         }
     }
-    let (text, audit, truncated) = builder.finish();
-    Ok((text, bounded || truncated, warning, audit))
+    let (text, audit, truncated) = builder.finish_with_omissions(bounded);
+    Ok((text, truncated, warning, audit))
 }
