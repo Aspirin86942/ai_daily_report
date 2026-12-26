@@ -1336,6 +1336,64 @@ fn permission_revoked_after_reservation_is_a_known_failure_and_can_resume() {
 }
 
 #[test]
+fn frozen_format_decides_whether_missing_summary_can_publish_evidence() {
+    struct MissingSummary {
+        timeout: bool,
+    }
+    impl ModelTransport for MissingSummary {
+        fn send(&self, _: &[u8], _: Duration) -> Result<HttpResponse, TransportFailure> {
+            if self.timeout {
+                Err(TransportFailure::Timeout)
+            } else {
+                Ok(model_response(vec![]))
+            }
+        }
+    }
+    for version in [6, 7] {
+        for timeout in [false, true] {
+            let mut f = Fixture::new();
+            f.file(
+                "source.md",
+                "已登记金额 120 元。",
+                utc_window(f.day).unwrap().0,
+            );
+            f.app.transport = Box::new(MissingSummary { timeout });
+            let request = f.request();
+            let id = request.context.run_id.clone();
+            if version == 6 {
+                f.freeze_detailed(request.context.clone());
+            }
+            let result = run_daily(request, &f.app);
+            let current = f.app.store.current(&f.day.to_string()).unwrap();
+            assert_eq!(f.app.store.calls(&id).unwrap().len(), 1);
+            let code = if timeout {
+                "MODEL_TIMEOUT"
+            } else {
+                "PERSONAL_SUMMARY_UNAVAILABLE"
+            };
+            if version == 7 {
+                assert_eq!(result.unwrap_err().code, code);
+                assert!(current.is_none());
+                let failed = f.app.store.get(&id).unwrap();
+                assert!(failed.snapshot_path.is_some() && failed.report_json.is_none());
+                continue;
+            }
+            let outcome = result.unwrap();
+            assert_eq!(outcome.quality, "partial");
+            let report: PersonalReport =
+                serde_json::from_str(&current.unwrap().report_json.unwrap()).unwrap();
+            assert!(report.items.is_empty());
+            assert!(report.gaps.iter().any(|gap| gap.code == code));
+            assert!(report
+                .evidence_attachment
+                .unwrap()
+                .markdown
+                .contains("已登记金额 120 元。"));
+        }
+    }
+}
+
+#[test]
 fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns() {
     struct ChangePermission {
         config: std::path::PathBuf,

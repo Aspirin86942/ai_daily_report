@@ -247,8 +247,6 @@ fn finish_frozen(
     let (run, mut input, attachment) = FrozenPersonalInput::load(app, id, snapshots, just_saved)?
         .into_report_input(app, snapshots, deadline)?;
     let format = input.format()?;
-    let bounded = format == InputFormat::BoundedV7;
-    let root_alias = &app.config.report.root_alias;
     let generated = if let Some(plan) = &input.plan {
         let transport = PersonalTransport {
             app,
@@ -268,26 +266,11 @@ fn finish_frozen(
             started,
             deadline,
         };
-        Some(match generate(&runner, plan) {
-            Err(error) if bounded => return Err(error),
-            Ok(output) if bounded && output.items.is_empty() => {
-                return Err(ReportError::new(
-                    "PERSONAL_SUMMARY_UNAVAILABLE",
-                    "模型未形成有效事项总结",
-                ))
-            }
-            result => result,
-        })
+        Some(generate(&runner, plan))
     } else {
         None
     };
-    // v7 已冻结独立附件，后续渲染无需再访问选材。历史版本仍使用原输入回放。
-    let mut report = if attachment.is_some() {
-        let selection = std::mem::take(&mut input.selection);
-        input.build_report(root_alias, selection, generated)
-    } else {
-        input.report(root_alias, generated)
-    };
+    let mut report = input.report_for_run(&app.config.report.root_alias, generated)?;
     if report.items.is_empty() {
         if let Some(current) = app
             .store
@@ -309,7 +292,7 @@ fn finish_frozen(
     if format != InputFormat::LegacyV5 {
         let denied = denied_sources(Some(&app.config), report.sources.iter())?;
         if !denied.is_empty() {
-            if bounded
+            if format == InputFormat::BoundedV7
                 || report
                     .items
                     .iter()
@@ -340,11 +323,7 @@ fn finish_frozen(
     let quality = report.quality.clone();
     let now = Utc::now();
     let (output_path, action, markdown) = if run.run_kind == "preview" {
-        let preview = if bounded {
-            report.render_bounded_output(&input.template, true, input.body_limit()?)?
-        } else {
-            report.render_preview(&input.template)?
-        };
+        let preview = input.render_preview(&report)?;
         app.store
             .finish_preview(id, &serde_json::to_value(&report)?, &markdown, now)?;
         (None, "preview", preview)

@@ -172,16 +172,38 @@ impl PersonalInput {
     pub fn report(
         &self,
         root_alias: &str,
-        generated: Option<Result<crate::model::personal::PersonalOutput, ReportError>>,
+        generated: Option<Result<model::PersonalOutput, ReportError>>,
     ) -> PersonalReport {
         self.build_report(root_alias, self.selection.clone(), generated)
     }
 
-    pub(super) fn build_report(
+    /// 发布流程只组装一次。v7 移交选材后必须把已冻结的附件传给 render_with_attachment。
+    pub(super) fn report_for_run(
+        &mut self,
+        root_alias: &str,
+        generated: Option<Result<model::PersonalOutput, ReportError>>,
+    ) -> Result<PersonalReport, ReportError> {
+        let generated = match (self.format()?, generated) {
+            // v5 渲染还要读原选材计算优先级。v6 由报告生成附件，v7 已提前冻结附件。
+            (InputFormat::LegacyV5, result) => return Ok(self.report(root_alias, result)),
+            (InputFormat::BoundedV7, Some(Err(error))) => return Err(error),
+            (InputFormat::BoundedV7, Some(Ok(output))) if output.items.is_empty() => {
+                return Err(ReportError::new(
+                    "PERSONAL_SUMMARY_UNAVAILABLE",
+                    "模型未形成有效事项总结",
+                ))
+            }
+            (InputFormat::DetailedV6 | InputFormat::BoundedV7, result) => result,
+        };
+        let selection = std::mem::take(&mut self.selection);
+        Ok(self.build_report(root_alias, selection, generated))
+    }
+
+    fn build_report(
         &self,
         root_alias: &str,
         selection: Selection,
-        generated: Option<Result<crate::model::personal::PersonalOutput, ReportError>>,
+        generated: Option<Result<model::PersonalOutput, ReportError>>,
     ) -> PersonalReport {
         let mut report = PersonalReport::from_owned_selection(&self.context, root_alias, selection);
         let format = self.format().ok();
@@ -276,7 +298,18 @@ impl PersonalInput {
         }
     }
 
-    pub(super) fn body_limit(&self) -> Result<usize, ReportError> {
+    pub(super) fn render_preview(&self, report: &PersonalReport) -> Result<String, ReportError> {
+        match self.format()? {
+            InputFormat::BoundedV7 => {
+                report.render_bounded_output(&self.template, true, self.body_limit()?)
+            }
+            InputFormat::LegacyV5 | InputFormat::DetailedV6 => {
+                report.render_preview(&self.template)
+            }
+        }
+    }
+
+    fn body_limit(&self) -> Result<usize, ReportError> {
         self.prompts
             .as_ref()
             .and_then(PersonalPrompts::body_limit)
@@ -544,6 +577,32 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn historical_run_reuses_owned_materials_only_when_rendering_no_longer_needs_them() {
+        for version in [5, 6] {
+            let mut input: PersonalInput = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/retired/input-v5.json"
+            ))
+            .unwrap();
+            if version == 6 {
+                input.version = 6;
+                input.template = crate::reports::personal::DETAILED_SCAN_TEMPLATE.to_owned();
+                input.plan = None;
+            }
+            let mut replay = input.report("work", None);
+            let original_body = input.render_output(&mut replay).unwrap();
+            let original_preview = replay.render_preview(&input.template).unwrap();
+            assert!(!input.selection.materials.is_empty());
+
+            let mut report = input.report_for_run("work", None).unwrap();
+            assert_eq!(input.selection.materials.is_empty(), version == 6);
+            let body = input.render_output(&mut report).unwrap();
+            assert_eq!(body, original_body);
+            assert_eq!(input.render_preview(&report).unwrap(), original_preview);
+            assert_eq!(json!(report), json!(replay));
+        }
+    }
 
     #[test]
     fn bounded_body_limit_is_frozen_and_legacy_prompt_bytes_are_unchanged() {
