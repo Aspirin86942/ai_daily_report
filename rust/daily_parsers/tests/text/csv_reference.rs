@@ -1,6 +1,6 @@
 use daily_parsers::contract::{ContentUnitKind, SourceRangeUnit};
 use daily_parsers::settings::{default_csv_encodings, TextParseProfile};
-use daily_parsers::text::parse_light_text;
+use daily_parsers::text::{parse_light_text, LightTextError};
 use std::fs;
 
 fn profile(max_chars: u64) -> TextParseProfile {
@@ -98,4 +98,38 @@ fn daily_csv_matches_rust_csv_values_record_positions_and_order() {
         );
     }
     assert_eq!(units.last().unwrap().kind, ContentUnitKind::Total);
+}
+
+#[test]
+fn utf8_and_gb18030_csv_keep_exact_preview_bytes_and_source_offsets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("encoded.csv");
+    let utf8 = "项目,状态\r\n日报,通过\r\n".as_bytes();
+    let gb18030 =
+        b"\xcf\xee\xc4\xbf,\xd7\xb4\xcc\xac\r\n\xc8\xd5\xb1\xa8,\xcd\xa8\xb9\xfd\r\n".as_slice();
+    let expected = "CSV preview\nexcerpt_source: head\ntruncated: false\nheader: 项目 | 状态\nrow 1: 日报 | 通过";
+    for (encoding, bytes) in [("utf-8", utf8), ("gb18030", gb18030)] {
+        fs::write(&path, bytes).unwrap();
+        if encoding == "gb18030" {
+            assert_eq!(
+                parse_light_text(&path, ".csv", &profile(4096), 4096),
+                Err(LightTextError::DecodeFailed)
+            );
+        }
+        let parsed =
+            parse_light_text(&path, ".csv", &super::gb18030_profile(4096, 4096), 4096).unwrap();
+        assert_eq!(parsed.content.as_bytes(), expected.as_bytes());
+        assert_eq!(parsed.evidence_audit.encoding.as_deref(), Some(encoding));
+        assert!(parsed
+            .evidence_audit
+            .read_ranges
+            .unwrap()
+            .iter()
+            .any(|range| {
+                range.unit == SourceRangeUnit::Byte
+                    && range.start == 0
+                    && range.end == bytes.len() as u64
+            }));
+        assert!(!parsed.truncated);
+    }
 }
