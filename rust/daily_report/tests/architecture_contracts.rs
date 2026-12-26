@@ -491,6 +491,17 @@ fn daily_entry_points_share_one_function_item() {
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
+    assert_owners(
+        "CLI and scheduled error fields",
+        report,
+        &["lib.rs"],
+        |tokens| {
+            tokens
+                .object_keys
+                .iter()
+                .any(|keys| keys.contains("retryable") && keys.contains("error_code"))
+        },
+    );
     for policy in [
         "local_only",
         "on_demand",

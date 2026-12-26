@@ -21,7 +21,7 @@ fn scheduled_results_keep_execution_material_and_publication_separate() {
     let cases = [
         (
             "health",
-            json!({"status":"warning","checks":[]}),
+            json!({"status":"warning","checks":[{"level":"ok","code":"HEALTHY"},{"level":"warning","code":"HISTORICAL_REPORT_ATTENTION"}]}),
             "warning",
             "succeeded",
             "unknown",
@@ -55,21 +55,8 @@ fn scheduled_results_keep_execution_material_and_publication_separate() {
         )
         .unwrap();
     }
-    let mut events = vec![];
-    for entry in fs::read_dir(config.paths.log_dir.join("personal")).unwrap() {
-        if entry
-            .as_ref()
-            .unwrap()
-            .path()
-            .extension()
-            .is_none_or(|e| e != "jsonl")
-        {
-            continue;
-        }
-        for line in fs::read_to_string(entry.unwrap().path()).unwrap().lines() {
-            events.push(serde_json::from_str::<Value>(line).unwrap());
-        }
-    }
+    let events = log_events(&config.paths.log_dir.join("personal"));
+    assert_eq!(events.len(), cases.len());
     for (event, (_, _, status, execution, materials, publication)) in events.iter().zip(cases) {
         assert_eq!(event["status"], status);
         assert_eq!(event["execution_status"], execution);
@@ -80,6 +67,54 @@ fn scheduled_results_keep_execution_material_and_publication_separate() {
         .iter()
         .all(|event| event.get("queued").is_none() && event.get("pending_changes").is_none()));
     assert_eq!(events[1]["reason_codes"], json!(["MODEL_INPUT_BOUNDED"]));
+    assert_eq!(
+        events[0]["reason_codes"],
+        json!(["HISTORICAL_REPORT_ATTENTION"])
+    );
+    assert_eq!(events[2]["reason"], "already_running");
+    assert_eq!(events[2]["model_calls"], 0);
+    assert_eq!(events[2]["target_date"], "2026-10-18");
+}
+
+fn log_events(root: &std::path::Path) -> Vec<Value> {
+    let mut files: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    let mut events = vec![];
+    for file in files {
+        for line in fs::read_to_string(file).unwrap().lines() {
+            events.push(serde_json::from_str(line).unwrap());
+        }
+    }
+    events
+}
+
+#[test]
+fn scheduled_failures_preserve_retry_and_missing_phase_without_creating_a_database() {
+    use ai_daily_report::{config::ReportProfile, ReportError};
+    let (_dir, mut config) = fixture();
+    for (profile, folder, length) in [
+        (ReportProfile::Personal, "personal", 512),
+        (ReportProfile::Evidence, "", 513),
+    ] {
+        config.report.profile = profile;
+        let failed = Err(ReportError::new("MODEL_TIMEOUT", "𠮷".repeat(513)));
+        operations::append_scheduled_log(&config, "daily", 9, Some("absent"), None, &failed)
+            .unwrap();
+        let events = log_events(&config.paths.log_dir.join(folder));
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["phase"], "unknown");
+        assert_eq!(event["publication_status"], "unknown");
+        assert_eq!(event["reason_codes"], json!(["MODEL_TIMEOUT"]));
+        assert_eq!(event["error_code"], "MODEL_TIMEOUT");
+        assert_eq!(event["message"], "𠮷".repeat(length));
+        assert_eq!(event["retryable"], true);
+        assert!(!config.reports_db_path().exists());
+    }
 }
 
 #[test]

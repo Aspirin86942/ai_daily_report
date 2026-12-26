@@ -10,21 +10,17 @@ use ai_daily_report::{
 };
 use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{path::Path, time::Instant};
 
 const SCHEDULED_LOG_FAILURE_EXIT_CODE: i32 = 3;
-
-fn error_json(error: &ReportError) -> Value {
-    json!({"error_code": error.code, "message": error.message, "retryable": error.retryable()})
-}
 
 fn scheduled_exit(
     status: Result<i32, ReportError>,
     log: Result<(), ReportError>,
 ) -> Result<i32, ReportError> {
     if let Err(error) = log {
-        let mut body = error_json(&error);
+        let mut body = error.as_json();
         body["phase"] = json!("scheduled_log");
         eprintln!("{body}");
         return status.map(|_| SCHEDULED_LOG_FAILURE_EXIT_CODE);
@@ -70,7 +66,7 @@ fn main() {
         return;
     };
     let code = execute(command, args.config_dir.as_deref(), started).unwrap_or_else(|error| {
-        eprintln!("{}", error_json(&error));
+        eprintln!("{}", error.as_json());
         1
     });
     if code != 0 {
@@ -224,7 +220,7 @@ fn execute_daily(
     let status = match result {
         Ok(mut value) => {
             if let (Some(map), Err(error)) = (value.as_object_mut(), &log) {
-                map.insert("scheduled_log_error".into(), error_json(error));
+                map.insert("scheduled_log_error".into(), error.as_json());
             }
             print_json(&value)?;
             Ok(0)

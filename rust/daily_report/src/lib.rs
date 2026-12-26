@@ -30,6 +30,15 @@ pub struct ReportError {
 }
 
 impl ReportError {
+    /// 命令行与调度日志共享的错误字段，调用方只补充自己的执行上下文。
+    pub fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error_code": self.code,
+            "message": self.message,
+            "retryable": self.retryable(),
+        })
+    }
+
     pub fn retryable(&self) -> bool {
         matches!(
             self.code,

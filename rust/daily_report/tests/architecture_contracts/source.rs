@@ -331,6 +331,7 @@ fn unraw(name: &str) -> &str {
 #[derive(Default)]
 pub(super) struct ProductionTokens {
     pub(super) strings: BTreeSet<String>,
+    pub(super) object_keys: Vec<BTreeSet<String>>,
     pub(super) associated_paths: BTreeSet<String>,
     pub(super) embeddings: Vec<String>,
 }
@@ -352,12 +353,18 @@ impl ProductionTokens {
 
     fn collect(&mut self, stream: TokenStream) {
         let tokens: Vec<_> = stream.into_iter().collect();
+        // 只把同一层的 "key": 视作一组，避免将嵌套对象或字段读取误判成重复定义。
+        let mut keys = BTreeSet::new();
         for (index, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Literal(literal) => {
                     if let Ok(literal) =
                         syn::parse2::<syn::LitStr>(TokenTree::Literal(literal.clone()).into())
                     {
+                        if matches!(tokens.get(index + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                        {
+                            keys.insert(literal.value());
+                        }
                         self.strings.insert(literal.value());
                     }
                 }
@@ -385,6 +392,9 @@ impl ProductionTokens {
                 },
                 _ => {}
             }
+        }
+        if !keys.is_empty() {
+            self.object_keys.push(keys);
         }
     }
 }

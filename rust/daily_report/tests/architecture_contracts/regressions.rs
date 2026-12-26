@@ -732,6 +732,26 @@ fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
 }
 
 #[test]
+fn object_keys_do_not_mix_readers_or_nested_values() {
+    let facts = super::source::ProductionTokens::parse(
+        r#"
+        let _ = value["retryable"];
+        let _ = json!({"error_code": "code", "sub": {"retryable": true}});
+        let _ = json!({"retryable": false, "error_code": code});
+    "#,
+    );
+    assert_eq!(facts.object_keys.len(), 3);
+    assert_eq!(
+        facts
+            .object_keys
+            .iter()
+            .filter(|keys| keys.contains("error_code") && keys.contains("retryable"))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn ownership_checks_read_rust_tokens_and_template_macro_arguments() {
     let facts = super::source::ProductionTokens::parse(
         r##"

@@ -123,6 +123,12 @@ fn scheduled_log_write_failure_exits_3_for_health_and_completed_daily_but_preser
     assert!(daily_json["scheduled_log_error"]["error_code"].is_string());
     let daily_log_err: Value = serde_json::from_slice(&daily_ok.stderr).unwrap();
     assert_eq!(daily_log_err["phase"], "scheduled_log");
+    let mut expected = daily_json["scheduled_log_error"].clone();
+    assert_eq!(expected.as_object().unwrap().len(), 3);
+    assert!(expected["message"].is_string());
+    assert!(expected["retryable"].is_boolean());
+    expected["phase"] = "scheduled_log".into();
+    assert_eq!(daily_log_err, expected);
 
     // 3) daily --scheduled fails cleanly in business execution: preserves exit code 1 & original error code.
     fs::remove_dir_all(dir.path().join("data")).unwrap();

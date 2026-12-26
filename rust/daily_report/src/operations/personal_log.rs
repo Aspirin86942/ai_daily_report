@@ -3,7 +3,7 @@ use crate::{
     infra::{fs::reject_redirects, locking::ReportLock},
     ReportError,
 };
-use chrono::{DateTime, Utc};
+use chrono::NaiveDate;
 use serde_json::Value;
 use std::{
     fs,
@@ -13,6 +13,12 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+const PREFIX: &str = "scheduled-";
+const SUFFIX: &str = ".jsonl";
+
+pub(super) fn file_name(day: NaiveDate) -> String {
+    format!("{PREFIX}{day}{SUFFIX}")
+}
 
 fn check_deadline(deadline: Instant) -> Result<(), ReportError> {
     if Instant::now() >= deadline {
@@ -23,8 +29,8 @@ fn check_deadline(deadline: Instant) -> Result<(), ReportError> {
 
 pub(super) fn append(
     log_dir: &Path,
+    local_day: NaiveDate,
     mut event: Value,
-    now: DateTime<Utc>,
 ) -> Result<(), ReportError> {
     let root = log_dir.join("personal");
     reject_redirects(&root, "LOG_PATH_REDIRECTED")?;
@@ -40,14 +46,7 @@ pub(super) fn append(
             "运行日志条目超过 4 KiB",
         ));
     }
-    let cutoff = (now.with_timezone(&crate::types::shanghai()).date_naive()
-        - chrono::Duration::days(30))
-    .to_string();
-    let current = format!(
-        "scheduled-{}.jsonl",
-        now.with_timezone(&crate::types::shanghai())
-            .format("%Y-%m-%d")
-    );
+    let cutoff = (local_day - chrono::Duration::days(30)).to_string();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut files = Vec::new();
     let mut total = 0u64;
@@ -56,12 +55,12 @@ pub(super) fn append(
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(day) = name
-            .strip_prefix("scheduled-")
-            .and_then(|s| s.strip_suffix(".jsonl"))
+            .strip_prefix(PREFIX)
+            .and_then(|s| s.strip_suffix(SUFFIX))
         else {
             continue;
         };
-        if chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
+        if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
             continue;
         }
         reject_redirects(&entry.path(), "LOG_PATH_REDIRECTED")?;
@@ -85,7 +84,7 @@ pub(super) fn append(
         fs::remove_file(path)?;
         total = total.saturating_sub(size);
     }
-    let path = root.join(current);
+    let path = root.join(file_name(local_day));
     reject_redirects(&path, "LOG_PATH_REDIRECTED")?;
     let mut file = fs::OpenOptions::new()
         .create(true)
