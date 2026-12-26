@@ -7,7 +7,7 @@ pub use self::run_report as run_daily;
 use super::app::{path_text, repair_record, repair_run, App};
 use crate::{
     config::Recovery,
-    evidence::{denied_sources, permission_denied},
+    evidence::{enforce_detailed_permissions, require_permission},
     infra::{fs::optional_file_sha256, json::read_frozen_report_json, locking::ReportLock},
     model::{generate, ModelRunner},
     processing_cache::check_deadline,
@@ -289,33 +289,11 @@ fn finish_frozen(
             }
         }
     }
-    if format != InputFormat::LegacyV5 {
-        let denied = denied_sources(Some(&app.config), report.sources.iter())?;
-        if !denied.is_empty() {
-            if format == InputFormat::BoundedV7
-                || report
-                    .items
-                    .iter()
-                    .flat_map(|item| &item.source_ids)
-                    .any(|id| denied.contains(id))
-            {
-                return Err(permission_denied());
-            }
-            report
-                .sources
-                .retain(|source| !denied.contains(&source.source_id));
-            report.evidence.retain(|id, _| !denied.contains(id));
-            report.quality = "partial".into();
-            report.gaps.push(CoverageGap::new(
-                "PUBLISH_PERMISSION_CHANGED",
-                "publish",
-                None,
-                &format!(
-                    "{} 个补充材料块的使用权限已变更，发布时已省略。",
-                    denied.len()
-                ),
-            ));
-        }
+    match format {
+        InputFormat::LegacyV5 => {}
+        InputFormat::DetailedV6 => enforce_detailed_permissions(&app.config, &mut report)?,
+        // v7 的附件已在模型请求前冻结，撤权后不能通过删减补充证据继续发布。
+        InputFormat::BoundedV7 => require_permission(Some(&app.config), report.sources.iter())?,
     }
     let markdown = input.render_with_attachment(&mut report, attachment)?;
     check_deadline(started + Recovery::PERSONAL_APP_BUDGET)?;

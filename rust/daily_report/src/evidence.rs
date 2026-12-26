@@ -1,6 +1,13 @@
 //! Evidence identities and sending permissions shared by personal reporting.
 pub use crate::reports::data::EvidenceRef;
-use crate::{config::AppConfig, reports::data::ReportSource, ReportError};
+use crate::{
+    config::AppConfig,
+    reports::{
+        data::{CoverageGap, ReportSource},
+        personal::PersonalReport,
+    },
+    ReportError,
+};
 use daily_parsers::{
     contract::{ParserBackend, WorkerLane},
     discovery::{lower_extension, ArchivedPathFilter},
@@ -118,7 +125,7 @@ impl<'a> EvidencePermissions<'a> {
     }
 }
 
-pub(crate) fn permission_denied() -> ReportError {
+fn permission_denied() -> ReportError {
     ReportError::new("ARCHIVE_MODEL_PERMISSION_DENIED", "来源当前未获使用许可")
 }
 
@@ -133,7 +140,41 @@ pub(crate) fn require_permission<'a>(
     }
 }
 
-pub(crate) fn denied_sources<'a>(
+/// 仅用于仍可重建附件的历史详版输入。先检查全部引用，再成对移除已撤权的补充材料。
+pub(crate) fn enforce_detailed_permissions(
+    config: &AppConfig,
+    report: &mut PersonalReport,
+) -> Result<(), ReportError> {
+    let denied = denied_sources(Some(config), report.sources.iter())?;
+    if denied.is_empty() {
+        return Ok(());
+    }
+    if report
+        .items
+        .iter()
+        .flat_map(|item| &item.source_ids)
+        .any(|id| denied.contains(id))
+    {
+        return Err(permission_denied());
+    }
+    report
+        .sources
+        .retain(|source| !denied.contains(&source.source_id));
+    report.evidence.retain(|id, _| !denied.contains(id));
+    report.quality = "partial".into();
+    report.gaps.push(CoverageGap::new(
+        "PUBLISH_PERMISSION_CHANGED",
+        "publish",
+        None,
+        &format!(
+            "{} 个补充材料块的使用权限已变更，发布时已省略。",
+            denied.len()
+        ),
+    ));
+    Ok(())
+}
+
+fn denied_sources<'a>(
     config: Option<&AppConfig>,
     sources: impl Iterator<Item = &'a ReportSource>,
 ) -> Result<BTreeSet<String>, ReportError> {

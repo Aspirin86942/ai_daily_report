@@ -1420,11 +1420,13 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
             ]))
         }
     }
-    for (version, exclude) in [
-        (6, "cited.md"),
-        (6, "supplement.md"),
-        (7, "cited.md"),
-        (7, "supplement.md"),
+    for (version, exclude, preview) in [
+        (6, "cited.md", false),
+        (6, "supplement.md", false),
+        (7, "cited.md", false),
+        (7, "supplement.md", false),
+        (7, "cited.md", true),
+        (7, "supplement.md", true),
     ] {
         let mut f = Fixture::new();
         let start = utc_window(f.day).unwrap().0;
@@ -1436,7 +1438,9 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
             config: settings_path.clone(),
             exclude,
         });
-        let request = f.request();
+        let mut request = f.request();
+        request.save = !preview;
+        request.scheduled = !preview;
         let id = request.context.run_id.clone();
         let date = f.day.to_string();
         if version == 6 {
@@ -1452,6 +1456,8 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
             let report: PersonalReport =
                 serde_json::from_str(current.report_json.as_deref().unwrap()).unwrap();
             assert_eq!(report.sources.len(), 1);
+            assert_eq!(report.evidence.len(), 1);
+            assert!(report.evidence.contains_key(&report.sources[0].source_id));
             assert_eq!(report.sources[0].relative_path.as_deref(), Some("cited.md"));
             assert!(report
                 .gaps
@@ -1473,6 +1479,10 @@ fn publication_rechecks_cited_and_supplemental_materials_after_the_model_returns
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["status"], "succeeded");
 
+        if preview {
+            assert_eq!(failed.run_kind, "preview");
+            continue;
+        }
         fs::write(settings_path, original).unwrap();
         f.app.transport = Box::new(Interrupted);
         let outcome = run_daily(f.request(), &f.app).unwrap();
