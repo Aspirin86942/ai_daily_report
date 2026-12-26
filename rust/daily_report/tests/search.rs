@@ -2795,6 +2795,91 @@ fn published_captions_keep_both_generations_of_reference_locations() {
 }
 
 #[test]
+fn repeated_quotes_use_their_own_ordinal_and_both_require_an_exact_match() {
+    use ai_daily_report::{reports::personal::EvidenceAttachment, snapshots::digest};
+    let fixture = Fixture::new();
+    let query = "重复核对样本";
+    let (mut report, first) = attachment_report(&format!("{query}\n\n{query}"));
+    report.schema_version = 6;
+    let refs = report.evidence.values_mut().next().unwrap();
+    let original = &mut refs[0];
+    original.quote = query.into();
+    original.quote_sha256 = digest(query.as_bytes());
+    original.unit_sha256.clone_from(&original.quote_sha256);
+    original.input_end = query.chars().count();
+    let mut repeated = original.clone();
+    repeated.input_start = original.input_end + 2;
+    repeated.input_end += repeated.input_start;
+    repeated.ranges[0].start = 30;
+    repeated.ranges[0].end = 32;
+    let second = repeated.ranges[0].clone();
+    refs.push(repeated);
+
+    for shown in [
+        query.to_string(),
+        format!("{query} "),
+        format!("{query}\n其它内容"),
+    ] {
+        // A missing context and a third reference cannot borrow the second quote's ordinal.
+        let markdown = format!(
+            "<a id=\"s001\"></a>\n变更前\n<a id=\"s001-p1\"></a>\n<pre><code>{shown}</code></pre>\n\
+             表头、标题或单位\n[查看相同原文](#s001-p1)\n\
+             变更后\n[查看相同原文](#s001-p1)\n\
+             本次读取\n[查看相同原文](#s001-p1)\n"
+        );
+        report.evidence_attachment = Some(EvidenceAttachment {
+            sha256: digest(markdown.as_bytes()),
+            markdown,
+        });
+        report.validate().unwrap();
+        fixture.put("daily", &report.date, json!(report));
+        let hits = fixture.execute(&arguments(query));
+        let mut locations: Vec<_> = hits["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| &hit["location"])
+            .collect();
+        locations.sort_by_key(|loc| loc["line_start"].as_u64());
+        assert_eq!(locations.len(), if shown == query { 2 } else { 1 });
+        assert_eq!(locations[0]["anchor"], "s001-p1");
+        if shown == query {
+            assert_eq!(locations[0]["source_ranges"], json!([first]));
+            assert_eq!(locations[1]["source_ranges"], json!([second]));
+            assert_eq!(locations[1]["line_start"], 7);
+            assert!(locations[1]["original_link"]
+                .as_str()
+                .unwrap()
+                .ends_with("#s001-p1"));
+        } else {
+            assert!(locations[0]["source_ranges"].is_null());
+        }
+    }
+}
+
+#[test]
+fn legacy_attachment_still_requires_both_unit_and_quote_fingerprint() {
+    use ai_daily_report::{reports::personal::SCAN_TEMPLATE, snapshots::digest};
+    let fixture = Fixture::new();
+    let quote = "旧版单元摘要";
+    let (mut report, _) = attachment_report(quote);
+    let original = report.render_attachment(SCAN_TEMPLATE).unwrap().unwrap();
+    for marker in ["sample-12".into(), digest(quote.as_bytes())] {
+        let mut changed = original.clone();
+        assert!(changed.markdown.contains(&marker));
+        changed.markdown = changed.markdown.replace(&marker, "错位");
+        changed.sha256 = digest(changed.markdown.as_bytes());
+        report.evidence_attachment = Some(changed);
+        fixture.put("daily", &report.date, json!(report));
+        let hits = fixture.execute(&arguments(quote));
+        assert_eq!(hits["total"], 1);
+        let loc = &hits["results"][0]["location"];
+        assert!(loc["source_ranges"].is_null());
+        assert!(loc["range"].as_str().unwrap().contains("汇总"));
+    }
+}
+
+#[test]
 fn user_caption_and_code_like_lines_in_the_note_keep_the_user_source() {
     use ai_daily_report::reports::{data::ReportSource, personal::DETAILED_SCAN_TEMPLATE};
     let fixture = Fixture::new();

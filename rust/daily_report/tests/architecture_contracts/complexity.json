@@ -21,7 +21,7 @@
   "daily_report/src/lib.rs::reports": {"statements":624,"branches":398,"nesting":4},
   "daily_report/src/lib.rs::run": {"statements":517,"branches":353,"nesting":3},
   "daily_report/src/lib.rs::scan": {"statements":1823,"branches":1000,"nesting":5},
-  "daily_report/src/lib.rs::search": {"statements":780,"branches":510,"nesting":5},
+  "daily_report/src/lib.rs::search": {"statements":776,"branches":506,"nesting":4},
   "daily_report/src/lib.rs::snapshots": {"statements":110,"branches":72,"nesting":2},
   "daily_report/src/lib.rs::store": {"statements":672,"branches":553,"nesting":4},
   "daily_report/src/lib.rs::types": {"statements":49,"branches":34,"nesting":2},

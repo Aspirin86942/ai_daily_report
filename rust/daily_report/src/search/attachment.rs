@@ -1,11 +1,13 @@
 use super::{terms, types::Fragment};
-use crate::reports::data::ReportSource;
+use crate::reports::data::{EvidenceRef, ReportSource};
 use crate::reports::personal::material::{original_link, Caption, CaptionKind};
 use crate::reports::personal::{material, source_label, PersonalReport};
 use daily_parsers::contract::SourceRange;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+const LEGACY_VERSION_PREFIX: &str = "文件版本：";
 
 // Keep positions in the immutable, hash-verified publication. The report may also
 // contain source blocks that were omitted from the published attachment.
@@ -15,8 +17,12 @@ struct Section<'a> {
     anchor: Option<&'a str>,
     source: Option<usize>,
     caption: Option<Caption<'a>>,
-    reference: Option<usize>,
-    context: Option<&'a Value>,
+    attribution: Option<Attribution<'a>>,
+}
+
+enum Attribution<'a> {
+    Reference(&'a EvidenceRef),
+    Context(&'a Value),
 }
 
 fn anchor(line: &str) -> Option<&str> {
@@ -42,7 +48,7 @@ fn followed_by_material(lines: &[&str]) -> bool {
         .is_some_and(|line| {
             anchor(line).is_some()
                 || original_link(line).is_some()
-                || line.starts_with("文件版本：")
+                || line.starts_with(LEGACY_VERSION_PREFIX)
         })
 }
 
@@ -151,26 +157,29 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
                 source,
                 ..Default::default()
             }
-        } else if let Some(caption) = Caption::parse(line)
-            .filter(|_| section.source.is_some() && followed_by_material(&lines[index + 1..]))
+        } else if let Some((source, caption)) = section
+            .source
+            .zip(Caption::parse(line))
+            .filter(|_| followed_by_material(&lines[index + 1..]))
         {
-            // Repeated originals link to a previous part and have no part anchor of their own.
-            let (reference, context) = match caption.kind {
+            // Only reference captions advance the source's evidence ordinal.
+            let attribution = match caption.kind {
                 CaptionKind::Reference => {
-                    let ordinal = next_reference;
+                    let refs = report.references(&report.sources[source]);
+                    let reference = refs.get(next_reference);
                     next_reference += 1;
-                    (Some(ordinal), None)
+                    reference.map(Attribution::Reference)
                 }
-                CaptionKind::Context => (None, contexts.next()),
-                CaptionKind::UserStatement => (None, None),
+                CaptionKind::Context => contexts.next().map(Attribution::Context),
+                CaptionKind::UserStatement => None,
             };
+            // Repeated originals link to a previous part and have no part anchor of their own.
             Section {
                 start: index,
                 anchor: section.anchor.map(|a| a.split('-').next().unwrap_or(a)),
-                source: section.source,
+                source: Some(source),
                 caption: Some(caption),
-                reference,
-                context,
+                attribution,
             }
         } else if line.starts_with("## ")
             || line.starts_with(material::OMISSION_PREFIX)
@@ -198,6 +207,30 @@ pub(super) fn append(report: &PersonalReport, fragments: &mut Vec<Fragment>) {
 }
 
 impl Section<'_> {
+    fn attributed_literal<'a>(
+        &self,
+        displayed: &'a str,
+        range: Option<&str>,
+        linked: bool,
+    ) -> Option<(&'a str, Value)> {
+        match self.attribution.as_ref()? {
+            Attribution::Reference(r) => (crate::reports::normalize_newlines(&r.quote)
+                == displayed)
+                .then(|| (displayed, json!(r.ranges))),
+            Attribution::Context(c) => context_literal(c, displayed, range, linked),
+        }
+    }
+
+    fn legacy_ranges(&self, lines: &[&str], unit: Option<&str>) -> Option<Value> {
+        let Attribution::Reference(r) = self.attribution.as_ref()? else {
+            return None;
+        };
+        let hash_line = format!("内容指纹：\x60{}\x60", r.quote_sha256);
+        (unit == Some(&crate::reports::evidence_text(&r.unit_id))
+            && lines.contains(&hash_line.as_str()))
+        .then(|| json!(r.ranges))
+    }
+
     fn append(
         &self,
         lines: &[&str],
@@ -224,26 +257,17 @@ impl Section<'_> {
         let mut range = detail.map(markdown_text);
         let mut source_ranges = None;
         let source = self.source.map(|i| &report.sources[i]);
-        let reference = source
-            .and_then(|s| report.evidence.get(&s.source_id))
-            .and_then(|refs| refs.get(self.reference?));
         let literal_block = text.split_once("<pre><code>").and_then(|(before, rest)| {
             rest.rsplit_once("</code></pre>")
                 .map(|(literal, after)| (before, literal, after))
         });
-        let target = slice.iter().find_map(|line| original_link(line));
         let mut original = None;
         let mut literals = String::new();
         let body = if let Some((before, literal, after)) = literal_block {
             let literal = verbatim_html_text(literal);
-            if let Some(r) =
-                reference.filter(|r| crate::reports::normalize_newlines(&r.quote) == literal)
-            {
-                source_ranges = Some(json!(r.ranges));
-            } else if let Some(c) = self.context {
-                source_ranges =
-                    context_literal(c, &literal, range.as_deref(), false).map(|(_, ranges)| ranges);
-            }
+            source_ranges = self
+                .attributed_literal(&literal, range.as_deref(), false)
+                .map(|(_, ranges)| ranges);
             let before = markdown_text(before);
             let after = markdown_text(after);
             for piece in [&before, &literal, &after] {
@@ -254,16 +278,15 @@ impl Section<'_> {
                 printed.insert(id.to_owned(), literal);
             }
             body
-        } else if let Some((target, quote, ranges)) = target.and_then(|id| {
-            let displayed = printed.get(id)?.as_str();
-            let (quote, ranges) = if let Some(r) = reference {
-                (crate::reports::normalize_newlines(&r.quote) == displayed)
-                    .then(|| (displayed, json!(r.ranges)))?
-            } else {
-                context_literal(self.context?, displayed, range.as_deref(), true)?
-            };
-            Some((id, quote, ranges))
-        }) {
+        } else if let Some((target, quote, ranges)) = slice
+            .iter()
+            .find_map(|line| original_link(line))
+            .and_then(|id| {
+                let (quote, ranges) =
+                    self.attributed_literal(printed.get(id)?, range.as_deref(), true)?;
+                Some((id, quote, ranges))
+            })
+        {
             source_ranges = Some(ranges);
             original = Some(format!("{path}#{target}"));
             let caption = markdown_text(&text);
@@ -272,16 +295,9 @@ impl Section<'_> {
             format!("{caption}\n{quote}")
         } else {
             if report.schema_version == 5 {
-                if let Some(r) = reference {
-                    let hash_line = format!("内容指纹：\x60{}\x60", r.quote_sha256);
-                    if detail == Some(&crate::reports::evidence_text(&r.unit_id))
-                        && slice.contains(&hash_line.as_str())
-                    {
-                        source_ranges = Some(json!(r.ranges));
-                    }
-                }
+                source_ranges = self.legacy_ranges(slice, detail);
                 range = slice.iter().find_map(|line| {
-                    line.strip_prefix("文件版本：")?
+                    line.strip_prefix(LEGACY_VERSION_PREFIX)?
                         .split_once("位置：")
                         .map(|(_, r)| markdown_text(r))
                 });
