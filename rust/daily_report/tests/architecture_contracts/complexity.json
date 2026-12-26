@@ -23,7 +23,7 @@
   "daily_report/src/lib.rs::scan": {"statements":1812,"branches":1003,"nesting":5},
   "daily_report/src/lib.rs::search": {"statements":775,"branches":514,"nesting":5},
   "daily_report/src/lib.rs::snapshots": {"statements":110,"branches":72,"nesting":2},
-  "daily_report/src/lib.rs::store": {"statements":662,"branches":546,"nesting":4},
+  "daily_report/src/lib.rs::store": {"statements":666,"branches":546,"nesting":4},
   "daily_report/src/lib.rs::types": {"statements":47,"branches":34,"nesting":2},
   "daily_report/src/main.rs::<crate root>": {"statements":107,"branches":73,"nesting":2},
   "pdf_worker/src/main.rs::<crate root>": {"statements":31,"branches":22,"nesting":2},

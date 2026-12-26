@@ -488,6 +488,24 @@ fn daily_entry_points_share_one_function_item() {
     same_entry(run::run_report, run::personal::run_daily);
 }
 
+fn has_phase_set(sql: &str, sorted: &[&str]) -> bool {
+    if !sql.contains("'prepared'") {
+        return false;
+    }
+    let normalized = sql
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    normalized.split("phasein(").skip(1).any(|tail| {
+        let Some((list, _)) = tail.split_once(')') else {
+            return false;
+        };
+        let mut phases: Vec<_> = list.split(',').collect();
+        phases.sort_unstable();
+        phases == sorted
+    })
+}
+
 #[test]
 fn single_source_of_truth_invariants() {
     let report = "daily_report/src/";
@@ -502,6 +520,25 @@ fn single_source_of_truth_invariants() {
                 .any(|keys| keys.contains("retryable") && keys.contains("error_code"))
         },
     );
+    for phases in [
+        &["'generating'", "'prepared'"][..],
+        &["'db_committed'", "'generating'", "'prepared'"][..],
+    ] {
+        assert_owners(&phases.join(","), report, &["store/queries.rs"], |tokens| {
+            tokens.strings.iter().any(|sql| has_phase_set(sql, phases))
+        });
+    }
+    for marker in ["coverage_publish:%", "model_check_success_v1:"] {
+        assert_owners(marker, report, &["store/queries.rs"], |tokens| {
+            tokens.strings.iter().any(|s| s.contains(marker))
+        });
+    }
+    for marker in ["personal_work", "Asia/Shanghai"] {
+        let quoted = format!("'{marker}'");
+        assert_owners(marker, report, &["types.rs"], |tokens| {
+            tokens.strings.contains(marker) || tokens.strings.iter().any(|s| s.contains(&quoted))
+        });
+    }
     for policy in [
         "local_only",
         "on_demand",

@@ -235,7 +235,10 @@ impl Store {
                 "INSERT INTO report_schema_migrations(version,applied_at) VALUES (1,?)",
                 [timestamp(now)],
             )?;
-            transaction.execute("INSERT INTO report_metadata(key,value) VALUES ('scope_id','personal_work'),('timezone','Asia/Shanghai')", [])?;
+            transaction.execute(
+                "INSERT INTO report_metadata(key,value) VALUES ('scope_id',?1),('timezone',?2)",
+                [DEFAULT_SCOPE_ID, DEFAULT_TIMEZONE],
+            )?;
         }
         let expected = Connection::open_in_memory()?;
         expected.execute_batch(SCHEMA)?;

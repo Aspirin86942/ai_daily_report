@@ -1,4 +1,5 @@
 use super::core::{changed_one, query, timestamp, Store};
+use super::queries::MODEL_INPUT_PHASES;
 use crate::{snapshots::SnapshotRef, types::shanghai, ReportError};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -42,8 +43,10 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (generation, scope, target): (String, String, String) = tx
             .query_row(
-                "SELECT generation_id,scope_id,target_date FROM report_runs
-                 WHERE run_id=? AND status='running' AND phase IN ('prepared','generating')",
+                &format!(
+                    "SELECT generation_id,scope_id,target_date FROM report_runs
+                 WHERE run_id=? AND status='running' AND {MODEL_INPUT_PHASES}"
+                ),
                 [input.run_id],
                 |row| row.try_into(),
             )

@@ -732,6 +732,27 @@ fn ownership_paths_follow_explicit_import_aliases_in_their_lexical_scope() {
 }
 
 #[test]
+fn phase_ownership_matches_whole_sets_in_any_order() {
+    let expected = &["'generating'", "'prepared'"];
+    assert!(super::has_phase_set(
+        "r.phase IN ( 'prepared', 'generating' )",
+        expected
+    ));
+    assert!(super::has_phase_set(
+        "phase in ('generating','prepared')",
+        expected
+    ));
+    assert!(!super::has_phase_set(
+        "phase IN ('prepared','generating','db_committed')",
+        expected
+    ));
+    assert!(!super::has_phase_set(
+        "status IN ('prepared','generating')",
+        expected
+    ));
+}
+
+#[test]
 fn object_keys_do_not_mix_readers_or_nested_values() {
     let facts = super::source::ProductionTokens::parse(
         r#"

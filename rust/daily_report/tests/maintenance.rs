@@ -124,6 +124,21 @@ fn reservation_uses_the_stored_generation_and_rolls_back_personal_accounting() {
         "RUN_NOT_GENERATING"
     );
     assert_eq!(count(), 1);
+
+    // 已提交正文的运行只能继续发布。显式恢复为 running 也不能新增模型调用。
+    connection
+        .execute(
+            "UPDATE report_runs SET run_kind='report', phase='db_committed' WHERE run_id=?",
+            [&run],
+        )
+        .unwrap();
+    fixture.store.resume(&run, now()).unwrap();
+    assert_eq!(
+        fixture.reserve(&run, &request).unwrap_err().code,
+        "RUN_NOT_GENERATING"
+    );
+    assert_eq!(count(), 1);
+    assert_eq!(fixture.store.calls(&run).unwrap().len(), 1);
 }
 
 #[test]

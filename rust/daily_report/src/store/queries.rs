@@ -11,10 +11,19 @@ use rusqlite::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const RECOVERABLE_REPORT_PHASE: &str =
-    "run_kind='report' AND phase IN ('prepared','generating','db_committed')";
-const PENDING_RUN_STATUS: &str = "status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'
-     AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%'";
+// 已提交的正文可以恢复发布，但不能再预约模型调用，也不阻止旧版本回滚。
+pub(super) const MODEL_INPUT_PHASES: &str = "phase IN ('prepared','generating')";
+pub(super) const RESUMABLE_PHASES: &str = "phase IN ('prepared','generating','db_committed')";
+pub(super) const RESUMABLE_STATUS: &str =
+    "status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'";
+
+fn pending_report_predicate(phases: &'static str) -> String {
+    // 仅自动列举跳过历史覆盖任务。显式恢复和重新生成仍各自决定类型、冲突与范围。
+    format!(
+        "run_kind='report' AND {phases} AND {RESUMABLE_STATUS}
+             AND COALESCE(regeneration_reason,'') NOT LIKE 'coverage_publish:%'"
+    )
+}
 
 const VALID_PUBLISHED_SUMMARY_PREDICATE: &str =
     "(COALESCE(json_extract(p.report_json,'$.schema_version'),0) NOT IN (5,6)
@@ -275,9 +284,10 @@ pub(crate) fn run_attention_counts(
 ) -> Result<RunAttentionCounts, ReportError> {
     let cutoff = now - Duration::hours(24);
     let earliest = (cutoff - Duration::days(2)).format("%Y-%m-%d").to_string();
+    let pending = pending_report_predicate(RESUMABLE_PHASES);
     let mut attempts = conn.prepare(&format!(
         "SELECT run_id,scope_id,target_date,created_at,
-            ({RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}) AS pending,
+            ({pending}) AS pending,
             (status='failed' AND created_at>=?1) AS failed
          FROM report_runs WHERE pending OR failed ORDER BY rowid"
     ))?;
@@ -641,12 +651,11 @@ pub(crate) fn pending_personal_runs_with_unresolved_calls(
     scope_id: &str,
 ) -> Result<Vec<UnresolvedPersonalRunRow>, rusqlite::Error> {
     let personal = personal_run_predicate();
+    let pending = pending_report_predicate(MODEL_INPUT_PHASES);
     let sql = format!(
         "SELECT r.run_id, r.snapshot_path, r.snapshot_sha256
          FROM report_runs r
-         WHERE r.scope_id=?1 AND r.run_kind='report'
-           AND r.phase IN ('prepared','generating') AND {PENDING_RUN_STATUS}
-           AND {personal}
+         WHERE r.scope_id=?1 AND {pending} AND {personal}
            AND NOT EXISTS (
                SELECT 1 FROM ({CURRENT_PUBLICATIONS}) published
                WHERE published.date=r.target_date AND published.scope_id=r.scope_id
@@ -756,8 +765,9 @@ impl Store {
         } else {
             ""
         };
+        let pending = pending_report_predicate(RESUMABLE_PHASES);
         let sql = format!(
-            "SELECT * FROM report_runs WHERE scope_id=?{target} AND {RECOVERABLE_REPORT_PHASE} AND {PENDING_RUN_STATUS}
+            "SELECT * FROM report_runs WHERE scope_id=?{target} AND {pending}
              ORDER BY CASE WHEN phase='db_committed' THEN 0 ELSE 1 END,created_at,run_id"
         );
         let values = std::iter::once(crate::types::DEFAULT_SCOPE_ID).chain(date);

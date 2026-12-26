@@ -5,7 +5,7 @@ use super::core::{
 };
 use super::queries::{
     daily_pointer, parse_utc, personal_run_key, personal_run_predicate, read_run,
-    retain_model_check,
+    retain_model_check, MODEL_INPUT_PHASES, RESUMABLE_PHASES, RESUMABLE_STATUS,
 };
 use crate::{
     infra::{
@@ -260,10 +260,12 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         changed_one(
             tx.execute(
-                "UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',
+                &format!(
+                    "UPDATE report_runs SET phase='preview',status='succeeded',quality='complete',
                     report_json=?1,updated_at=?2,finished_at=?2
                  WHERE run_id=?3 AND run_kind='model_check'
-                    AND phase IN ('prepared','generating') AND status='running'",
+                    AND {MODEL_INPUT_PHASES} AND status='running'"
+                ),
                 params![result.to_string(), timestamp(now), id],
             )?,
             "RUN_PHASE_INVALID",
@@ -420,11 +422,11 @@ fn supersede_older_attempts(
     let Some(replacement) = parse_utc(&run.created_at) else {
         return Ok(());
     };
-    let mut candidates = tx.prepare(
+    let mut candidates = tx.prepare(&format!(
         "SELECT run_id,created_at FROM report_runs WHERE run_kind='report' AND scope_id=? AND target_date=?
-         AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND run_id!=?
-         AND COALESCE(error_code,'') NOT IN ('OUTPUT_CONFLICT_CAPTURED','RUN_SUPERSEDED')"
-    )?;
+         AND {RESUMABLE_PHASES} AND {RESUMABLE_STATUS} AND run_id!=?
+         AND COALESCE(error_code,'')!='OUTPUT_CONFLICT_CAPTURED'"
+    ))?;
     let mut rows = candidates.query(params![run.scope_id, run.target_date, run.run_id])?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next()? {
@@ -575,7 +577,13 @@ impl Store {
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<RunRecord, ReportError> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE report_runs SET status='running',error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE NULL END,finished_at=NULL,updated_at=? WHERE run_id=? AND phase IN ('prepared','generating','db_committed') AND status!='succeeded' AND COALESCE(error_code,'')!='RUN_SUPERSEDED'", params![timestamp(now),id])?;
+        let changed = tx.execute(
+            &format!("UPDATE report_runs SET status='running',
+                error_code=CASE WHEN error_code='OUTPUT_CONFLICT_CAPTURED' THEN error_code ELSE NULL END,
+                finished_at=NULL,updated_at=?
+             WHERE run_id=? AND {RESUMABLE_PHASES} AND {RESUMABLE_STATUS}"),
+            params![timestamp(now), id],
+        )?;
         changed_one(changed, "RUN_NOT_RECOVERABLE")?;
         tx.execute(
             &format!("{INTERRUPT_RESERVED_CALLS} AND r.run_id=?"),
@@ -668,6 +676,91 @@ mod tests {
             .query_row("SELECT count(*) FROM report_run_sources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn explicit_resume_and_pending_reports_keep_distinct_eligibility() {
+        use crate::store::{queries::run_attention_counts, RunStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let now = parse_utc("2026-12-11T16:00:00Z").unwrap();
+        let store = Store::open(&dir.path().join("reports.sqlite3"), now).unwrap();
+        let ctx = RunContext::new(new_run_id(), now, now.date_naive(), String::new()).unwrap();
+        store.start_scan(&ctx, true, None).unwrap();
+        let conn = store.connection().unwrap();
+        // 历史覆盖和预览不会被自动列出，显式按 ID 恢复仍沿用原来的规则。
+        for (phase, status, kind, reason, error, list, resume) in [
+            ("created", "running", "report", None, None, false, false),
+            ("scanning", "failed", "report", None, None, false, false),
+            ("prepared", "failed", "report", None, None, true, true),
+            (
+                "generating",
+                "running",
+                "report",
+                None,
+                Some("MODEL_TIMEOUT"),
+                true,
+                true,
+            ),
+            (
+                "db_committed",
+                "failed",
+                "report",
+                None,
+                Some("OUTPUT_CONFLICT_CAPTURED"),
+                true,
+                true,
+            ),
+            ("published", "failed", "report", None, None, false, false),
+            ("prepared", "succeeded", "report", None, None, false, false),
+            (
+                "prepared",
+                "cancelled",
+                "report",
+                None,
+                Some("RUN_SUPERSEDED"),
+                false,
+                false,
+            ),
+            (
+                "prepared",
+                "failed",
+                "report",
+                Some("coverage_publish:old"),
+                None,
+                false,
+                true,
+            ),
+            ("prepared", "failed", "preview", None, None, false, true),
+        ] {
+            conn.execute(
+                "UPDATE report_runs SET phase=?1,status=?2,run_kind=?3,regeneration_reason=?4,error_code=?5 WHERE run_id=?6",
+                params![phase, status, kind, reason, error, ctx.run_id],
+            ).unwrap();
+            let before = store.get(&ctx.run_id).unwrap();
+            assert_eq!(
+                store.pending(None).unwrap().len(),
+                usize::from(list),
+                "{before:?}"
+            );
+            assert_eq!(
+                run_attention_counts(&conn, now, &[]).unwrap().pending,
+                usize::from(list),
+                "{before:?}"
+            );
+            let result = store.resume(&ctx.run_id, now);
+            if resume {
+                let resumed = result.unwrap();
+                assert_eq!(resumed.status, RunStatus::Running);
+                assert_eq!(resumed.phase, before.phase);
+                assert_eq!(
+                    resumed.error_code.as_deref(),
+                    error.filter(|e| *e == "OUTPUT_CONFLICT_CAPTURED")
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code, "RUN_NOT_RECOVERABLE");
+                assert_eq!(store.get(&ctx.run_id).unwrap(), before);
+            }
+        }
     }
 
     #[test]
