@@ -20,7 +20,10 @@ foreach ($directory in @($oldRoot,$newRoot)) {
     $entry = @{path='ai-daily-report.exe';size=(Get-Item -LiteralPath $exe).Length;sha256=(Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()}
     [IO.File]::WriteAllText((Join-Path $directory 'manifest.json'),(@{files=@($entry)} | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
 }
-$settings = @{paths=@{work_dir=(Join-Path $root 'work');data_dir=(Join-Path $root 'data');db_dir=(Join-Path $root 'db');reports_dir=(Join-Path $root 'reports')}}
+$settings = @{paths=@{
+    work_dir=(Join-Path $root 'work'); data_dir=(Join-Path $root 'data'); db_dir=(Join-Path $root 'db')
+    reports_dir=(Join-Path $root 'reports'); log_dir=(Join-Path $root 'logs')
+}}
 [IO.File]::WriteAllText((Join-Path $config 'settings.yaml'),($settings | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
 
 # These doubles shadow all Task Scheduler operations used by the rollback tool.
@@ -54,6 +57,10 @@ function Export-ScheduledTask([string]$TaskPath,[string]$TaskName) {
     }
     return $xml
 }
+function Register-ScheduledTask {
+    param($TaskPath,$TaskName,$Xml,[switch]$Force)
+    $global:kernelV2RollbackTestDefinitions[$TaskName]=$Xml
+}
 function Disable-ScheduledTask([string]$TaskPath,[string]$TaskName) { $global:kernelV2RollbackTestStates[$TaskName]='Disabled' }
 function Enable-ScheduledTask([string]$TaskPath,[string]$TaskName) {
     $global:kernelV2RollbackTestStates[$TaskName]='Ready'
@@ -82,17 +89,33 @@ foreach ($kind in @('daily','health')) {
     $plan = Get-ReportTaskPlan $oldRoot $config $kind
     $previousPlans += $plan
     $candidatePlans += Get-ReportTaskPlan $newRoot $config $kind
-    $global:kernelV2RollbackTestDefinitions[$plan.task_name]=$plan.xml
+    # Use distinct historical dates and the default Enabled value omitted by Windows.
+    $installed = $plan.xml -replace '<StartBoundary>\d{4}-\d\d-\d\dT','<StartBoundary>2001-01-01T'
+    $installed = $installed.Replace('2001-01-01T23:', '2001-01-02T23:')
+    $global:kernelV2RollbackTestDefinitions[$plan.task_name]=$installed.Replace('</StartBoundary><Enabled>true</Enabled>','</StartBoundary>')
     $global:kernelV2RollbackTestStates[$plan.task_name]='Ready'
 }
 & $tool -BackupDirectory $backup -PreviousRoot $oldRoot -CandidateRoot $newRoot -ConfigDirectory $config | Out-Null
 $checks=0
+$before = & $tool -Restore -BackupDirectory $backup | Out-String
 foreach ($plan in $candidatePlans) {
-    $oldDoc = [xml]$global:kernelV2RollbackTestDefinitions[$plan.task_name]
-    $nextDoc = [xml]$plan.xml
-    $null=$oldDoc.Task.Actions.ReplaceChild($oldDoc.ImportNode($nextDoc.Task.Actions.Exec,$true),$oldDoc.Task.Actions.Exec)
-    $global:kernelV2RollbackTestDefinitions[$plan.task_name]=$oldDoc.OuterXml
+    $plan.credential_present=$true
+    $plan.capabilities_configured=$true
+    $plan.model_check_verified=$true
+    $generated = $plan.xml
+    $preview = Install-ReportDailyTask -Plan $plan
+    $result = Install-ReportDailyTask -Plan $plan -Apply
+    $registered = $global:kernelV2RollbackTestDefinitions[$plan.task_name]
+    if (-not $result.Applied -or @(Get-ReportTaskDifferences $plan $registered -RequireOwned).Count) {
+        throw 'Expected the installer to switch to the candidate package'
+    }
+    if ($preview.Plan.xml -cne $registered -or $plan.xml -cne $generated) { throw 'Preview did not match the installed definition or mutated the input' }
+    if ((Install-ReportDailyTask -Plan $plan -Apply).Applied) { throw 'Second install changed the same task' }
+    $checks+=3
 }
+$after = & $tool -Restore -BackupDirectory $backup | Out-String
+if ($after -cne $before) { throw 'Reinstalling on a later day changed the rollback preview' }
+$checks++
 foreach ($version in @(1,2)) {
     $legacy = Join-Path $root "receipt-v$version"
     [IO.Directory]::CreateDirectory($legacy) | Out-Null

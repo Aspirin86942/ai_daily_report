@@ -23,20 +23,6 @@ function Confirm-PreviousPackage([string]$Path) {
     $hashes = Get-VerifiedReleaseHashes $Path $manifest
     if (-not $hashes.ContainsKey('ai-daily-report.exe')) { throw 'Previous manifest omits the main program' }
 }
-function Get-TaskDefinition([xml]$doc) {
-    $ns = [Xml.XmlNamespaceManager]::new($doc.NameTable)
-    $ns.AddNamespace('t', $doc.DocumentElement.NamespaceURI)
-    $actions = @($doc.SelectNodes('/t:Task/t:Actions/*', $ns))
-    if ($actions.Count -ne 1 -or $actions[0].LocalName -cne 'Exec') { throw 'Expected one executable action' }
-    $exec = $actions[0]
-    $action = [ordered]@{ Execute=[string]$exec.Command; Argument=[string]$exec.Arguments; WorkingDirectory=[string]$exec.WorkingDirectory }
-    $null = $exec.ParentNode.RemoveChild($exec)
-    foreach ($xpath in @('/t:Task/t:RegistrationInfo/t:Date','/t:Task/t:Settings/t:Enabled')) {
-        $node = $doc.SelectSingleNode($xpath,$ns)
-        if ($node) { $null = $node.ParentNode.RemoveChild($node) }
-    }
-    return [pscustomobject]@{ Action=$action; StaticXml=$doc.OuterXml }
-}
 function Get-TaskSecurity($Plan) {
     return $scheduler.GetFolder($Plan.task_path).GetTask($Plan.task_name).GetSecurityDescriptor(7)
 }
@@ -44,7 +30,7 @@ function Read-TaskXml($Plan) {
     return Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path -ErrorAction Stop
 }
 function Assert-RestoredTaskDefinition($Item, [string]$Failure) {
-    $actual = Get-TaskDefinition (Read-TaskXml $Item.Plan)
+    $actual = Get-ReportTaskDefinition (Read-TaskXml $Item.Plan)
     if ($actual.StaticXml -cne $Item.Previous.StaticXml -or
         ($actual.Action | ConvertTo-Json -Compress) -cne ($Item.Previous.Action | ConvertTo-Json -Compress) -or
         (Get-TaskSecurity $Item.Plan) -cne $Item.Row.security) { throw $Failure }
@@ -174,7 +160,7 @@ if (-not $Restore) {
         [IO.File]::WriteAllText($path,$xml,[Text.UTF8Encoding]::new($false))
         [ordered]@{ kind=$kind; name=$plan.task_name; xml_sha256=(Get-Hash $path);
             enabled=($task.State -ne 'Disabled'); security=(Get-TaskSecurity $plan);
-            candidate_action=(Get-TaskDefinition $next.xml).Action }
+            candidate_action=(Get-ReportTaskDefinition $next.xml).Action }
     }
     Write-ReleaseJson -Path $receiptPath -Value ([ordered]@{
         schema=3; target_sha256=$targetHash; recovery_scripts=$scriptHashes;
@@ -233,10 +219,10 @@ try {
         if (-not $task -or $task.State -eq 'Running' -or $plan.task_name -cne $row.name) { throw 'Task is running, missing, or renamed' }
         $path = Join-Path $folder ($row.kind + '.xml')
         if ((Get-Hash $path) -cne $row.xml_sha256) { throw 'Saved task XML fingerprint changed' }
-        $before = Get-TaskDefinition (Get-Content -Raw -Encoding UTF8 -LiteralPath $path)
+        $before = Get-ReportTaskDefinition (Get-Content -Raw -Encoding UTF8 -LiteralPath $path)
         [xml]$xml = Read-TaskXml $plan
         Assert-ReportTaskOwned -Plan $plan -Actual (ConvertFrom-ReportTaskXml -Xml $xml)
-        $actual = Get-TaskDefinition $xml
+        $actual = Get-ReportTaskDefinition $xml
         if ($actual.StaticXml -cne $before.StaticXml -or (Get-TaskSecurity $plan) -cne $row.security) { throw 'Task settings or permissions changed since capture' }
         $current = $actual.Action | ConvertTo-Json -Compress
         $known = @($before.Action, $row.candidate_action) | ForEach-Object { $_ | ConvertTo-Json -Compress }

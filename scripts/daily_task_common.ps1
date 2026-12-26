@@ -256,6 +256,37 @@ function Enter-ReportTaskMaintenance {
     return $mutex
 }
 
+# Installation and rollback must agree on the static definition. Only the
+# registration timestamp and task enabled flag can vary during rollback.
+function Get-ReportTaskDefinition([xml]$doc) {
+    $ns = [Xml.XmlNamespaceManager]::new($doc.NameTable)
+    $ns.AddNamespace('t', $doc.DocumentElement.NamespaceURI)
+    $actions = @($doc.SelectNodes('/t:Task/t:Actions/*', $ns))
+    if ($actions.Count -ne 1 -or $actions[0].LocalName -cne 'Exec') { throw 'Expected one executable action' }
+    $exec = $actions[0]
+    $action = [ordered]@{ Execute=[string]$exec.Command; Argument=[string]$exec.Arguments; WorkingDirectory=[string]$exec.WorkingDirectory }
+    $null = $exec.ParentNode.RemoveChild($exec)
+    foreach ($xpath in @('/t:Task/t:RegistrationInfo/t:Date','/t:Task/t:Settings/t:Enabled')) {
+        $node = $doc.SelectSingleNode($xpath,$ns)
+        if ($node) { $null = $node.ParentNode.RemoveChild($node) }
+    }
+    return [pscustomobject]@{ Action=$action; StaticXml=$doc.OuterXml }
+}
+
+function Get-ReportTaskActionUpdate {
+    param([xml]$Installed, [xml]$Planned)
+    # A new plan starts today. Rollback requires the original trigger boundaries
+    # and all other static settings, including Windows-normalized defaults.
+    $ns = [Xml.XmlNamespaceManager]::new($Installed.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $path = '/t:Task/t:Actions/t:Exec'
+    $current = $Installed.SelectSingleNode($path, $ns)
+    if ($null -eq $current) { return $null }
+    $next = $Installed.ImportNode($Planned.SelectSingleNode($path, $ns), $true)
+    $null = $current.ParentNode.ReplaceChild($next, $current)
+    return $Installed.OuterXml
+}
+
 function Install-ReportDailyTask {
     param($Plan, [switch]$Apply)
     $maintenance = if ($Apply) { Enter-ReportTaskMaintenance -Plan $Plan }
@@ -263,10 +294,19 @@ function Install-ReportDailyTask {
         if ($Apply) { Assert-ReportTaskContext -Plan $Plan }
         $existing = Get-ExistingReportTask -Plan $Plan
         $oldXml = $null
+        $actionUpdate = $null
         $differences = @()
         if ($null -ne $existing) {
             $oldXml = Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path
             $differences = @(Get-ReportTaskDifferences -Plan $Plan -Xml $oldXml -RequireOwned)
+            if ($differences.Count -and -not ($differences | Where-Object { $_.Field -cnotlike '/t:Task/t:Actions/t:Exec/*' })) {
+                $actionUpdate = Get-ReportTaskActionUpdate -Installed $oldXml -Planned $Plan.xml
+            }
+        }
+        if ($actionUpdate) {
+            # Preview, registration and readback must use the same effective definition.
+            $Plan = $Plan.PSObject.Copy()
+            $Plan.xml = $actionUpdate
         }
         if (-not $Apply) {
             return [pscustomobject]@{ Action = $(if ($null -eq $existing) { 'create' } else { 'update-or-reuse' });
@@ -291,6 +331,9 @@ function Install-ReportDailyTask {
         try {
             $readback = Export-ScheduledTask -TaskName $Plan.task_name -TaskPath $Plan.task_path -ErrorAction Stop
             if (@(Get-ReportTaskDifferences -Plan $Plan -Xml $readback).Count) { throw 'TASK_READBACK_MISMATCH' }
+            if ($actionUpdate -and (Get-ReportTaskDefinition $readback).StaticXml -cne (Get-ReportTaskDefinition $actionUpdate).StaticXml) {
+                throw 'TASK_READBACK_MISMATCH'
+            }
         }
         catch {
             $reason = $_.Exception.Message

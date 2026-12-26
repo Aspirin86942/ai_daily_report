@@ -80,6 +80,7 @@ function Export-ScheduledTask {
     $script:readbackFault = ''
     if ($fault -eq 'export') { throw 'injected export failure' }
     if ($fault -eq 'xml') { return '<invalid' }
+    if ($fault -eq 'earlier') { return $script:taskXml.Replace('2001-01-02T','2001-01-01T') }
     $script:taskXml
 }
 function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force)
@@ -421,6 +422,21 @@ Assert-Test ($healthFields['/t:Task/t:Actions/t:Exec/t:Arguments'] -match 'healt
 $script:task = $null; $script:taskXml = ''; $script:registered = 0; $script:badReadback = $false
 Install-ReportDailyTask -Plan $healthPlan -Apply | Out-Null
 Assert-Test ($script:registered -eq 1) 'Health task registration failed without credential check'
+$oldAction = $healthPlan.xml.Replace('health_notify.ps1','previous_notify.ps1')
+$oldSchedule = $oldAction -replace '<StartBoundary>\d{4}-\d\d-\d\dT','<StartBoundary>2001-01-02T'
+foreach ($mismatch in @($oldSchedule.Replace('T11:00:00','T10:00:00'), $oldSchedule.Replace('2001-01-02T','2099-01-02T'))) {
+    $script:taskXml = $mismatch
+    $result = Install-ReportDailyTask -Plan $healthPlan -Apply
+    Assert-Test ($result.Applied -and $script:taskXml -ceq $healthPlan.xml) 'A changed schedule or future start must be repaired with the new plan'
+}
+# An earlier date passes regular calendar matching, but would break a captured rollback.
+$script:taskXml = $oldSchedule
+$script:afterRegister = 'earlier'
+$disabledBefore = $script:disabled
+$message = ''
+try { Install-ReportDailyTask -Plan $healthPlan -Apply | Out-Null } catch { $message = $_.Exception.Message }
+$script:afterRegister = ''
+Assert-Test ($message -ceq 'TASK_READBACK_MISMATCH_DISABLED' -and $script:disabled -eq ($disabledBefore + 1)) 'Installer accepted a changed start date after an action-only upgrade'
 $healthConfig = Join-Path $root 'health-config'
 [IO.Directory]::CreateDirectory($healthConfig) | Out-Null
 $healthWork = (Join-Path $root 'work').Replace('\','/')
