@@ -108,6 +108,33 @@ flowchart LR
 | 健康结果与调度日志 | `health` 写健康文件，PowerShell 加入任务读回，两者共用健康发布锁。`operations` 写调度事件 | `health_notify.ps1` 读取指定 UTF-8 文件，执行失败与通知失败单独记录 |
 | 历史归档与旧程序包 | 保留的版本拥有对应格式、工作进程和维护入口 | 查询与恢复按历史契约执行，临时扫描缓存的保留规则独立 |
 
+### 复核规则归属
+
+`single_source_of_truth_invariants` 按业务领域分组。各组共用一次生产语法树解析，失败时标明断言位置和越界文件。下列 PowerShell 命令导出实际命中的生产文件，路径相对 `rust/`。使用原来的名称作为过滤前缀可运行全部分组，精确运行单组时使用完整测试名。
+
+```powershell
+$previousEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $records = cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts single_source_of_truth_invariants -- --show-output
+} finally {
+    [Console]::OutputEncoding = $previousEncoding
+}
+if ($LASTEXITCODE -ne 0) { $records; throw 'Rule ownership check failed' }
+$owners = [string[]]@($records | Where-Object { $_.StartsWith('owner ') } | ForEach-Object { $_.Substring(6) })
+if (!$owners.Count) { throw 'No ownership records' }
+[Array]::Sort($owners, [StringComparer]::Ordinal)
+[IO.File]::WriteAllLines((Join-Path $PWD 'rule-owners.jsonl'), $owners, [Text.UTF8Encoding]::new($false))
+```
+
+只复核快照引用和种类时，可运行以下命令。
+
+```powershell
+cargo test --manifest-path rust/Cargo.toml -p ai-daily-report --locked --test architecture_contracts single_source_of_truth_invariants::snapshot_references_and_kinds -- --exact
+```
+
+导出的 `rule` 是规则或持久化标签，`files` 是当前命中的文件。每条规则在[归属测试](../../rust/daily_report/tests/architecture_contracts/single_source_of_truth_invariants.rs)中定义匹配条件和允许范围。扫描与报告各自保留两个同名原因值，PDF 限额涉及协议和请求构造，SQLite 打开方式区分共享连接与扫描缓存。对于这些有多处命中的规则，应按业务语义复核。检查覆盖明确的标记、字段访问、调用和静态 SQL，无法证明运行时拼接的 SQL、任意宏展开和全部类型推导的归属。
+
 ### 如何复核当前依赖图
 
 2026-12-26 起点 `86acc72` 涵盖后续加入的云文件处理和 Magpie 目录检查。共 158 个节点、645 条目标内直接依赖、54 条跨目标显式引用，4 个入口均无环。明细以本节命令重新导出的 JSONL 为准。源码树不保存会随行号变化的图副本。
