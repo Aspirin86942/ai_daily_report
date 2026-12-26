@@ -9,15 +9,14 @@ path = "src/main.rs"
 
 [features]
 default = []
-ocr = ["dep:rusto-core", "daily_parsers/ocr"]
+ocr = ["dep:rusto-core", "dep:serde", "daily_parsers/ocr"]
 
 [dependencies]
 daily_parsers = { path = "../daily_parsers" }
 pdfium-render.workspace = true
 rusto-core = { version = "=0.4.1", default-features = false, optional = true }
-serde.workspace = true
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

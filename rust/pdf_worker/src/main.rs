@@ -1,3 +1,6 @@
+// 默认构建和 OCR 构建各自检查直接依赖，测试目标还会链接仅供测试使用的依赖。
+#![cfg_attr(not(test), deny(unused_crate_dependencies))]
+
 use daily_parsers::{
     pdf_wire::{
         pinned_pdfium_sha256, read_frame, write_frame, PdfCommand, PdfReply, PdfRequestFrame,
