@@ -5,8 +5,8 @@ use crate::{
 };
 use daily_parsers::{
     contract::{
-        AuditTextBuilder, ClassifyResult, ClassifyStatus, ContentUnitKind, ParseResult,
-        PdfPageAudit, PdfPageObservation, SourceRange, SourceRangeUnit, WorkerDiagnostic,
+        AuditTextBuilder, ClassifyResult, ClassifyStatus, ParseResult, PdfPageAudit,
+        PdfPageObservation, WorkerDiagnostic,
     },
     pdf_wire::{open_pinned_pdfium, InspectAndExtract, PdfResponse},
 };
@@ -211,26 +211,21 @@ impl PdfReader {
             #[cfg(not(feature = "ocr"))]
             Err(PdfError::OcrUnavailable)
         } else {
-            excerpt::read_pages(count, &pages, excerpt_max_chars as usize, |number| {
-                if let Some(text) = cached_text.remove(&number) {
-                    return Ok(text);
-                }
-                let text =
-                    excerpt::read_page_text(&inspection.load_page(document, number, state)?)?;
-                state.check()?;
-                Ok(text)
-            })
-            .map(|parsed| {
-                for page in parsed.pages {
-                    let range =
-                        SourceRange::new(SourceRangeUnit::PdfPage, page.page, page.page + 1, None);
-                    builder.read(range.clone());
-                    for line in page.text.lines() {
-                        builder.push(line, ContentUnitKind::Text, vec![range.clone()]);
+            excerpt::extract(
+                count,
+                &pages,
+                excerpt_max_chars as usize,
+                &mut builder,
+                |number| {
+                    if let Some(text) = cached_text.remove(&number) {
+                        return Ok(text);
                     }
-                }
-                parsed.truncated
-            })
+                    let text =
+                        excerpt::read_page_text(&inspection.load_page(document, number, state)?)?;
+                    state.check()?;
+                    Ok(text)
+                },
+            )
         };
         let extraction = state
             .check()

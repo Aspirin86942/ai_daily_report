@@ -288,6 +288,51 @@ fn thirty_mib_pdf_reuses_the_text_page_and_keeps_the_tail_and_ranges() {
 }
 
 #[test]
+fn ordered_page_reads_include_blank_and_omitted_pages_but_only_emitted_lines_get_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("order.pdf");
+    write_pdf(
+        &path,
+        &[
+            "BT /F1 11 Tf 35 700 Td (Hi) Tj ET",
+            "",
+            "BT /F1 11 Tf 35 700 Td (One) Tj ET",
+            "BT /F1 11 Tf 35 700 Td (12345678.90 USD) Tj ET",
+        ],
+        0,
+        0,
+    );
+    let mut worker = Worker::open();
+    let mut requested = request(&path, 4, 6);
+    let ParserLimits::Pdf { selected_pages, .. } = &mut requested.parse.parser_limits else {
+        unreachable!();
+    };
+    *selected_pages = Some(vec![3, 2, 1, 4]);
+    let response = worker.read(requested);
+    assert_eq!(
+        (response.native_document_opens, response.native_page_reads),
+        (1, 4)
+    );
+    let parsed = response.extraction.unwrap().unwrap();
+    assert!(parsed.truncated);
+    assert_eq!(parsed.content, "One\nHi");
+    let audit = parsed.evidence_audit.unwrap();
+    let reads = audit.read_ranges.unwrap();
+    assert_eq!(
+        reads.iter().map(|range| range.start).collect::<Vec<_>>(),
+        [3, 2, 1, 4]
+    );
+    let units = audit.content_units.unwrap();
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| (unit.text_start, unit.text_end, &unit.ranges[..]))
+            .collect::<Vec<_>>(),
+        [(0, 3, &reads[0..1]), (4, 6, &reads[2..3])]
+    );
+}
+
+#[test]
 fn explicit_file_size_page_selection_and_character_limits_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("limits.pdf");

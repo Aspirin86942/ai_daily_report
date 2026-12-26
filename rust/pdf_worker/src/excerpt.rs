@@ -6,18 +6,9 @@ pub(crate) mod text;
 pub(super) use layout::{format_page_text, page_bounds, read_page_text};
 use text::{is_valid_text_char, lines};
 
-use daily_parsers::contract::MAX_CONTENT_UNITS;
-
-pub(super) struct PageText {
-    pub page: u64,
-    pub text: String,
-    truncated: bool,
-}
-
-pub(super) struct PdfText {
-    pub pages: Vec<PageText>,
-    pub truncated: bool,
-}
+use daily_parsers::contract::{
+    AuditTextBuilder, ContentUnitKind, SourceRange, SourceRangeUnit, MAX_CONTENT_UNITS,
+};
 
 #[derive(Clone, Copy)]
 struct Budget {
@@ -70,12 +61,14 @@ struct Page {
     selected: usize,
 }
 
-pub(super) fn read_pages(
+/// Write selected native lines with their page evidence, returning whether selection omitted text.
+pub(super) fn extract(
     total: u64,
     numbers: &[u64],
     max_chars: usize,
-    mut extract: impl FnMut(u64) -> Result<String, PdfError>,
-) -> Result<PdfText, PdfError> {
+    builder: &mut AuditTextBuilder,
+    mut load: impl FnMut(u64) -> Result<String, PdfError>,
+) -> Result<bool, PdfError> {
     // A newline is charged to every line, with one free leading newline for the document.
     let limit = Budget {
         chars: max_chars.saturating_add(1),
@@ -92,7 +85,7 @@ pub(super) fn read_pages(
     let mut pages = Vec::with_capacity(numbers.len());
 
     for &number in numbers {
-        let text = extract(number)?;
+        let text = load(number)?;
         let mut page = Page {
             number,
             ..Page::default()
@@ -157,35 +150,19 @@ pub(super) fn read_pages(
         spare.lines -= before.lines - allowance.lines;
     }
     // Reclaim unused shares from the already retained candidates, in requested page order.
-    let mut output = Vec::with_capacity(pages.len());
+    let mut truncated = pages.len() < total as usize;
+    let mut preview = preview.filter(|_| reservations.is_empty());
     for mut page in pages {
         if page.selected > 0 {
             page.fill(&mut spare);
         }
-        let mut text = page
-            .candidates
-            .into_iter()
-            .filter(|line| line.selected)
-            .map(|line| line.text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if reservations.is_empty()
-            && preview
-                .as_ref()
-                .is_some_and(|(number, _)| *number == page.number)
-        {
-            text = preview.take().unwrap().1;
-        }
-        output.push(PageText {
-            page: page.number,
-            truncated: page.selected < page.lines_total,
-            text,
-        });
+        truncated |= page.selected < page.lines_total;
+        let fallback = preview
+            .take_if(|(number, _)| *number == page.number)
+            .map(|(_, text)| text);
+        page.write(builder, fallback);
     }
-    Ok(PdfText {
-        truncated: output.len() < total as usize || output.iter().any(|p| p.truncated),
-        pages: output,
-    })
+    Ok(truncated)
 }
 
 struct Overflow {
@@ -221,6 +198,20 @@ impl Overflow {
 }
 
 impl Page {
+    fn write(self, builder: &mut AuditTextBuilder, preview: Option<String>) {
+        // Blank and omitted pages still belong to the read audit, even without a content unit.
+        let range = SourceRange::new(SourceRangeUnit::PdfPage, self.number, self.number + 1, None);
+        builder.read(range.clone());
+        let selected = self
+            .candidates
+            .into_iter()
+            .filter(|line| line.selected)
+            .map(|line| line.text);
+        for line in selected.chain(preview) {
+            builder.push(&line, ContentUnitKind::Text, vec![range.clone()]);
+        }
+    }
+
     fn select_first(&mut self, share: Budget, spare: &mut Budget) {
         let Some(minimum) = self.shortest.take() else {
             return;
@@ -354,6 +345,75 @@ fn safe_preview(line: &str, max_chars: usize) -> Option<&str> {
 mod tests {
     use super::*;
 
+    fn excerpt(
+        total: u64,
+        numbers: &[u64],
+        max_chars: usize,
+        load: impl FnMut(u64) -> Result<String, PdfError>,
+    ) -> (String, Vec<u64>, bool) {
+        let mut builder = AuditTextBuilder::new(max_chars as u64, "pdf");
+        let partial = extract(total, numbers, max_chars, &mut builder, load).unwrap();
+        let (content, audit, truncated) = builder.finish();
+        assert!(
+            !truncated,
+            "selected lines must fit the audit budget in these fixtures"
+        );
+        let sources = audit
+            .content_units
+            .unwrap()
+            .into_iter()
+            .map(|unit| unit.ranges[0].start)
+            .collect();
+        (content, sources, partial)
+    }
+
+    #[test]
+    fn complete_lines_around_a_blank_page_fit_without_truncation() {
+        let (text, sources, partial) = excerpt(3, &[3, 2, 1], 5, |number| {
+            Ok(match number {
+                3 => "甲\r\n乙",
+                2 => "\r\n\t",
+                _ => "丙",
+            }
+            .to_owned())
+        });
+        assert_eq!(text, "甲\n乙\n丙");
+        assert_eq!(sources, [3, 3, 1]);
+        assert!(!partial);
+    }
+
+    #[test]
+    fn failed_page_load_cannot_publish_partial_text_or_reads() {
+        let mut builder = AuditTextBuilder::new(32, "pdf");
+        let result = extract(2, &[1, 2], 32, &mut builder, |number| {
+            if number == 1 {
+                Ok("first page".into())
+            } else {
+                Err(PdfError::Pages)
+            }
+        });
+        assert!(matches!(result, Err(PdfError::Pages)));
+        let (text, audit, truncated) = builder.finish();
+        assert!(text.is_empty() && !truncated);
+        assert!(audit.read_ranges.unwrap().is_empty());
+        assert!(audit.content_units.unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_preserves_the_first_safe_line_source_and_marks_omissions() {
+        let (text, sources, partial) = excerpt(3, &[3, 1, 2], 3, |number| {
+            Ok(match number {
+                3 => "123456.7kg",
+                1 => "甲乙。金额123元",
+                _ => "丙丁。已验收",
+            }
+            .to_owned())
+        });
+        assert_eq!(text, "甲乙。");
+        assert_eq!(sources, [1]);
+        assert!(partial);
+    }
+
     #[test]
     fn failed_replacement_spends_nothing_and_keeps_lower_priority_lines() {
         let mut overflow = Overflow {
@@ -371,63 +431,51 @@ mod tests {
 
     #[test]
     fn minima_favor_cheaper_lines_then_request_order_and_suppress_preview() {
-        for (last, expected) in [("CC", ["AA", "BB", ""]), ("丙", ["AA", "", "丙"])] {
-            let parsed = read_pages(6, &[6, 2, 4], 5, |number| {
+        for (last, expected, source) in [("CC", "AA\nBB", 2), ("丙", "AA\n丙", 4)] {
+            let (text, sources, partial) = excerpt(6, &[6, 2, 4], 5, |number| {
                 Ok(match number {
                     6 => "长标题文字不能全部容纳\nAA",
                     2 => "BB",
                     _ => last,
                 }
                 .to_owned())
-            })
-            .unwrap();
-            assert_eq!(
-                parsed
-                    .pages
-                    .iter()
-                    .map(|page| page.text.as_str())
-                    .collect::<Vec<_>>(),
-                expected
-            );
-            assert!(parsed.pages[0].truncated);
-            assert_eq!(parsed.pages[1].truncated, expected[1].is_empty());
-            assert_eq!(parsed.pages[2].truncated, expected[2].is_empty());
+            });
+            assert_eq!(text, expected);
+            assert_eq!(sources, [6, source]);
+            assert!(partial);
         }
     }
 
     #[test]
     fn refill_keeps_early_overflow_on_later_pages_and_reclaims_blank_shares() {
-        let parsed = read_pages(3, &[3, 1, 2], 17, |number| {
+        let (text, sources, partial) = excerpt(3, &[3, 1, 2], 17, |number| {
             Ok(match number {
                 3 => "a\n1\n2\n3\n4\n5\n6\n7\n8\n9\nx\ny\nz\nw\nu\nv",
                 1 => "b\n2222\n3333",
                 _ => "",
             }
             .to_owned())
-        })
-        .unwrap();
-        assert_eq!(parsed.pages[0].text, "a\n1\n2\n3\n4");
-        assert_eq!(parsed.pages[1].text, "b\n2222");
-        assert!(parsed.pages[0].truncated && parsed.pages[1].truncated);
-        assert!(parsed.pages[2].text.is_empty() && !parsed.pages[2].truncated);
+        });
+        assert_eq!(text, "a\n1\n2\n3\n4\nb\n2222");
+        assert_eq!(sources, [3, 3, 3, 3, 3, 1, 1]);
+        assert!(partial);
     }
 
     #[test]
     fn line_limit_still_applies_when_all_text_fits_the_character_budget() {
-        let parsed = read_pages(3, &[3, 2, 1], usize::MAX, |number| {
+        let (text, sources, partial) = excerpt(3, &[3, 2, 1], usize::MAX, |number| {
             Ok(if number == 2 {
                 String::new()
             } else {
                 "甲\n".repeat(MAX_CONTENT_UNITS)
             })
-        })
-        .unwrap();
-        assert!(parsed.truncated);
-        assert_eq!(
-            parsed.pages[0].text.lines().count(),
-            MAX_CONTENT_UNITS.div_ceil(2)
-        );
-        assert_eq!(parsed.pages[2].text.lines().count(), MAX_CONTENT_UNITS / 2);
+        });
+        assert!(partial);
+        assert_eq!(text.lines().count(), MAX_CONTENT_UNITS);
+        let (first, last) = sources.split_at(MAX_CONTENT_UNITS.div_ceil(2));
+        assert!(first.iter().all(|&page| page == 3));
+        assert_eq!(last.len(), MAX_CONTENT_UNITS / 2);
+        assert!(last.iter().all(|&page| page == 1));
     }
 
     #[test]
@@ -483,15 +531,15 @@ mod tests {
 
     #[test]
     fn oversized_numbered_line_never_publishes_a_partial_claim() {
-        let parsed = read_pages(1, &[1], 60_000, |_| Ok("1. ".repeat(20_001))).unwrap();
-        assert!(parsed.truncated && parsed.pages[0].truncated);
-        assert!(parsed.pages[0].text.is_empty());
+        let (text, sources, partial) = excerpt(1, &[1], 60_000, |_| Ok("1. ".repeat(20_001)));
+        assert!(partial);
+        assert!(text.is_empty() && sources.is_empty());
     }
 
     #[test]
     fn dense_pages_are_extracted_once_and_keep_late_fitting_lines() {
         let mut calls = Vec::new();
-        let parsed = read_pages(7, &[1, 7, 3], 35, |number| {
+        let (text, sources, partial) = excerpt(7, &[1, 7, 3], 35, |number| {
             calls.push(number);
             Ok(match number {
                 1 => format!(
@@ -501,17 +549,10 @@ mod tests {
                 7 => "Final 4817 USD".to_string(),
                 _ => "On review".to_string(),
             })
-        })
-        .unwrap();
+        });
         assert_eq!(calls, [1, 7, 3]);
-        assert!(parsed.truncated && parsed.pages[0].truncated);
-        assert_eq!(
-            parsed
-                .pages
-                .iter()
-                .map(|p| p.text.as_str())
-                .collect::<Vec<_>>(),
-            ["cover note", "Final 4817 USD", "On review"]
-        );
+        assert!(partial);
+        assert_eq!(text, "cover note\nFinal 4817 USD\nOn review");
+        assert_eq!(sources, calls);
     }
 }
