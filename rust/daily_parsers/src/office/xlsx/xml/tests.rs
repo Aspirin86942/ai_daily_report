@@ -282,6 +282,67 @@ fn worksheet_shared_phonetics_preserve_the_visible_text_and_positions() {
 }
 
 #[test]
+fn element_bytes_and_doctype_are_checked_before_the_deadline() {
+    let tag = |length| format!("<s a='{}'/>", "x".repeat(length - "s a=''".len()));
+    let exact = tag(512 * 1024);
+    let mut xml = WorksheetXml::new(exact.as_bytes(), None, None);
+    assert!(matches!(
+        xml.next(|_| false).unwrap(),
+        Some(Event::Empty(_))
+    ));
+    assert_eq!(xml.depth, 0);
+
+    for (input, reason) in [
+        (tag(512 * 1024 + 1), "spreadsheet XML element limit"),
+        (
+            "<!DOCTYPE s><s/>".into(),
+            "spreadsheet XML document type is unsupported",
+        ),
+    ] {
+        let mut xml = WorksheetXml::new(input.as_bytes(), Some(Instant::now()), None);
+        assert_eq!(
+            xml.next(|_| panic!("invalid token reached the clock"))
+                .unwrap_err(),
+            reason
+        );
+    }
+}
+
+#[test]
+fn only_open_elements_consume_the_inclusive_depth_limit() {
+    let input = format!("{}<a/><b>", "<a>".repeat(MAX_XML_DEPTH));
+    let mut xml = WorksheetXml::new(input.as_bytes(), None, None);
+    for depth in 1..=MAX_XML_DEPTH {
+        assert!(matches!(
+            xml.next(|_| false).unwrap(),
+            Some(Event::Start(_))
+        ));
+        assert_eq!(xml.depth, depth);
+    }
+    assert!(matches!(
+        xml.next(|_| false).unwrap(),
+        Some(Event::Empty(_))
+    ));
+    assert_eq!(
+        xml.next(|_| false).unwrap_err(),
+        "spreadsheet XML nesting limit"
+    );
+}
+
+#[test]
+fn namespace_on_an_empty_element_applies_to_exactly_one_event() {
+    let xml = b"<sst><si xmlns='foreign'/><si><t>kept</t></si></sst>";
+    let (strings, limited) = read_string_table(xml, 2, None, None).unwrap();
+    assert!(limited);
+    assert_eq!(strings, [Some("kept".into())]);
+
+    let xml = b"<sst><si><t xmlns='foreign'/><t>kept</t></si></sst>";
+    let (strings, limited) = read_string_table(xml, 2, None, None).unwrap();
+    assert!(!limited);
+    assert_eq!(strings, [Some("kept".into())]);
+}
+
+#[test]
 fn byte_windows_keep_only_closed_rows_and_shared_strings() {
     let first = "<worksheet><sheetData><row r=\"1\"><c t=\"str\"><v>完整</v></c></row>";
     let second = "<row r=\"2\"><c t=\"str\"><v>采购&amp;<![CDATA[交付]]></v></c></row>";

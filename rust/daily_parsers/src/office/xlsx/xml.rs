@@ -29,6 +29,7 @@ pub(super) struct Cell<'a> {
     pub(super) formula: Cow<'a, str>,
 }
 
+const MAX_ELEMENT_BYTES: usize = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 128 * 1024;
 
 /// Sample cheap XML events together. Large tokens and completed rows still
@@ -311,22 +312,15 @@ impl<'a> WorksheetXml<'a> {
         }
     }
 
-    // An unfinished token or trailing character can be discarded only at a sampling boundary.
-    fn next(
-        &mut self,
-        checkpoint: impl FnOnce(&Event<'_>) -> bool,
-    ) -> Result<Option<Event<'a>>, String> {
-        if usize::from(self.namespaces.level()) > self.depth {
-            self.namespaces.set_level(self.depth as u16);
-            self.default_sheet = self.sheet_namespace(quick_xml::name::QName(b"c"));
-        }
+    // 只有采样窗口才允许忽略末尾未完成的标记或字符，其他语法错误必须上报。
+    fn read_bounded_event(&mut self) -> Result<Event<'a>, String> {
         let result = self.reader.read_event();
         // For an unterminated tag quick-xml reports its opening position even after
         // consuming the entire bounded input. Check the actual BufRead boundary too.
         let at_cut = self.partial_at.is_some_and(|n| {
             self.reader.buffer_position() >= n || self.reader.get_ref().is_empty()
         });
-        let event = match result {
+        match result {
             // The slice reader keeps its position at the opening tag for an
             // incomplete token. An Unclosed error still proves it reached EOF.
             Err(quick_xml::Error::Syntax(syntax))
@@ -337,73 +331,83 @@ impl<'a> WorksheetXml<'a> {
                         _ => true,
                     } =>
             {
-                Event::Eof
+                Ok(Event::Eof)
             }
             Err(
                 quick_xml::Error::Syntax(_)
                 | quick_xml::Error::IllFormed(quick_xml::errors::IllFormedError::UnclosedReference),
-            ) if at_cut => Event::Eof,
-            Err(e) => return Err(e.to_string()),
+            ) if at_cut => Ok(Event::Eof),
+            Err(e) => Err(e.to_string()),
             Ok(Event::Text(e))
                 if at_cut
                     && std::str::from_utf8(e.as_ref())
                         .is_err_and(|err| err.error_len().is_none()) =>
             {
-                Event::Eof
+                Ok(Event::Eof)
             }
             Ok(Event::Eof) if self.partial_at.is_none() && self.depth != 0 => {
-                return Err("unexpected end of worksheet XML".into());
+                Err("unexpected end of worksheet XML".into())
             }
-            Ok(event) => {
-                match &event {
-                    Event::Start(e) | Event::Empty(e) => {
-                        if e.len() > 512 * 1024 {
-                            return Err("spreadsheet XML element limit".into());
-                        }
-                        let attrs = e.attributes_raw();
-                        if attrs.len() >= 8
-                            && attrs.contains(&b'x')
-                            && attrs.windows(5).any(|s| s == b"xmlns")
-                        {
-                            self.namespaces.set_level(self.depth as u16);
-                            self.namespaces.push(e).map_err(|e| e.to_string())?;
-                            self.default_sheet = self.sheet_namespace(quick_xml::name::QName(b"c"));
-                        }
-                        if matches!(event, Event::Start(_)) {
-                            self.depth += 1;
-                            let string_node = match (self.depth, e.local_name().as_ref()) {
-                                (2, b"si") | (5, b"is") => self.text_parent == 0,
-                                (3 | 6, b"r") => self.text_parent + 1 == self.depth,
-                                _ => false,
-                            };
-                            if string_node && self.spreadsheet_tag(e) {
-                                self.text_parent = self.depth;
-                            }
-                            if self.depth > MAX_XML_DEPTH {
-                                return Err("spreadsheet XML nesting limit".into());
-                            }
-                        }
-                    }
-                    Event::DocType(_) => {
-                        return Err("spreadsheet XML document type is unsupported".into())
-                    }
-                    Event::End(_) => {
-                        if self.depth == self.value_depth {
-                            self.value_depth = 0;
-                        }
-                        if self.depth == self.text_parent {
-                            self.text_parent = match self.depth {
-                                3 | 6 => self.depth - 1,
-                                _ => 0,
-                            };
-                        }
-                        self.depth = self.depth.saturating_sub(1);
-                    }
-                    _ => {}
-                }
-                event
-            }
+            Ok(event) => Ok(event),
+        }
+    }
+
+    fn enter_element(&mut self, tag: &BytesStart<'_>, empty: bool) -> Result<(), String> {
+        if tag.len() > MAX_ELEMENT_BYTES {
+            return Err("spreadsheet XML element limit".into());
+        }
+        let attrs = tag.attributes_raw();
+        if attrs.len() >= 8 && attrs.contains(&b'x') && attrs.windows(5).any(|s| s == b"xmlns") {
+            self.namespaces.set_level(self.depth as u16);
+            self.namespaces.push(tag).map_err(|e| e.to_string())?;
+            self.default_sheet = self.sheet_namespace(quick_xml::name::QName(b"c"));
+        }
+        // 空元素的命名空间对当前事件有效，但不会打开新的文本或值范围。
+        if empty {
+            return Ok(());
+        }
+        self.depth += 1;
+        let string_node = match (self.depth, tag.local_name().as_ref()) {
+            (2, b"si") | (5, b"is") => self.text_parent == 0,
+            (3 | 6, b"r") => self.text_parent + 1 == self.depth,
+            _ => false,
         };
+        if string_node && self.spreadsheet_tag(tag) {
+            self.text_parent = self.depth;
+        }
+        if self.depth > MAX_XML_DEPTH {
+            return Err("spreadsheet XML nesting limit".into());
+        }
+        Ok(())
+    }
+
+    fn next(
+        &mut self,
+        checkpoint: impl FnOnce(&Event<'_>) -> bool,
+    ) -> Result<Option<Event<'a>>, String> {
+        if usize::from(self.namespaces.level()) > self.depth {
+            self.namespaces.set_level(self.depth as u16);
+            self.default_sheet = self.sheet_namespace(quick_xml::name::QName(b"c"));
+        }
+        let event = self.read_bounded_event()?;
+        match &event {
+            Event::Start(tag) => self.enter_element(tag, false)?,
+            Event::Empty(tag) => self.enter_element(tag, true)?,
+            Event::DocType(_) => return Err("spreadsheet XML document type is unsupported".into()),
+            Event::End(_) => {
+                if self.depth == self.value_depth {
+                    self.value_depth = 0;
+                }
+                if self.depth == self.text_parent {
+                    self.text_parent = match self.depth {
+                        3 | 6 => self.depth - 1,
+                        _ => 0,
+                    };
+                }
+                self.depth = self.depth.saturating_sub(1);
+            }
+            _ => {}
+        }
         let timed_out = self
             .clock
             .expired(self.reader.buffer_position(), checkpoint(&event));
