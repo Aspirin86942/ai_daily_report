@@ -6,7 +6,7 @@ use crate::{
     infra::{
         fs::{display_path, optional_file_sha256, reject_redirects, write_atomic},
         json::read_frozen_report_json,
-        sqlite::{open_read_only, quick_check_yielding, QuickCheckOutcome},
+        sqlite::{open_health_reader, quick_check_yielding, QuickCheckOutcome},
     },
     publish::{daily_report_path, verify_attachment},
     store::queries::{
@@ -80,12 +80,7 @@ impl HealthCheck {
 }
 
 fn open_read(path: &Path) -> Result<Connection, ReportError> {
-    let connection = open_read_only(
-        path,
-        std::time::Duration::from_secs(5),
-        "HEALTH_PATH_REDIRECTED",
-        "HEALTH_DB_MISSING",
-    )?;
+    let connection = open_health_reader(path)?;
     if let Ok(metadata) = path.metadata() {
         let window = (metadata.len() / 2).min(128 * 1024 * 1024) as i64;
         let _ = connection.pragma_update(None, "mmap_size", window);

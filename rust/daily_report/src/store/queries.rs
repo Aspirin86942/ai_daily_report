@@ -9,7 +9,10 @@ use rusqlite::{
     params, Connection, OptionalExtension, Statement, Transaction, TransactionBehavior,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 // 已提交的正文可以恢复发布，但不能再预约模型调用，也不阻止旧版本回滚。
 pub(super) const MODEL_INPUT_PHASES: &str = "phase IN ('prepared','generating')";
@@ -368,7 +371,31 @@ pub(super) fn retain_model_check(
     Ok(())
 }
 
-pub(crate) fn has_verified_model_check(
+fn open_task_history(
+    path: &Path,
+    busy_timeout: std::time::Duration,
+) -> Result<Connection, ReportError> {
+    crate::infra::sqlite::open_read_only(
+        path,
+        busy_timeout,
+        "DATABASE_PATH_REDIRECTED",
+        "DATABASE_MISSING",
+    )
+}
+
+pub(crate) fn task_model_verified(
+    path: &Path,
+    fingerprint: impl FnOnce() -> Result<String, ReportError>,
+) -> Result<bool, ReportError> {
+    // 首次安装时尚无报告库。只在成功只读打开后计算指纹，以保留配置和路径错误的优先级。
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = open_task_history(path, std::time::Duration::from_secs(5))?;
+    has_verified_model_check(&conn, &fingerprint()?)
+}
+
+fn has_verified_model_check(
     conn: &Connection,
     config_fingerprint: &str,
 ) -> Result<bool, ReportError> {
@@ -387,13 +414,13 @@ pub(crate) fn has_verified_model_check(
         .is_some_and(|id| valid_run_id(&id)))
 }
 
-pub(crate) fn run_phase(conn: &Connection, run_id: &str) -> String {
-    conn.query_row(
+pub(crate) fn run_phase(path: &Path, run_id: &str) -> Result<String, ReportError> {
+    let conn = open_task_history(path, std::time::Duration::from_secs(1))?;
+    Ok(conn.query_row(
         "SELECT phase FROM report_runs WHERE run_id=?",
         [run_id],
         |row| row.get::<_, String>(0),
-    )
-    .unwrap_or_else(|_| "unknown".into())
+    )?)
 }
 
 fn recovery_statement(conn: &Connection) -> rusqlite::Result<Statement<'_>> {
@@ -836,6 +863,28 @@ mod recovery_tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn task_verification_only_requests_a_fingerprint_after_opening_existing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let unexpected =
+            || -> Result<String, ReportError> { panic!("must not calculate the fingerprint") };
+        assert!(!task_model_verified(&path, unexpected).unwrap());
+        assert!(!path.exists());
+        assert_eq!(
+            task_model_verified(dir.path(), unexpected)
+                .unwrap_err()
+                .code,
+            "DATABASE_MISSING"
+        );
+        Connection::open(&path).unwrap();
+        let error = task_model_verified(&path, || {
+            Err(ReportError::new("TEST_INVALID_CONFIG", "无效配置"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "TEST_INVALID_CONFIG");
     }
 
     #[test]

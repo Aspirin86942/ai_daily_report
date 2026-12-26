@@ -1,5 +1,5 @@
 use crate::{
-    infra::{json::valid_hash, locking::ReportLock, sqlite::open_read_only},
+    infra::{json::valid_hash, locking::ReportLock, sqlite::open_health_reader},
     types::SCAN_CACHE_FILENAME,
     ReportError,
 };
@@ -38,12 +38,7 @@ pub struct ScanCache {
 
 impl ScanCache {
     pub(crate) fn check_existing(path: &Path) -> Result<(), ReportError> {
-        let connection = open_read_only(
-            path,
-            std::time::Duration::from_secs(5),
-            "HEALTH_PATH_REDIRECTED",
-            "HEALTH_DB_MISSING",
-        )?;
+        let connection = open_health_reader(path)?;
         if !crate::infra::sqlite::quick_check(&connection) {
             return Err(invalid("扫描缓存完整性检查失败"));
         }

@@ -668,6 +668,15 @@ fn single_source_of_truth_invariants() {
                 .any(|literal| literal.contains(marker))
         });
     }
+    for (marker, owner) in [
+        ("HEALTH_DB_MISSING", "infra/sqlite.rs"),
+        ("DATABASE_MISSING", "store/queries.rs"),
+        ("DATABASE_PATH_REDIRECTED", "store/queries.rs"),
+    ] {
+        assert_owners(marker, report, &[owner], |tokens| {
+            tokens.strings.contains(marker)
+        });
+    }
     for (call, owners) in [
         (
             "Connection::open",

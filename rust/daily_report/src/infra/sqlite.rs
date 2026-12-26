@@ -22,6 +22,16 @@ pub fn open_read_only(
     Ok(connection)
 }
 
+/// 健康检查只读已有文件，业务库与扫描索引使用相同的等待时间和路径错误。
+pub(crate) fn open_health_reader(path: &Path) -> Result<Connection, ReportError> {
+    open_read_only(
+        path,
+        Duration::from_secs(5),
+        "HEALTH_PATH_REDIRECTED",
+        "HEALTH_DB_MISSING",
+    )
+}
+
 pub(crate) fn check_db_path(path: &Path, code: &'static str) -> Result<(), ReportError> {
     reject_redirects(path, code).map_err(|error| ReportError::new(code, error.message))
 }
@@ -124,6 +134,27 @@ pub fn quick_check_yielding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_readers_wait_five_seconds_and_never_create_or_modify_the_database() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("diagnostic.db");
+        assert_eq!(
+            open_health_reader(&path).unwrap_err().code,
+            "HEALTH_DB_MISSING"
+        );
+        assert!(!path.exists());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(n)")
+            .unwrap();
+        let reader = open_health_reader(&path).unwrap();
+        let wait: i64 = reader
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(wait, 5_000);
+        assert!(reader.is_readonly("main").unwrap());
+    }
 
     #[test]
     fn integrity_check_yields_while_the_report_lock_is_held() {

@@ -1,12 +1,11 @@
 use crate::{
     config::AppConfig,
-    infra::{fs::display_path, json::fingerprint, sqlite::open_read_only},
-    store::queries::has_verified_model_check,
+    infra::{fs::display_path, json::fingerprint},
+    store::queries::task_model_verified,
     types, ReportError,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use std::time::Duration;
 
 fn xml(value: &str) -> String {
     value
@@ -123,18 +122,8 @@ fn task_definition(
         arguments = xml(&arguments),
         root = xml(&root),
     );
-    let db = config.reports_db_path();
-    let verified = if matches!(kind, TaskKind::Daily) && db.exists() {
-        let conn = open_read_only(
-            &db,
-            Duration::from_secs(5),
-            "DATABASE_PATH_REDIRECTED",
-            "DATABASE_MISSING",
-        )?;
-        has_verified_model_check(&conn, &config.fingerprint(false)?)?
-    } else {
-        false
-    };
+    let verified = matches!(kind, TaskKind::Daily)
+        && task_model_verified(&config.reports_db_path(), || config.fingerprint(false))?;
     let mut plan = json!({
         "project_root": root, "program": program, "config_dir": config_dir,
         "arguments": arguments, "schedule": schedule, "task_name": task_name,

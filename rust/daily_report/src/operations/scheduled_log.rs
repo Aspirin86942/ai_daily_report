@@ -1,25 +1,9 @@
 use crate::{
-    config::AppConfig,
-    infra::{fs::reject_redirects, sqlite::open_read_only},
-    store::queries::run_phase as query_run_phase,
-    types, ReportError,
+    config::AppConfig, infra::fs::reject_redirects, store::queries::run_phase, types, ReportError,
 };
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::{fs, io::Write, time::Duration};
-
-fn run_phase(config: &AppConfig, run_id: &str) -> String {
-    let path = config.reports_db_path();
-    let Ok(connection) = open_read_only(
-        &path,
-        Duration::from_secs(1),
-        "DATABASE_PATH_REDIRECTED",
-        "DATABASE_MISSING",
-    ) else {
-        return "unknown".into();
-    };
-    query_run_phase(&connection, run_id)
-}
+use std::{fs, io::Write};
 
 fn completed_event(value: &Value, run_id: Option<&str>, target_date: Option<&str>) -> Value {
     let action = value["action"].as_str().unwrap_or("");
@@ -104,8 +88,9 @@ pub fn append_scheduled_log(
             event["reason_codes"] = json!([error.code]);
             event["run_id"] = json!(run_id);
             event["target_date"] = json!(target_date);
+            // 阶段只是诊断补充。缺失运行记录或报告库不可读时，仍需写下最初的失败。
             event["phase"] = run_id
-                .map(|id| run_phase(config, id))
+                .and_then(|id| run_phase(&config.reports_db_path(), id).ok())
                 .unwrap_or_else(|| "unknown".into())
                 .into();
             event

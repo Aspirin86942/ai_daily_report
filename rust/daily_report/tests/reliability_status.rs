@@ -118,6 +118,35 @@ fn scheduled_failures_preserve_retry_and_missing_phase_without_creating_a_databa
 }
 
 #[test]
+fn unreadable_history_blocks_daily_verification_but_preserves_the_original_log_error() {
+    let (dir, config) = fixture();
+    fs::write(dir.path().join("ai-daily-report.exe"), b"task fixture").unwrap();
+    let path = config.reports_db_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let malformed = b"not a database";
+    fs::write(&path, malformed).unwrap();
+    let plan = |kind| operations::task_plan_kind(&config, "S-1-5-21-123", Utc::now(), kind);
+    assert_eq!(plan("daily").unwrap_err().code, "REPORT_DATABASE_FAILED");
+    assert_eq!(plan("health").unwrap()["model_check_verified"], false);
+
+    let failure = Err(ai_daily_report::ReportError::new(
+        "MODEL_TIMEOUT",
+        "原始失败",
+    ));
+    for run in [Some("missing"), None] {
+        operations::append_scheduled_log(&config, "daily", 1, run, None, &failure).unwrap();
+    }
+    let events = log_events(&config.paths.log_dir.join("personal"));
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["phase"], "unknown");
+        assert_eq!(event["error_code"], "MODEL_TIMEOUT");
+        assert_eq!(event["message"], "原始失败");
+    }
+    assert_eq!(fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
 fn daily_task_limit_includes_time_to_save_status() {
     let (dir, mut config) = fixture();
     fs::write(dir.path().join("ai-daily-report.exe"), b"task fixture").unwrap();
